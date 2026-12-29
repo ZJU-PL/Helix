@@ -1,0 +1,8 @@
+(set-logic QF_AX)
+(set-option :mcsat on)
+(set-option :model-check-mode true)
+(declare-sort I 0) (declare-sort E 0)
+(declare-const a (Array I E)) (declare-const i I)
+(assert (not (= (store a i (select a i)) a)))
+(set-info :status unsat)
+(check-sat)

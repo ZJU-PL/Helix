@@ -1,0 +1,8 @@
+(set-logic QF_NIA)
+(set-option :mcsat on)
+(set-option :model-check-mode true)
+(declare-const x1 Int) (declare-const x2 Int)
+(assert (= x2 0))
+(assert (not (= (mod (+ (* x2 x1) 1) x2) 1)))
+(set-info :status sat)
+(check-sat)

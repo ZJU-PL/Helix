@@ -1,0 +1,7 @@
+(set-logic UFDT)
+(set-option :fo-sup-mode "only")
+(declare-datatype Box ((box (val Bool))))
+(declare-const b Box)
+(assert (forall ((x Box) (y Box)) (= x y)))
+(set-info :status unsat)
+(check-sat)

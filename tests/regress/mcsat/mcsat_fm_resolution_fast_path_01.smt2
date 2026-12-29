@@ -1,0 +1,8 @@
+(set-logic QF_NRA)
+(set-option :mcsat on)
+(set-option :model-check-mode true)
+(declare-const x Real) (declare-const y Real) (declare-const z Real)
+(assert (or (and (> y (+ (* x x) 2.0)) (< y (+ (* x x) 1.0)))
+            (and (= y (+ (* x x) 1.0)) (= z (+ y x)) (> x 1.0))))
+(set-info :status sat)
+(check-sat)

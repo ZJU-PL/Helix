@@ -1,0 +1,8 @@
+(set-logic QF_ALIA)
+(set-option :mcsat on)
+(set-option :model-check-mode true)
+(declare-const a (Array Int (Array Int Int)))
+(declare-const i Int) (declare-const j Int)
+(assert (not (= (select (select (store a i (store (select a i) j 42)) i) j) 42)))
+(set-info :status unsat)
+(check-sat)

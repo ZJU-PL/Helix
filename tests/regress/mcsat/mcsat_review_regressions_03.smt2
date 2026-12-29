@@ -1,0 +1,8 @@
+(set-logic QF_NIA)
+(set-option :model-check-mode true)
+(declare-const b1 Bool)
+(declare-const b2 Bool)
+(assert (= b1 (= (ite b2 1 2) 1)))
+(assert (= b2 (= (ite b1 1 2) 2)))
+(set-info :status unsat)
+(check-sat)

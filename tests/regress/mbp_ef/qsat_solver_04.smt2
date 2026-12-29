@@ -1,0 +1,8 @@
+(set-logic LIA)
+(set-option :qsat-solver on)
+(set-option :ef-solver off)
+(declare-const a Int)
+(assert (forall ((x Int)) (exists ((y Int)) (and (<= x y) (<= y (+ x a))))))
+(assert (< a 0))
+(set-info :status unsat)
+(check-sat)

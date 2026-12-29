@@ -1,0 +1,5 @@
+(set-logic QF_AUFBVLIA)
+(declare-fun x0 () (_ BitVec 10))
+(assert (= (bvmul x0 (_ bv2 10)) (_ bv1 10)))
+(set-info :status unsat)
+(check-sat)

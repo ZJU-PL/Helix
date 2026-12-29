@@ -1,0 +1,7 @@
+(set-logic QF_FF)
+(define-sort F () (_ FiniteField 5))
+(declare-const x F) (declare-const y F)
+(assert (= (ff.add x y) #f1m5))
+(assert (= (ff.mul x y) #f1m5))
+(set-info :status unsat)
+(check-sat)

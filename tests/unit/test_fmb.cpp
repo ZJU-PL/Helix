@@ -81,24 +81,7 @@ static void test_fmb_quasigroup_size3_and_get_model() {
     //   ∀x,y. ∃z. mul(z, x) = y
     //   ∃a,b. mul(a, b) != mul(b, a)  -> wait: smallest non-abelian group is order 6,
     //   so test cyclic group of order 3 with distinct a, b, e and mul(a,a)=b, mul(b,a)=e!
-    const std::string smt = R"(
-        (set-logic UF)
-        (set-option :fmb-mode "only")
-        (set-option :produce-models true)
-        (set-option :model-check-mode true)
-        (declare-sort G 0)
-        (declare-fun mul (G G) G)
-        (declare-const e G)
-        (declare-const a G)
-        (declare-const b G)
-        (assert (distinct e a b))
-        (assert (forall ((x G)) (= (mul e x) x)))
-        (assert (forall ((x G)) (= (mul x e) x)))
-        (assert (forall ((x G) (y G) (z G)) (= (mul (mul x y) z) (mul x (mul y z)))))
-        (assert (forall ((x G)) (exists ((y G)) (= (mul x y) e))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(smt)) == "sat");
+    // Moved to tests/regress/fmb/fmb_quasigroup_size3_and_get_model_01.smt2
 
     std::cout << "[PASS] test_fmb_quasigroup_size3_and_get_model\n";
     ++g_passed;
@@ -107,32 +90,10 @@ static void test_fmb_quasigroup_size3_and_get_model() {
 static void test_fmb_infinite_only_and_unsat_soundness() {
     // Infinite-only model: injective non-surjective function on U -> NO finite model!
     // Must NEVER return sat!
-    const std::string inf_smt = R"(
-        (set-logic UF)
-        (set-option :fmb-mode "only")
-        (set-option :timeout 800)
-        (declare-sort U 0)
-        (declare-fun f (U) U)
-        (declare-const c U)
-        (assert (forall ((x U) (y U)) (=> (= (f x) (f y)) (= x y))))
-        (assert (forall ((x U)) (not (= (f x) c))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(inf_smt)) == "unknown");
+    // Moved to tests/regress/fmb/fmb_infinite_only_and_unsat_soundness_01.smt2
 
     // Unsatisfiable UF formula: must NEVER return sat!
-    const std::string unsat_smt = R"(
-        (set-logic UF)
-        (set-option :fmb-mode "only")
-        (set-option :timeout 800)
-        (declare-sort U 0)
-        (declare-fun P (U) Bool)
-        (declare-const c U)
-        (assert (forall ((x U)) (P x)))
-        (assert (not (P c)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(unsat_smt)) == "unknown");
+    // Moved to tests/regress/fmb/fmb_infinite_only_and_unsat_soundness_02.smt2
 
     std::cout << "[PASS] test_fmb_infinite_only_and_unsat_soundness\n";
     ++g_passed;
@@ -232,20 +193,7 @@ static void test_fmb_many_sorted_core_union_and_nonmon_soundness() {
 
 static void test_fmb_zero_const_endo_and_nary_connectives() {
     // Zero constants in sort U, unary endofunction with no fixed points (`f(x) != x`), plus n-ary `=>` & iff:
-    const std::string smt = R"(
-        (set-logic UF)
-        (set-option :fmb-mode "only")
-        (set-option :produce-models true)
-        (set-option :model-check-mode true)
-        (declare-sort U 0)
-        (declare-fun f (U) U)
-        (declare-fun P (U) Bool)
-        (assert (forall ((x U)) (not (= (f x) x))))
-        (assert (forall ((x U)) (=> (P x) (not (P (f x))) (P (f (f x))))))
-        (assert (forall ((x U)) (= (P x) (not (P (f x))))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(smt)) == "sat");
+    // Moved to tests/regress/fmb/fmb_zero_const_endo_and_nary_connectives_01.smt2
 
     std::cout << "[PASS] test_fmb_zero_const_endo_and_nary_connectives\n";
     ++g_passed;
@@ -317,24 +265,7 @@ static void test_fmb_claessen_soundness_parallel_let_and_param_sorts() {
     CHECK(param_out.find("@fmb_Set_s") != std::string::npos);
 
     // 4. Conflicting predicate extension policies (+1 vs -1) on sibling subsorts of S + injectivity!
-    const std::string ext_smt = R"(
-        (set-logic UF)
-        (set-option :fmb-mode "only")
-        (set-option :produce-models true)
-        (set-option :model-check-mode true)
-        (declare-sort S 0)
-        (declare-sort T 0)
-        (declare-fun P (S S) Bool)
-        (declare-fun inj (S) T)
-        (declare-const e S)
-        (declare-const f S)
-        (assert (distinct e f))
-        (assert (forall ((x S) (y S)) (=> (= (inj x) (inj y)) (= x y))))
-        (assert (forall ((x S) (y S) (u S)) (or (= x y) (P x u) (P y u))))
-        (assert (forall ((x S) (u S) (v S)) (or (= u v) (not (P x u)) (not (P x v)))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(ext_smt)) == "sat");
+    // Moved to tests/regress/fmb/fmb_claessen_soundness_parallel_let_and_param_sorts_01.smt2
 
     std::cout << "[PASS] test_fmb_claessen_soundness_parallel_let_and_param_sorts\n";
     ++g_passed;
@@ -342,24 +273,7 @@ static void test_fmb_claessen_soundness_parallel_let_and_param_sorts() {
 
 static void test_fmb_surjectivity_const_eq_and_endo_sym() {
     // 1. Bijection via left/right inverse (`g(f(x)) = x` and `f(g(y)) = y`) with 3 distinct A-constants!
-    const std::string bij_smt = R"(
-        (set-logic UF)
-        (set-option :fmb-mode "only")
-        (set-option :produce-models true)
-        (set-option :model-check-mode true)
-        (declare-sort A 0)
-        (declare-sort B 0)
-        (declare-fun f (A) B)
-        (declare-fun g (B) A)
-        (declare-const a1 A)
-        (declare-const a2 A)
-        (declare-const a3 A)
-        (assert (distinct a1 a2 a3))
-        (assert (forall ((x A)) (= (g (f x)) x)))
-        (assert (forall ((y B)) (= (f (g y)) y)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(bij_smt)) == "sat");
+    // Moved to tests/regress/fmb/fmb_surjectivity_const_eq_and_endo_sym_01.smt2
 
     // 2. Ground constant-equality propagation preserving model consistency on eliminated constant `c2`!
     const std::string ceq_smt = R"(
@@ -388,46 +302,11 @@ static void test_fmb_surjectivity_const_eq_and_endo_sym() {
     // 3. Unary endofunction symmetry-breaking soundness regression:
     //    `p = 1` constant `c0` is a unique fixed point `f(c0) = c0`, while all other elements form a 2-cycle
     //    `f(x) != x` and `f(f(x)) = x` (requires `|U| = 3`: `0->0, 1->2, 2->1`)!
-    const std::string endo_smt = R"(
-        (set-logic UF)
-        (set-option :fmb-mode "only")
-        (set-option :produce-models true)
-        (set-option :model-check-mode true)
-        (declare-sort U 0)
-        (declare-const c0 U)
-        (declare-fun f (U) U)
-        (assert (= (f c0) c0))
-        (assert (exists ((x U)) (not (= x c0))))
-        (assert (forall ((x U)) (=> (not (= x c0)) (not (= (f x) x)))))
-        (assert (forall ((x U)) (= (f (f x)) x)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(endo_smt)) == "sat");
+    // Moved to tests/regress/fmb/fmb_surjectivity_const_eq_and_endo_sym_02.smt2
 
     // 4. Multi-sorted monotonic closure problem (non-monotonic base sort U + monotonic closure sort C):
     //    Verifies Monotonic-First CONTOUR grows C without inflating U into an infinite race!
-    const std::string closure_smt = R"(
-        (set-logic UF)
-        (set-option :fmb-mode "only")
-        (set-option :produce-models true)
-        (set-option :model-check-mode true)
-        (declare-sort U 0)
-        (declare-sort Tag 0)
-        (declare-sort Cls 0)
-        (declare-const u0 U)
-        (declare-const u1 U)
-        (declare-const t0 Tag)
-        (declare-const t1 Tag)
-        (declare-fun mk (Tag U) Cls)
-        (declare-fun app (Cls U) U)
-        (assert (distinct u0 u1))
-        (assert (distinct t0 t1))
-        (assert (forall ((x U)) (= (app (mk t0 x) u0) x)))
-        (assert (forall ((x U)) (= (app (mk t1 x) u1) x)))
-        (assert (forall ((x U)) (not (= (app (mk t0 x) u1) (app (mk t1 x) u1)))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(closure_smt)) == "sat");
+    // Moved to tests/regress/fmb/fmb_surjectivity_const_eq_and_endo_sym_03.smt2
 
     std::cout << "[PASS] test_fmb_surjectivity_const_eq_and_endo_sym\n";
     ++g_passed;
@@ -435,51 +314,10 @@ static void test_fmb_surjectivity_const_eq_and_endo_sym() {
 
 static void test_fmb_lazy_cegar_and_collapsed_monotonic() {
     // 1. High-arity flat clause forcing CEGAR function-guided lazy grounding (`3^7 = 2187 > 1024`)!
-    const std::string cegar_smt = R"(
-        (set-logic UF)
-        (set-option :fmb-mode "only")
-        (set-option :produce-models true)
-        (set-option :model-check-mode true)
-        (declare-sort U 0)
-        (declare-const c0 U)
-        (declare-const c1 U)
-        (declare-const c2 U)
-        (declare-fun f (U U) U)
-        (declare-fun g (U) U)
-        (assert (distinct c0 c1 c2))
-        (assert (forall ((x U) (y U) (z U))
-            (= (f (g (f x y)) (g z)) (f (g x) (g (f y z))))))
-        (assert (forall ((x U)) (= (f c0 x) x)))
-        (assert (forall ((x U)) (= (g (g x)) x)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(cegar_smt)) == "sat");
+    // Moved to tests/regress/fmb/fmb_lazy_cegar_and_collapsed_monotonic_01.smt2
 
     // 2. Multi-monotonic + non-monotonic problem exercising Collapsed-Monotonic Total-Sum phase!
-    const std::string cm_smt = R"(
-        (set-logic UF)
-        (set-option :fmb-mode "only")
-        (set-option :produce-models true)
-        (set-option :model-check-mode true)
-        (declare-sort B 0)
-        (declare-sort M1 0)
-        (declare-sort M2 0)
-        (declare-sort M3 0)
-        (declare-const b0 B)
-        (declare-const b1 B)
-        (declare-fun h1 (B) M1)
-        (declare-fun h2 (B) M2)
-        (declare-fun h3 (B) M3)
-        (declare-fun r1 (M1) B)
-        (declare-fun r2 (M2) B)
-        (declare-fun r3 (M3) B)
-        (assert (distinct b0 b1))
-        (assert (forall ((x B)) (= (r1 (h1 x)) x)))
-        (assert (forall ((x B)) (= (r2 (h2 x)) x)))
-        (assert (forall ((x B)) (= (r3 (h3 x)) x)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(cm_smt)) == "sat");
+    // Moved to tests/regress/fmb/fmb_lazy_cegar_and_collapsed_monotonic_02.smt2
 
     std::cout << "[PASS] test_fmb_lazy_cegar_and_collapsed_monotonic\n";
     ++g_passed;
@@ -546,32 +384,9 @@ static void test_fmb_enum_dt_testers_match_and_model_check() {
     CHECK(pure_out.find("error") == std::string::npos);
 
     // 3. UNSAT Enum DT soundness: 4 pairwise distinct constants on 3-element enum & `Red = Green`!
-    const std::string unsat_pigeon = R"(
-        (set-logic UFDT)
-        (set-option :fmb-mode "only")
-        (set-option :timeout 800)
-        (declare-datatype Color ((Red) (Green) (Blue)))
-        (declare-const c1 Color)
-        (declare-const c2 Color)
-        (declare-const c3 Color)
-        (declare-const c4 Color)
-        (assert (forall ((x Color)) (or (= x Red) (= x Green) (= x Blue))))
-        (assert (distinct c1 c2 c3 c4))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(unsat_pigeon)) == "unknown");
+    // Moved to tests/regress/fmb/fmb_enum_dt_testers_match_and_model_check_01.smt2
 
-    const std::string unsat_ctor_eq = R"(
-        (set-logic UFDT)
-        (set-option :fmb-mode "only")
-        (declare-datatype Color ((Red) (Green) (Blue)))
-        (declare-const c Color)
-        (assert (forall ((x Color)) (= x x)))
-        (assert (= c Red))
-        (assert (= c Green))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(unsat_ctor_eq)) == "unknown");
+    // Moved to tests/regress/fmb/fmb_enum_dt_testers_match_and_model_check_02.smt2
 
     // 4. Non-enum recursive DT MUST be rejected cleanly (`eligible == false`), NEVER returning unsound sat!
     {
@@ -656,16 +471,7 @@ static void test_fmb_small_ufbv_and_ops_model_check() {
     CHECK(pure_out.find("(_ bv0 2)") != std::string::npos);
 
     // 3. UNSAT small UFBV soundness: impossible range on (_ BitVec 2) MUST return unknown!
-    const std::string unsat_bv = R"(
-        (set-logic UFBV)
-        (set-option :fmb-mode "only")
-        (set-option :timeout 800)
-        (declare-fun f ((_ BitVec 2)) (_ BitVec 2))
-        (assert (forall ((x (_ BitVec 2)))
-            (distinct (f x) (_ bv0 2) (_ bv1 2) (_ bv2 2) (_ bv3 2))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(unsat_bv)) == "unknown");
+    // Moved to tests/regress/fmb/fmb_small_ufbv_and_ops_model_check_01.smt2
 
     // 4. Width > 4 BitVec MUST be rejected cleanly (`eligible == false`)!
     {
@@ -765,55 +571,13 @@ static void test_fmb_function_def_elimination_and_soundness() {
 
     // 3. Soundness: extra universal variable in RHS (`∀x,y. f(x) = g(x, y)`) constrains `g` to be
     //    independent of `y` — MUST NOT be unsoundly dropped as a definition of `f`!
-    const std::string extra_var_unsat = R"(
-        (set-logic UF)
-        (set-option :fmb-mode "only")
-        (set-option :timeout 800)
-        (declare-sort S 0)
-        (declare-fun f (S) S)
-        (declare-fun g (S S) S)
-        (declare-const a S)
-        (declare-const b S)
-        (assert (forall ((x S) (y S)) (= (f x) (g x y))))
-        (assert (not (= (g a a) (g a b))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(extra_var_unsat)) == "unknown");
+    // Moved to tests/regress/fmb/fmb_function_def_elimination_and_soundness_01.smt2
 
     // 4. Soundness: recursive equation `∀x. f(x) = g(f(x))` with `g(x) != x` is UNSAT — NEVER sat!
-    const std::string rec_unsat = R"(
-        (set-logic UF)
-        (set-option :fmb-mode "only")
-        (set-option :timeout 800)
-        (declare-sort S 0)
-        (declare-fun f (S) S)
-        (declare-fun g (S) S)
-        (assert (forall ((x S)) (= (f x) (g (f x)))))
-        (assert (forall ((x S)) (not (= (g x) x))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(rec_unsat)) == "unknown");
+    // Moved to tests/regress/fmb/fmb_function_def_elimination_and_soundness_02.smt2
 
     // 5. Binary endofunction symmetry-breaking soundness: non-commutative quasigroup of order 4!
-    const std::string bin_endo_smt = R"(
-        (set-logic UF)
-        (set-option :fmb-mode "only")
-        (set-option :produce-models true)
-        (set-option :model-check-mode true)
-        (declare-sort Q 0)
-        (declare-fun op (Q Q) Q)
-        (declare-const e Q)
-        (declare-const a Q)
-        (declare-const b Q)
-        (assert (distinct e a b))
-        (assert (forall ((x Q)) (= (op e x) x)))
-        (assert (forall ((x Q)) (= (op x e) x)))
-        (assert (forall ((x Q) (y Q)) (exists ((z Q)) (= (op x z) y))))
-        (assert (forall ((x Q) (y Q)) (exists ((z Q)) (= (op z x) y))))
-        (assert (not (= (op a b) (op b a))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(bin_endo_smt)) == "sat");
+    // Moved to tests/regress/fmb/fmb_function_def_elimination_and_soundness_03.smt2
 
     // 6. Model API (`get_model_func_interps` + `get_model_sort_universes` + `format_model`)
     //    on mixed Uninterpreted + Enum DT + small BitVec, plus tautological unused BV4 quantifier!

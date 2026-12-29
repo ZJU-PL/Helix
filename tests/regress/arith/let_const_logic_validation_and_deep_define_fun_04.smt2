@@ -1,0 +1,7 @@
+(set-logic QF_IDL)
+(declare-fun x () Int)
+(declare-fun y () Int)
+(assert (let ((z 0)) (<= (- x y) z)))
+(assert (< y x))
+(set-info :status unsat)
+(check-sat)

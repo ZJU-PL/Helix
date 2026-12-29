@@ -1,0 +1,7 @@
+(set-logic QF_NIA)
+(declare-const x Int) (declare-const y Int)
+(assert (> x 1)) (assert (< x 7))
+(assert (> y 1)) (assert (< y 7))
+(assert (= (* x y) 7))
+(set-info :status unsat)
+(check-sat)

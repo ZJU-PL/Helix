@@ -1,0 +1,12 @@
+(set-logic UFDT)
+(set-option :fo-sup-mode "only")
+(declare-sort E 0)
+(declare-datatype List ((nil) (cons (hd E) (tl List))))
+(define-fun is_nil ((xs List)) Bool
+    (match xs ((nil true) ((cons h t) false))))
+(declare-const e E)
+(declare-const xs List)
+(assert (forall ((x List)) (=> (is_nil x) (= x nil))))
+(assert (= (cons e xs) xs))
+(set-info :status unsat)
+(check-sat)

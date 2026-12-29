@@ -1,0 +1,8 @@
+(set-logic QF_LRA)
+(declare-fun x () Real)
+(declare-fun y () Real)
+(assert (let ((z 0.0) (o 1.0))
+    (let ((s (+ z (* x o))))
+        (and (= (* s z) 0.0) (= s 3.5) (= y (* x (+ o o))) (> y 6.0)))))
+(set-info :status sat)
+(check-sat)

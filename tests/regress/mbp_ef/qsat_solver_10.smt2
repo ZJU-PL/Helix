@@ -1,0 +1,8 @@
+(set-logic ALL)
+(set-option :qsat-solver on)
+(set-option :ef-solver off)
+(assert (forall ((a (Array Int Int)) (i Int))
+          (exists ((b (Array Int Int)))
+            (and (= b a) (= (select b i) (+ (select a i) 1))))))
+(set-info :status unsat)
+(check-sat)

@@ -1,0 +1,10 @@
+(set-logic UFLIA)
+(set-option :induct-mode "only")
+(define-fun-rec ack ((m Int) (n Int)) Int
+    (ite (<= m 0) (+ n 1)
+         (ite (<= n 0) (ack (- m 1) 1)
+              (ack (- m 1) (ack m (- n 1))))))
+(assert (not (forall ((m Int) (n Int))
+    (=> (and (>= m 0) (>= n 0)) (> (ack m n) 0)))))
+(set-info :status unsat)
+(check-sat)

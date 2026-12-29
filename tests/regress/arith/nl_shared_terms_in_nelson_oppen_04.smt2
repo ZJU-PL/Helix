@@ -1,0 +1,8 @@
+(set-option :produce-models true)
+(set-option :model-check-mode true)
+(set-logic QF_AUFLRA)
+(declare-fun A () (Array Real Bool))
+(declare-fun r1 () Real)
+(assert (select A (- (- r1))))
+(set-info :status sat)
+(check-sat)

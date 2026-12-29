@@ -1,0 +1,7 @@
+(set-logic UFLIA)
+(set-option :fo-sup-mode "only")
+(declare-fun Dummy (Int) Bool)
+(assert (forall ((x Int)) (Dummy x)))
+(assert (= 0 1))
+(set-info :status unsat)
+(check-sat)

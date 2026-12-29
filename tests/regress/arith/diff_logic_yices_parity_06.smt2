@@ -1,0 +1,7 @@
+(set-logic QF_RDL)
+(set-option :diff-logic-fast true)
+(declare-const b Bool) (declare-const x Real) (declare-const y Real)
+(assert (= x 1.0)) (assert (= y 2.0))
+(assert (< (ite b x y) 0.5))
+(set-info :status unsat)
+(check-sat)

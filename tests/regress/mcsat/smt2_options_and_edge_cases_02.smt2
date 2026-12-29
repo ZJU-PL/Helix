@@ -1,0 +1,6 @@
+(set-logic QF_LIA)
+(set-option :mcsat on)
+(declare-const x Int) (declare-const y Int)
+(assert (= (+ (* 2 x) (* 2 y)) 3))
+(set-info :status unsat)
+(check-sat)

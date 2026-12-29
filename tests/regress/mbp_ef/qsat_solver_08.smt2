@@ -1,0 +1,6 @@
+(set-logic ALL)
+(set-option :qsat-solver on)
+(set-option :ef-solver off)
+(assert (forall ((x (_ BitVec 4))) (exists ((y (_ BitVec 4))) (bvult y x))))
+(set-info :status unsat)
+(check-sat)

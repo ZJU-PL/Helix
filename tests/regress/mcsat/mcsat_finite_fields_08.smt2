@@ -1,0 +1,7 @@
+(set-logic QF_FF)
+(set-option :model-check-mode true)
+(define-sort F2 () (_ FiniteField 2))
+(declare-const a F2) (declare-const b F2)
+(assert (distinct a b))
+(set-info :status sat)
+(check-sat)

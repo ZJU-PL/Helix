@@ -1,0 +1,8 @@
+(set-logic QF_NIA)
+(set-option :mcsat on)
+(set-option :mcsat-na-bound true)
+(set-option :mcsat-na-bound-max 3)
+(declare-const x Int)
+(assert (= x 5))
+(set-info :status unsat)
+(check-sat)

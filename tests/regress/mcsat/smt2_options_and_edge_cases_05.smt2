@@ -1,0 +1,8 @@
+(set-logic ALL)
+(set-option :model-check-mode true)
+(declare-const x Real) (declare-const y Real)
+(assert (= (* x x) 2.0))
+(assert (= (* y y) 3.0))
+(assert (> (* x y) 0.0))
+(set-info :status sat)
+(check-sat)

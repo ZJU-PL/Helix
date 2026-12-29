@@ -1,0 +1,8 @@
+(set-logic QF_LRA)
+(set-option :mcsat on)
+(set-option :model-check-mode true)
+(declare-const x Real) (declare-const y Real)
+(assert (= (+ x y) 5.0))
+(assert (= (- x y) 1.0))
+(set-info :status sat)
+(check-sat)

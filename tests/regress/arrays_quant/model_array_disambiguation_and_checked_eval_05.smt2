@@ -1,0 +1,8 @@
+(set-logic QF_ALIA)
+(declare-fun A () (Array (Array Int Bool) Int))
+(declare-fun B () (Array Int Bool))
+(assert (= (select A B) 2698))
+(assert (= A (store A (store B 825 false) (- 93))))
+(assert (= (select B 825) false))
+(set-info :status unsat)
+(check-sat)

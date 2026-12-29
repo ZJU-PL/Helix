@@ -1,0 +1,5 @@
+(set-logic QF_NIA)
+(declare-const x Int) (declare-const y Int) (declare-const z Int)
+(assert (= (+ (* x x) (* y y)) (+ (* 4 z) 3)))
+(set-info :status unsat)
+(check-sat)

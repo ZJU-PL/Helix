@@ -1,0 +1,8 @@
+(set-logic ALL)
+(set-option :mcsat on)
+(set-option :model-check-mode true)
+(declare-const i Int) (declare-const j Int)
+(assert (not (= i j)))
+(assert (not (= (select (store ((as const (Array Int Int)) 5) i 7) j) 5)))
+(set-info :status unsat)
+(check-sat)

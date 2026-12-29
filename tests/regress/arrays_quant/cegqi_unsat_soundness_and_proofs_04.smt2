@@ -1,0 +1,7 @@
+(set-option :produce-proofs true)
+(set-option :proof-check-mode true)
+(set-logic UFDTLIA)
+(declare-datatypes ((Opt 0)) (((None) (Some (val Int)))))
+(assert (forall ((o Opt)) (not ((_ is None) o))))
+(set-info :status unsat)
+(check-sat)

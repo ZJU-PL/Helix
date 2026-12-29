@@ -1,0 +1,7 @@
+(set-logic QF_NRA)
+(declare-const x Real) (declare-const y Real) (declare-const z Real)
+(assert (= x y))
+(assert (= z 0.0))
+(assert (distinct (/ x z) (/ y z)))
+(set-info :status unsat)
+(check-sat)

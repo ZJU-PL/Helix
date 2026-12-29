@@ -1,0 +1,6 @@
+(set-logic LIA)
+(set-option :qsat-solver on)
+(set-option :ef-solver off)
+(assert (forall ((x Int)) (exists ((y Int)) (and (> y x) (< y (+ x 1))))))
+(set-info :status unsat)
+(check-sat)

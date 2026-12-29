@@ -145,14 +145,7 @@ static void test_diff_logic_and_transitive_prop() {
     std::string rr_fw = run_smt2(rdl_sat, {{":diff-logic-fast", "true"}});
     CHECK(rr_fw.find("sat") != std::string::npos && rr_fw.find("error") == std::string::npos);
 
-    const std::string rdl_unsat = R"(
-        (set-logic QF_RDL)
-        (declare-const x Real) (declare-const y Real)
-        (assert (<= (- x y) 1.0))
-        (assert (< (- y x) (- 1.0)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(rdl_unsat, {{":diff-logic-fast", "true"}})) == "unsat");
+    // Moved to tests/regress/arith/diff_logic_and_transitive_prop_01.smt2
 
     const std::string tp_smt = R"(
         (set-logic QF_LIA)
@@ -165,15 +158,7 @@ static void test_diff_logic_and_transitive_prop() {
     CHECK(trim(run_smt2(tp_smt, {{":la-transitive-prop", "true"}})) == "unsat");
     CHECK(trim(run_smt2(tp_smt, {{":la-transitive-prop", "false"}})) == "unsat");
 
-    const std::string big_idl = R"(
-        (set-logic QF_IDL)
-        (declare-const x Int) (declare-const y Int)
-        (assert (<= (- x y) 9223372036854775807))
-        (assert (<= (- y x) 9223372036854775807))
-        (assert (< x y))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(big_idl, {{":diff-logic-fast", "true"}})) == "sat");
+    // Moved to tests/regress/arith/diff_logic_and_transitive_prop_02.smt2
 
     std::cout << "[PASS] test_diff_logic_and_transitive_prop\n";
     ++g_passed;
@@ -362,25 +347,9 @@ static void test_diff_logic_yices_parity() {
     }
 
     // 6. Clean fallback on INT64 overflow, > 4096 vars, non-DL terms, cores, and proofs.
-    const std::string idl_overflow = R"(
-        (set-logic QF_IDL)
-        (declare-const x Int) (declare-const y Int) (declare-const z Int)
-        (assert (<= (- x y) 9223372036854775807))
-        (assert (<= (- y z) 9223372036854775807))
-        (assert (< (- z x) (- 18446744073709551614)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(idl_overflow, {{":diff-logic-fast", "true"}})) == "unsat");
+    // Moved to tests/regress/arith/diff_logic_yices_parity_01.smt2
 
-    const std::string idl_int64_min_neg = R"(
-        (set-logic QF_IDL)
-        (set-option :model-check-mode true)
-        (declare-const x Int) (declare-const y Int)
-        (assert (or (not (<= (- x y) (- 9223372036854775808))) false))
-        (assert (= (- x y) (- 9223372036854775807)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(idl_int64_min_neg, {{":diff-logic-fast", "true"}})) == "sat");
+    // Moved to tests/regress/arith/diff_logic_yices_parity_02.smt2
 
     const std::string idl_core_fallback = R"(
         (set-logic QF_IDL)
@@ -396,36 +365,11 @@ static void test_diff_logic_yices_parity() {
     CHECK(r_core.find("unsat\n") == 0 && r_core.find("a1") != std::string::npos &&
           r_core.find("a2") != std::string::npos);
 
-    const std::string idl_fallback_inc = R"(
-        (set-logic QF_IDL)
-        (set-option :model-check-mode true)
-        (declare-const x Int) (declare-const y Int) (declare-const z Int)
-        (assert (<= (- x y) 3))
-        (check-sat)
-        (push 1)
-        (assert (= (- y z) 9223372036854775807))
-        (assert (= (- x z) 9223372036854775808))
-        (assert (< (- x y) 1))
-        (check-sat)
-        (pop 1)
-        (assert (<= (- y x) (- 4)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(idl_fallback_inc, {{":diff-logic-fast", "true"}})) == "sat\nunsat\nunsat");
+    // Moved to tests/regress/arith/diff_logic_yices_parity_03.smt2
 
     // Regression (fuzz_dl seed=42180, 42192): non-small axiom costs (e.g. INT64_MIN, -2^64)
     // must set overflow_ and fall back cleanly to LinArSolve instead of being dropped.
-    const std::string idl_axiom_non_small = R"(
-        (set-logic QF_IDL)
-        (set-option :produce-models true)
-        (set-option :model-check-mode true)
-        (declare-const x0 Int) (declare-const x3 Int) (declare-const x8 Int)
-        (assert (= (- x0 x8) 4611686018427387904))
-        (assert (not (>= (- x3 x8) (- 9223372036854775807))))
-        (assert (< (- x3 x8) (- 18446744073709551616)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(idl_axiom_non_small, {{":diff-logic-fast", "true"}})) == "sat");
+    // Moved to tests/regress/arith/diff_logic_yices_parity_04.smt2
 
     // Regression (fuzz_dl seed=45562 & 42928): tautology assumption or redundant singleton
     // assumption when base assertions are already unsat must return () under :core.minimize.
@@ -476,23 +420,9 @@ static void test_diff_logic_yices_parity() {
 
     // Regression: numeric ITE inside comparisons must fall back cleanly to LinArSolve
     // instead of treating (ite b x y) as an unconstrained opaque DL vertex.
-    const std::string idl_num_ite_unsat = R"(
-        (set-logic QF_IDL)
-        (declare-const b Bool) (declare-const x Int) (declare-const y Int)
-        (assert (= x 0)) (assert (= y 0))
-        (assert (= (ite b x y) 5))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(idl_num_ite_unsat, {{":diff-logic-fast", "true"}})) == "unsat");
+    // Moved to tests/regress/arith/diff_logic_yices_parity_05.smt2
 
-    const std::string rdl_num_ite_unsat = R"(
-        (set-logic QF_RDL)
-        (declare-const b Bool) (declare-const x Real) (declare-const y Real)
-        (assert (= x 1.0)) (assert (= y 2.0))
-        (assert (< (ite b x y) 0.5))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(rdl_num_ite_unsat, {{":diff-logic-fast", "true"}})) == "unsat");
+    // Moved to tests/regress/arith/diff_logic_yices_parity_06.smt2
 
     // Regression: DiffLogicSolver::evaluate must handle numeric ITE in get-value.
     const std::string rdl_get_value_ite = R"(
@@ -570,34 +500,10 @@ static void test_diff_logic_yices_parity() {
     std::string r_qm = trim(run_smt2(idl_quoted_model, {{":diff-logic-fast", "true"}}));
     CHECK(r_qm.find("(define-fun |a b| () Int (- 5))") != std::string::npos);
 
-    const std::string rdl_bigrat = R"(
-        (set-logic QF_RDL)
-        (set-option :produce-models true)
-        (set-option :model-check-mode true)
-        (declare-const x0 Real) (declare-const x1 Real)
-        (assert (< (- x0 x1) (/ 1.0 1000000000000000000000000000000000000000000000000000000000007.0)))
-        (assert (<= (- x1 x0) (- (/ 1.0 1000000000000000000000000000000000000000000000000000000000009.0))))
-        (check-sat)
-        (push 1)
-        (assert (<= (- x1 x0) (- (/ 1.0 1000000000000000000000000000000000000000000000000000000000007.0))))
-        (check-sat)
-        (pop 1)
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(rdl_bigrat, {{":diff-logic-fast", "true"}})) == "sat\nunsat\nsat");
+    // Moved to tests/regress/arith/diff_logic_yices_parity_07.smt2
 
     // Regression: completeness_ must reset across calls so recovery after rlimit/timeout returns sat.
-    const std::string idl_rlimit_recover = R"(
-        (set-logic QF_IDL)
-        (declare-const a Int) (declare-const b Int) (declare-const c Int) (declare-const d Int)
-        (assert (or (< a b) (< b c)))
-        (assert (or (< c d) (< d a)))
-        (set-option :reproducible-resource-limit 1)
-        (check-sat)
-        (set-option :reproducible-resource-limit 0)
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(idl_rlimit_recover, {{":diff-logic-fast", "true"}})) == "unknown\nsat");
+    // Moved to tests/regress/arith/diff_logic_yices_parity_08.smt2
 
     // Adaptive routing policy checks (Yices2-style RDL density/size dispatch + IDL full cap).
     CHECK(dl::DiffLogicSolver::should_use_fw(false, 150, 200, 50));      // small RDL -> FW
@@ -763,26 +669,9 @@ static void test_nl_shared_terms_in_nelson_oppen() {
     // Regression (Iter 6 CHK_QF_AUFNIA): nonlinear terms only equated via CClosure/Arrays
     // (e.g. inside store(A, K, (* x x))) had no LA bounds/rows yet, so check_nelson_oppen()
     // skipped them and returned sat on unsat formulas like (select (store A K (* x x)) K) = 2.
-    const std::string store_mul_unsat = R"(
-        (set-logic QF_AUFNIA)
-        (declare-fun A () (Array Int Int))
-        (declare-fun K () Int)
-        (declare-fun x () Int)
-        (assert (= (store A K (* x x)) A))
-        (assert (= (select A K) 2))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(store_mul_unsat)) == "unsat");
+    // Moved to tests/regress/arith/nl_shared_terms_in_nelson_oppen_01.smt2
 
-    const std::string select_store_mul_unsat = R"(
-        (set-logic QF_AUFNIA)
-        (declare-fun A () (Array Int Int))
-        (declare-fun K () Int)
-        (declare-fun x () Int)
-        (assert (= (select (store A K (* x x)) K) 2))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(select_store_mul_unsat)) == "unsat");
+    // Moved to tests/regress/arith/nl_shared_terms_in_nelson_oppen_02.smt2
 
     const std::string store_mul_abs_sat = R"(
         (set-option :produce-models true)
@@ -800,67 +689,17 @@ static void test_nl_shared_terms_in_nelson_oppen() {
 
     // Regression (Iter 33 CHK_QF_AUFLRA): multiple CC terms aliasing the same unconstrained
     // LinVar (e.g. r1 and (- (- r1)) or (+ r1 0.0)) must still be merged by check_nelson_oppen().
-    const std::string alias_neg_neg_unsat = R"(
-        (set-logic QF_AUFLRA)
-        (declare-fun A () (Array Real Bool))
-        (declare-fun r1 () Real)
-        (assert (select A r1))
-        (assert (not (select A (- (- r1)))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(alias_neg_neg_unsat)) == "unsat");
+    // Moved to tests/regress/arith/nl_shared_terms_in_nelson_oppen_03.smt2
 
-    const std::string alias_neg_neg_sat = R"(
-        (set-option :produce-models true)
-        (set-option :model-check-mode true)
-        (set-logic QF_AUFLRA)
-        (declare-fun A () (Array Real Bool))
-        (declare-fun r1 () Real)
-        (assert (select A (- (- r1))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(alias_neg_neg_sat)) == "sat");
+    // Moved to tests/regress/arith/nl_shared_terms_in_nelson_oppen_04.smt2
 
-    const std::string alias_plus_zero_sat = R"(
-        (set-option :produce-models true)
-        (set-option :model-check-mode true)
-        (set-logic QF_AUFLRA)
-        (declare-fun A () (Array Real Bool))
-        (declare-fun r1 () Real)
-        (assert (select A (+ r1 0.0)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(alias_plus_zero_sat)) == "sat");
+    // Moved to tests/regress/arith/nl_shared_terms_in_nelson_oppen_05.smt2
 
     // Regression (Iter 54 CHK_QF_ANRA): div-by-zero model lookup must apply core_preproc
     // elim_defs_ (e.g. r4 -> r1 or r1 -> 0.0) before querying clausifier_.find_arith_aux().
-    const std::string div0_elim_chain = R"(
-        (set-option :produce-models true)
-        (set-option :model-check-mode true)
-        (set-logic QF_NRA)
-        (declare-fun r1 () Real)
-        (declare-fun r2 () Real)
-        (declare-fun r4 () Real)
-        (declare-fun r8 () Real)
-        (assert (= r1 r4))
-        (assert (< (- r2) (* 78839182.0 r4)))
-        (assert (> r2 r1 r8 (- r2) (/ r1 (* 78839182.0 r4))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(div0_elim_chain)) == "sat");
+    // Moved to tests/regress/arith/nl_shared_terms_in_nelson_oppen_06.smt2
 
-    const std::string div0_elim_const = R"(
-        (set-option :produce-models true)
-        (set-option :model-check-mode true)
-        (set-logic QF_NRA)
-        (declare-fun r1 () Real)
-        (declare-fun r4 () Real)
-        (assert (= r1 0.0))
-        (assert (= r4 0.0))
-        (assert (= (/ r1 r4) (- 2.0)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(div0_elim_const)) == "sat");
+    // Moved to tests/regress/arith/nl_shared_terms_in_nelson_oppen_07.smt2
 
     std::cout << "[PASS] test_nl_shared_terms_in_nelson_oppen\n";
     ++g_passed;
@@ -870,43 +709,13 @@ static void test_let_const_logic_validation_and_deep_define_fun() {
     // Regression (SMT-LIB QF_LRA LassoRanker): validate_term_for_logic must propagate
     // let-bound numeric constants (including simultaneous/chained bindings) so linear
     // products like (* x c) are accepted in QF_LRA/QF_LIA/QF_IDL.
-    const std::string lra_let_const = R"(
-        (set-logic QF_LRA)
-        (declare-fun x () Real)
-        (declare-fun y () Real)
-        (assert (let ((z 0.0) (o 1.0))
-            (let ((s (+ z (* x o))))
-                (and (= (* s z) 0.0) (= s 3.5) (= y (* x (+ o o))) (> y 6.0)))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(lra_let_const)) == "sat");
+    // Moved to tests/regress/arith/let_const_logic_validation_and_deep_define_fun_01.smt2
 
-    const std::string lra_let_const_unsat = R"(
-        (set-logic QF_LRA)
-        (declare-fun x () Real)
-        (assert (let ((o 1.0)) (and (= (* x o) 2.0) (< x 1.0))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(lra_let_const_unsat)) == "unsat");
+    // Moved to tests/regress/arith/let_const_logic_validation_and_deep_define_fun_02.smt2
 
-    const std::string lia_let_mod = R"(
-        (set-logic QF_LIA)
-        (declare-fun x () Int)
-        (assert (let ((k 5)) (= (mod x k) 3)))
-        (assert (= x 8))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(lia_let_mod)) == "sat");
+    // Moved to tests/regress/arith/let_const_logic_validation_and_deep_define_fun_03.smt2
 
-    const std::string idl_let_zero = R"(
-        (set-logic QF_IDL)
-        (declare-fun x () Int)
-        (declare-fun y () Int)
-        (assert (let ((z 0)) (<= (- x y) z)))
-        (assert (< y x))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(idl_let_zero)) == "unsat");
+    // Moved to tests/regress/arith/let_const_logic_validation_and_deep_define_fun_04.smt2
 
     // Rejected assertion must prevent check-sat from unsoundly reporting sat.
     const std::string rejected_assert_no_sat = R"(
@@ -923,34 +732,11 @@ static void test_let_const_logic_validation_and_deep_define_fun() {
 
     // Regression (smtfuzz UFLIA/LIA): ground constant (abs ...), (div ...), (mod ...), (to_int ...)
     // inside `*` must be recognized as linear constants in linear logics.
-    const std::string linear_const_abs_mul = R"(
-        (set-logic UFLIA)
-        (declare-fun x () Int)
-        (assert (= (* 2 (abs (- 3)) (div 10 3) (mod 11 4) x) 54))
-        (assert (= x 1))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(linear_const_abs_mul,
-                        {{":produce-models", "true"}, {":model-check-mode", "true"}})) == "sat");
+    // Moved to tests/regress/arith/let_const_logic_validation_and_deep_define_fun_05.smt2
 
-    const std::string linear_const_abs_mul_unsat = R"(
-        (set-logic LIA)
-        (declare-fun x () Int)
-        (assert (= (* 54 (abs 54) (abs (- 1)) x) 5832))
-        (assert (not (= x 2)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(linear_const_abs_mul_unsat,
-                        {{":produce-proofs", "true"}, {":proof-check-mode", "true"}})) == "unsat");
+    // Moved to tests/regress/arith/let_const_logic_validation_and_deep_define_fun_06.smt2
 
-    const std::string linear_const_to_int_mul = R"(
-        (set-logic AUFLIRA)
-        (declare-fun x () Int)
-        (assert (= (* (to_int 2.9) (abs (+ 1 2)) x) 12))
-        (assert (not (= x 2)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(linear_const_to_int_mul)) == "unsat");
+    // Moved to tests/regress/arith/let_const_logic_validation_and_deep_define_fun_07.smt2
 
     // Regression (SMT-LIB QF_UFLRA cpachecker-induction-svcomp14):
     // Deep define-fun chains must expand iteratively without stack overflow.

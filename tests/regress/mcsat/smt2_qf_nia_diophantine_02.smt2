@@ -1,0 +1,6 @@
+(set-logic QF_NIA)
+(set-option :model-check-mode true)
+(declare-const x Int) (declare-const y Int) (declare-const z Int)
+(assert (= (+ (* x x) (* y y) (* z z)) 194))
+(set-info :status sat)
+(check-sat)

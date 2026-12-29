@@ -1,0 +1,7 @@
+(set-logic UFLIA)
+(set-option :induct-mode "only")
+(declare-fun f (Int) Int)
+(assert (forall ((n Int)) (= (f n) (ite (= n 0) 1 (+ 2 (f (- n 1)))))))
+(assert (not (forall ((n Int)) (=> (>= n 0) (>= (f n) 1)))))
+(set-info :status unsat)
+(check-sat)

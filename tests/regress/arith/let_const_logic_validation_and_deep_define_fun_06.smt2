@@ -1,0 +1,8 @@
+(set-logic LIA)
+(set-option :produce-proofs true)
+(set-option :proof-check-mode true)
+(declare-fun x () Int)
+(assert (= (* 54 (abs 54) (abs (- 1)) x) 5832))
+(assert (not (= x 2)))
+(set-info :status unsat)
+(check-sat)

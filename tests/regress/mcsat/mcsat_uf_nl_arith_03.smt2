@@ -1,0 +1,8 @@
+(set-logic QF_UFNIA)
+(set-option :model-check-mode true)
+(declare-fun f (Int) Int)
+(declare-const x Int)
+(assert (= (+ (* x x) (- (* 2 x)) 1) 0))
+(assert (not (= (f x) (f 1))))
+(set-info :status unsat)
+(check-sat)

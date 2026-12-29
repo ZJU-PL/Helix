@@ -1,0 +1,11 @@
+(set-logic UFDT)
+(set-option :induct-mode "only")
+(declare-datatype Nat ((zero) (succ (pred Nat))))
+(define-fun-rec le_nat ((x Nat) (y Nat)) Bool
+    (match x ((zero true)
+              ((succ x1) (match y ((zero false)
+                                   ((succ y1) (le_nat x1 y1))))))))
+(assert (not (forall ((x Nat) (y Nat))
+    (=> (and (le_nat x y) (le_nat y x)) (= x y)))))
+(set-info :status unsat)
+(check-sat)

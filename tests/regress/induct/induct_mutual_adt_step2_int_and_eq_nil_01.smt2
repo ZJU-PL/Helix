@@ -1,0 +1,8 @@
+(set-logic UFDTLIA)
+(set-option :induct-mode "only")
+(declare-datatypes ((Lst 0)) (((nil) (cons (hd Int) (tl Lst)))))
+(declare-fun len (Lst) Int)
+(assert (forall ((xs Lst)) (= (len xs) (ite (= xs nil) 0 (+ 1 (len (tl xs)))))))
+(assert (not (forall ((xs Lst)) (>= (len xs) 0))))
+(set-info :status unsat)
+(check-sat)

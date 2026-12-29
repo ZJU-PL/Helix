@@ -235,35 +235,9 @@ static void test_core_preproc() {
 
     // Symmetry breaking (positive invariant + negative non-invariant)
     {
-        const std::string sym_unsat = R"(
-            (set-logic QF_UF)
-            (declare-sort C 0)
-            (declare-const c0 C) (declare-const c1 C) (declare-const c2 C)
-            (declare-const t0 C) (declare-const t1 C) (declare-const t2 C) (declare-const t3 C)
-            (assert (distinct c0 c1 c2))
-            (assert (distinct t0 t1 t2 t3))
-            (assert (or (= t0 c0) (= t0 c1) (= t0 c2)))
-            (assert (or (= t1 c0) (= t1 c1) (= t1 c2)))
-            (assert (or (= t2 c0) (= t2 c1) (= t2 c2)))
-            (assert (or (= t3 c0) (= t3 c1) (= t3 c2)))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(sym_unsat, {{":symmetry-breaking", "true"}})) == "unsat");
+        // Moved to tests/regress/dpll/core_preproc_01.smt2
 
-        const std::string non_sym_sat = R"(
-            (set-logic QF_UF)
-            (set-option :produce-models true)
-            (set-option :model-check-mode true)
-            (declare-sort C 0)
-            (declare-const c0 C) (declare-const c1 C) (declare-const c2 C)
-            (declare-const t0 C) (declare-const t1 C)
-            (assert (distinct c0 c1 c2))
-            (assert (or (= t0 c0) (= t0 c1) (= t0 c2)))
-            (assert (or (= t1 c0) (= t1 c1) (= t1 c2)))
-            (assert (= t0 c2)) (assert (= t1 c1))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(non_sym_sat, {{":symmetry-breaking", "true"}})) == "sat");
+        // Moved to tests/regress/dpll/core_preproc_02.smt2
     }
 
     // Nested ITE flattener + negative-divisor Euclidean div/mod
@@ -283,14 +257,7 @@ static void test_core_preproc() {
         CHECK(out.find("(b false)") != std::string::npos);
         CHECK(out.find("(x 20)") != std::string::npos);
 
-        const std::string div_neg = R"(
-            (set-logic QF_LIA)
-            (declare-const x Int)
-            (assert (or (distinct (div x (- 3)) (- (div x 3)))
-                        (distinct (mod x (- 3)) (mod x 3))))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(div_neg)) == "unsat");
+        // Moved to tests/regress/dpll/core_preproc_03.smt2
     }
 
     // Nullary ADT constructors must never be eliminated as uninterpreted constants
@@ -339,20 +306,7 @@ static void test_core_preproc() {
         CHECK(conflict_asserts.size() == 1);
 
         // End-to-end QF_UFDT / UFDT soundness, model check, and unsat-core regressions
-        const std::string enum_unsat = R"(
-            (set-logic UFDT)
-            (set-option :produce-models true)
-            (set-option :model-check-mode true)
-            (declare-datatype Enum1 ((E0) (E1) (E2) (E3) (E4)))
-            (declare-datatype Enum2 ((D0) (D1) (D2) (D3)))
-            (declare-const k_Enum2_1 Enum2)
-            (declare-fun f1 (Enum2 Enum2) Enum2)
-            (assert (= D2 D0))
-            (assert (not (= E3 E2)))
-            (assert (not (not (= D0 (f1 k_Enum2_1 D1)))))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(enum_unsat, {{":core-preproc", "true"}})) == "unsat");
+        // Moved to tests/regress/dpll/core_preproc_04.smt2
 
         const std::string enum_sat_mc = R"(
             (set-logic UFDT)
@@ -443,14 +397,7 @@ static void test_clausifier_gate_cache() {
     CHECK(!l_after_pop.is_null());
 
     // End-to-end SMT-LIB check for ITE self-branch identity: (ite c a (not c)) != (or (not c) a) is UNSAT
-    const std::string ite_id = R"(
-        (set-logic QF_UF)
-        (declare-const c Bool)
-        (declare-const a Bool)
-        (assert (distinct (ite c a (not c)) (or (not c) a)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(ite_id)) == "unsat");
+    // Moved to tests/regress/dpll/clausifier_gate_cache_01.smt2
 
     // End-to-end: proof mode disables GateCache cleanly
     {
@@ -875,15 +822,7 @@ static void test_tidy_quantifiers() {
         (assert (not (P 3 7)))
         (check-sat)
     )")) == "unsat");
-    CHECK(trim(run_smt2(R"(
-        (set-logic UF)
-        (declare-sort S 0)
-        (declare-fun R (S S) Bool)
-        (declare-const c S)
-        (assert (forall ((x S)) (exists ((y S)) (R x y))))
-        (assert (not (exists ((z S)) (R c z))))
-        (check-sat)
-    )")) == "unsat");
+    // Moved to tests/regress/dpll/tidy_quantifiers_01.smt2
 
     std::cout << "[PASS] test_tidy_quantifiers\n";
     ++g_passed;
@@ -979,36 +918,12 @@ static void test_unconstrained_simp_and_models() {
     )");
 
     // 4. Unsat preservation (must NOT over-simplify boundary BV comparisons or even bvmul)
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_AUFBVLIA)
-        (declare-fun x0 () (_ BitVec 10)) (declare-fun x1 () (_ BitVec 10))
-        (assert (bvugt x0 (_ bv1022 10)))
-        (assert (bvult x0 x1))
-        (check-sat)
-    )")) == "unsat");
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_AUFBVLIA)
-        (declare-fun x0 () (_ BitVec 10))
-        (assert (= (bvmul x0 (_ bv2 10)) (_ bv1 10)))
-        (check-sat)
-    )")) == "unsat");
+    // Moved to tests/regress/dpll/unconstrained_simp_and_models_01.smt2
+    // Moved to tests/regress/dpll/unconstrained_simp_and_models_02.smt2
 
     // 5. Real division nonlinear solve (z3test 3127 pattern) and NIRA integer gap (arith4 pattern)
-    CHECK(trim(run_smt2(R"(
-        (set-logic ALL)
-        (assert (not (forall ((a Real) (b Real)) (< b (/ 1.0 a) (/ 1.0 (- 2.0 a))))))
-        (check-sat)
-    )")) == "sat");
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_AUFNIRA)
-        (declare-fun v1 () Int) (declare-fun v2 () Int)
-        (declare-fun v3 () Int) (declare-fun v4 () Int)
-        (declare-fun v5 () Real)
-        (assert (= (to_real (* v1 v2)) (+ (to_real (* v3 v4)) v5)))
-        (assert (< v5 1.0))
-        (assert (> v5 0.0))
-        (check-sat)
-    )")) == "unsat");
+    // Moved to tests/regress/dpll/unconstrained_simp_and_models_03.smt2
+    // Moved to tests/regress/dpll/unconstrained_simp_and_models_04.smt2
 
     std::cout << "[PASS] test_unconstrained_simp_and_models\n";
     ++g_passed;

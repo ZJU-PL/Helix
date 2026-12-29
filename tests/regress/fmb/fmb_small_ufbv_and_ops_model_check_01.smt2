@@ -1,0 +1,8 @@
+(set-logic UFBV)
+(set-option :fmb-mode "only")
+(set-option :timeout 800)
+(declare-fun f ((_ BitVec 2)) (_ BitVec 2))
+(assert (forall ((x (_ BitVec 2)))
+    (distinct (f x) (_ bv0 2) (_ bv1 2) (_ bv2 2) (_ bv3 2))))
+(set-info :status unknown)
+(check-sat)

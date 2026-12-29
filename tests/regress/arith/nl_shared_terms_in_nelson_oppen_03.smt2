@@ -1,0 +1,7 @@
+(set-logic QF_AUFLRA)
+(declare-fun A () (Array Real Bool))
+(declare-fun r1 () Real)
+(assert (select A r1))
+(assert (not (select A (- (- r1)))))
+(set-info :status unsat)
+(check-sat)

@@ -1,0 +1,7 @@
+(set-logic QF_FF)
+(define-sort F () (_ FiniteField 13))
+(declare-const x F) (declare-const y F)
+(assert (= (ff.mul (ff.sub x y) (ff.sub x y)) #f0m13))
+(assert (distinct x y))
+(set-info :status unsat)
+(check-sat)

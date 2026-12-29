@@ -158,33 +158,11 @@ static void test_fo_sine_needle_in_haystack() {
 
 static void test_fo_sat_formulas_never_unsat() {
     // Satisfiable cyclic Skolem UF formula: MUST NOT return unsat!
-    const std::string sat1 = R"(
-        (set-logic UF)
-        (set-option :fo-sup-mode "only")
-        (set-option :timeout 600)
-        (declare-sort U 0)
-        (declare-fun R (U U) Bool)
-        (assert (forall ((x U)) (exists ((y U)) (R x y))))
-        (assert (forall ((x U)) (not (R x x))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(sat1)) == "unknown");
+    // Moved to tests/regress/fo/fo_sat_formulas_never_unsat_01.smt2
 
     // Satisfiable AVATAR backtracking test (branch 1 fails, branch 2 is SAT!):
     // MUST NOT return unsat!
-    const std::string sat2 = R"(
-        (set-logic UF)
-        (set-option :fo-sup-mode "only")
-        (set-option :timeout 600)
-        (declare-sort U 0)
-        (declare-fun P (U) Bool)
-        (declare-fun Q (U) Bool)
-        (declare-const a U)
-        (assert (or (forall ((x U)) (P x)) (forall ((y U)) (Q y))))
-        (assert (not (P a)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(sat2)) == "unknown");
+    // Moved to tests/regress/fo/fo_sat_formulas_never_unsat_02.smt2
 
     std::cout << "[PASS] test_fo_sat_formulas_never_unsat\n";
     ++g_passed;
@@ -212,16 +190,7 @@ static void test_fo_match_swap_and_predicate_factoring() {
 
     // Refutational completeness: Ordered Positive Predicate Factoring is REQUIRED for
     //   `(∀x,y. P(x) ∨ P(y)) ∧ (∀u,v. ¬P(u) ∨ ¬P(v))`!
-    const std::string factor_smt = R"(
-        (set-logic UF)
-        (set-option :fo-sup-mode "only")
-        (declare-sort U 0)
-        (declare-fun P (U) Bool)
-        (assert (forall ((x U) (y U)) (or (P x) (P y))))
-        (assert (forall ((u U) (v U)) (or (not (P u)) (not (P v)))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(factor_smt)) == "unsat");
+    // Moved to tests/regress/fo/fo_match_swap_and_predicate_factoring_01.smt2
 
     std::cout << "[PASS] test_fo_match_swap_and_predicate_factoring\n";
     ++g_passed;
@@ -230,24 +199,7 @@ static void test_fo_match_swap_and_predicate_factoring() {
 static void test_fo_der_cnf_dist_and_isabelle_encoding() {
     // Tests DER, small CNF distribution `(or (and A B) (and (not A) (not B)))`,
     // Isabelle `(=> (=> A false) false)` double-negation, and n-ary `=>` / chainable `=`:
-    const std::string smt = R"(
-        (set-logic UF)
-        (set-option :fo-sup-mode "only")
-        (declare-sort U 0)
-        (declare-fun in_s (U U) Bool)
-        (declare-fun sing (U) U)
-        (declare-const a U)
-        (declare-const b U)
-        (declare-const c U)
-        (assert (forall ((x U) (y U))
-            (or (and (not (= x y)) (not (in_s x (sing y))))
-                (and (= x y) (in_s x (sing y))))))
-        (assert (= a b c))
-        (assert (=> (=> (in_s a (sing c)) false) false))
-        (assert (=> (in_s b (sing a)) (in_s c (sing b)) false))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(smt)) == "unsat");
+    // Moved to tests/regress/fo/fo_der_cnf_dist_and_isabelle_encoding_01.smt2
 
     std::cout << "[PASS] test_fo_der_cnf_dist_and_isabelle_encoding\n";
     ++g_passed;
@@ -255,34 +207,10 @@ static void test_fo_der_cnf_dist_and_isabelle_encoding() {
 
 static void test_fo_ufdt_match_and_bool_arg_uf() {
     // UFDT with `match` + `define-fun-rec` + 1-step DT acyclicity:
-    const std::string dt_smt = R"(
-        (set-logic UFDT)
-        (set-option :fo-sup-mode "only")
-        (declare-sort E 0)
-        (declare-datatype List ((nil) (cons (hd E) (tl List))))
-        (define-fun is_nil ((xs List)) Bool
-            (match xs ((nil true) ((cons h t) false))))
-        (declare-const e E)
-        (declare-const xs List)
-        (assert (forall ((x List)) (=> (is_nil x) (= x nil))))
-        (assert (= (cons e xs) xs))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(dt_smt)) == "unsat");
+    // Moved to tests/regress/fo/fo_ufdt_match_and_bool_arg_uf_01.smt2
 
     // Bool-argument uninterpreted function via `@fo_bool` proxy sort:
-    const std::string bool_arg_smt = R"(
-        (set-logic UF)
-        (set-option :fo-sup-mode "only")
-        (declare-sort U 0)
-        (declare-fun f (Bool U) U)
-        (declare-const a U)
-        (declare-const c U)
-        (assert (forall ((b Bool) (x U)) (= (f b x) c)))
-        (assert (not (= (f true a) (f false a))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(bool_arg_smt)) == "unsat");
+    // Moved to tests/regress/fo/fo_ufdt_match_and_bool_arg_uf_02.smt2
 
     std::cout << "[PASS] test_fo_ufdt_match_and_bool_arg_uf\n";
     ++g_passed;
@@ -290,26 +218,7 @@ static void test_fo_ufdt_match_and_bool_arg_uf() {
 
 static void test_fo_avatar_freeze_thaw_and_bwd_unit_res() {
     // Exercises AVATAR multi-split backtracking, freeze/thaw immutability, and unit ground propagation:
-    const std::string smt = R"(
-        (set-logic UF)
-        (set-option :fo-sup-mode "only")
-        (declare-sort U 0)
-        (declare-fun f (U) U)
-        (declare-fun P (U) Bool)
-        (declare-fun Q (U) Bool)
-        (declare-const a U)
-        (declare-const b U)
-        (declare-const c U)
-        (assert (or (= (f a) b) (= (f a) c) (P a)))
-        (assert (or (not (= (f a) b)) (Q b)))
-        (assert (or (not (= (f a) c)) (Q c)))
-        (assert (forall ((x U)) (=> (P x) (Q x))))
-        (assert (not (Q a)))
-        (assert (not (Q b)))
-        (assert (not (Q c)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(smt)) == "unsat");
+    // Moved to tests/regress/fo/fo_avatar_freeze_thaw_and_bwd_unit_res_01.smt2
 
     std::cout << "[PASS] test_fo_avatar_freeze_thaw_and_bwd_unit_res\n";
     ++g_passed;
@@ -317,88 +226,19 @@ static void test_fo_avatar_freeze_thaw_and_bwd_unit_res() {
 
 static void test_fo_avatar_twin_bool_dt_and_smart_selection() {
     // 1. Regression: AVATAR newly interned opposite-polarity ground twin ALREADY true in SAT model!
-    const std::string twin_smt = R"(
-        (set-logic UF)
-        (set-option :fo-sup-mode "only")
-        (declare-sort S 0)
-        (declare-fun P (S) Bool)
-        (declare-fun Q (S) Bool)
-        (declare-fun R (S) Bool)
-        (declare-fun S1 (S) Bool)
-        (declare-const a S)
-        (declare-const b S)
-        (declare-const d S)
-        (declare-const e S)
-        (assert (or (P a) (Q b)))
-        (assert (or (R d) (S1 e)))
-        (assert (or (not (P a)) (R d)))
-        (assert (forall ((x S)) (P x)))
-        (assert (forall ((x S)) (not (R x))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(twin_smt)) == "unsat");
+    // Moved to tests/regress/fo/fo_avatar_twin_bool_dt_and_smart_selection_01.smt2
 
     // 2. Regression: UFDT Bool-field constructor triggers `@fo_bool` proxy axioms (`@fo_true != @fo_false`)!
-    const std::string box_smt = R"(
-        (set-logic UFDT)
-        (set-option :fo-sup-mode "only")
-        (declare-datatype Box ((box (val Bool))))
-        (declare-const b Box)
-        (assert (forall ((x Box) (y Box)) (= x y)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(box_smt)) == "unsat");
+    // Moved to tests/regress/fo/fo_avatar_twin_bool_dt_and_smart_selection_02.smt2
 
     // 3. Smart literal selection + Forward Subsumption Demodulation:
     //    `P(x) => f(x) = g(x)` + deep-embedding equality definition `holds(e, eq(x, y)) <=> ev(e, x) = ev(e, y)`!
-    const std::string sel_smt = R"(
-        (set-logic UFDT)
-        (set-option :fo-sup-mode "only")
-        (declare-sort Env 0)
-        (declare-sort Expr 0)
-        (declare-sort Form 0)
-        (declare-datatypes ((Nat 0)) (((S (p Nat)) (Z))))
-        (declare-fun add (Nat Nat) Nat)
-        (declare-fun ev (Env Expr) Nat)
-        (declare-fun holds (Env Form) Bool)
-        (declare-fun eqf (Expr Expr) Form)
-        (declare-fun e0 () Expr)
-        (declare-fun eS (Expr) Expr)
-        (declare-fun eP (Expr Expr) Expr)
-        (declare-const env Env)
-        (assert (forall ((e Env)) (= (ev e e0) Z)))
-        (assert (forall ((e Env) (x Expr)) (= (ev e (eS x)) (S (ev e x)))))
-        (assert (forall ((e Env) (x Expr) (y Expr)) (= (ev e (eP x y)) (add (ev e x) (ev e y)))))
-        (assert (forall ((y Nat)) (= (add Z y) y)))
-        (assert (forall ((x Nat) (y Nat)) (= (add (S x) y) (S (add x y)))))
-        (assert (forall ((e Env) (x Expr) (y Expr)) (= (= (ev e x) (ev e y)) (holds e (eqf x y)))))
-        (assert (not (holds env (eqf (eP (eS e0) (eS (eS e0))) (eS (eS (eS e0)))))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(sel_smt)) == "unsat");
+    // Moved to tests/regress/fo/fo_avatar_twin_bool_dt_and_smart_selection_03.smt2
 
     // 4. 2-literal Equality Resolution with smart selection:
     //    `holds(e, eqf(x, y)) \/ ev(e, x) != ev(e, y)` still derives unit reflexivity
     //    `holds(e, eqf(x, x))` even when `holds(...)` is KBO-larger and selected!
-    const std::string er2_smt = R"(
-        (set-logic UF)
-        (set-option :fo-sup-mode "only")
-        (declare-sort Env 0)
-        (declare-sort Expr 0)
-        (declare-sort Form 0)
-        (declare-sort Val 0)
-        (declare-fun ev (Env Expr) Val)
-        (declare-fun holds (Env Form) Bool)
-        (declare-fun eqf (Expr Expr) Form)
-        (declare-fun ok (Expr) Bool)
-        (declare-const env Env)
-        (declare-const a Expr)
-        (assert (forall ((e Env) (x Expr) (y Expr)) (or (holds e (eqf x y)) (not (= (ev e x) (ev e y))))))
-        (assert (forall ((e Env) (x Expr)) (or (not (holds e (eqf x x))) (ok x))))
-        (assert (not (ok a)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(er2_smt)) == "unsat");
+    // Moved to tests/regress/fo/fo_avatar_twin_bool_dt_and_smart_selection_04.smt2
 
     std::cout << "[PASS] test_fo_avatar_twin_bool_dt_and_smart_selection\n";
     ++g_passed;
@@ -442,74 +282,15 @@ static void test_fo_ur_res_fv_lpo_ground_cc_and_pure_pred() {
     }
 
     // 2. UR-Resolution on 4-literal Horn chain
-    const std::string ur_smt = R"(
-        (set-logic UF)
-        (set-option :fo-sup-mode "only")
-        (declare-sort U 0)
-        (declare-fun P1 (U) Bool)
-        (declare-fun P2 (U U) Bool)
-        (declare-fun P3 (U U) Bool)
-        (declare-fun Goal (U U) Bool)
-        (declare-const a U)
-        (declare-const b U)
-        (declare-const c U)
-        (assert (P1 a))
-        (assert (P2 a b))
-        (assert (P3 b c))
-        (assert (forall ((x U) (y U) (z U)) (=> (and (P1 x) (P2 x y) (P3 y z)) (Goal x z))))
-        (assert (not (Goal a c)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(ur_smt)) == "unsat");
+    // Moved to tests/regress/fo/fo_ur_res_fv_lpo_ground_cc_and_pure_pred_01.smt2
 
     // 3. Lightweight Ground Congruence Closure refutation
-    const std::string cc_smt = R"(
-        (set-logic UF)
-        (set-option :fo-sup-mode "only")
-        (declare-sort U 0)
-        (declare-fun f (U U) U)
-        (declare-fun P (U) Bool)
-        (declare-const a U)
-        (declare-const b U)
-        (declare-const c U)
-        (declare-const d U)
-        (declare-const e U)
-        (assert (= a b))
-        (assert (= b c))
-        (assert (= (f a d) e))
-        (assert (P (f c d)))
-        (assert (not (P e)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(cc_smt)) == "unsat");
+    // Moved to tests/regress/fo/fo_ur_res_fv_lpo_ground_cc_and_pure_pred_02.smt2
 
     // 4. Pure predicate elimination soundness (SAT stays unknown, UNSAT with pure noise stays unsat)
-    const std::string pure_sat = R"(
-        (set-logic UF)
-        (set-option :fo-sup-mode "only")
-        (declare-sort U 0)
-        (declare-fun PureP (U) Bool)
-        (declare-fun Q (U) Bool)
-        (declare-const a U)
-        (assert (forall ((x U)) (or (PureP x) (Q x))))
-        (assert (not (Q a)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(pure_sat)) == "unknown");
+    // Moved to tests/regress/fo/fo_ur_res_fv_lpo_ground_cc_and_pure_pred_03.smt2
 
-    const std::string pure_unsat = R"(
-        (set-logic UF)
-        (set-option :fo-sup-mode "only")
-        (declare-sort U 0)
-        (declare-fun PureP (U) Bool)
-        (declare-fun R (U) Bool)
-        (declare-const a U)
-        (assert (forall ((x U)) (or (PureP x) (R x))))
-        (assert (forall ((x U)) (R x)))
-        (assert (not (R a)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(pure_unsat)) == "unsat");
+    // Moved to tests/regress/fo/fo_ur_res_fv_lpo_ground_cc_and_pure_pred_04.smt2
 
     std::cout << "[PASS] test_fo_ur_res_fv_lpo_ground_cc_and_pure_pred\n";
     ++g_passed;
@@ -517,54 +298,13 @@ static void test_fo_ur_res_fv_lpo_ground_cc_and_pure_pred() {
 
 static void test_fo_miniscoping_and_global_subsumption() {
     // 1. Miniscoping: push quantifiers inward & drop vacuous variables
-    const std::string mini_unsat = R"(
-        (set-logic UF)
-        (set-option :fo-sup-mode "only")
-        (declare-sort U 0)
-        (declare-fun P (U) Bool)
-        (declare-fun Q (U U) Bool)
-        (declare-const a U)
-        (assert (forall ((x U) (y U) (unused U)) (and (P x) (exists ((z U)) (Q y z)))))
-        (assert (not (P a)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(mini_unsat)) == "unsat");
+    // Moved to tests/regress/fo/fo_miniscoping_and_global_subsumption_01.smt2
 
     // 2. Ground Global Subsumption: ground SAT entails C, pruning `¬C` from non-ground `∀x. ¬C \/ P(x)`
-    const std::string gs_unsat = R"(
-        (set-logic UF)
-        (set-option :fo-sup-mode "only")
-        (declare-sort U 0)
-        (declare-fun P (U) Bool)
-        (declare-fun A () Bool)
-        (declare-fun B () Bool)
-        (declare-fun C () Bool)
-        (declare-const a U)
-        (assert (or A B))
-        (assert (or (not A) B))
-        (assert (or (not B) C))
-        (assert (forall ((x U)) (or (not C) (P x))))
-        (assert (not (P a)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(gs_unsat)) == "unsat");
+    // Moved to tests/regress/fo/fo_miniscoping_and_global_subsumption_02.smt2
 
     // 3. Soundness: AVATAR split branch whose ground literal is refuted by global SAT must backtrack, not false-unsat!
-    const std::string gs_sat = R"(
-        (set-logic UF)
-        (set-option :fo-sup-mode "only")
-        (set-option :timeout 400)
-        (declare-sort U 0)
-        (declare-fun P (U) Bool)
-        (declare-fun Q (U) Bool)
-        (declare-fun G () Bool)
-        (declare-const a U)
-        (assert (not G))
-        (assert (or (and G (forall ((x U)) (P x))) (forall ((y U)) (Q y))))
-        (assert (not (P a)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(gs_sat)) == "unknown");
+    // Moved to tests/regress/fo/fo_miniscoping_and_global_subsumption_03.smt2
 
     std::cout << "[PASS] test_fo_miniscoping_and_global_subsumption\n";
     ++g_passed;
@@ -572,157 +312,36 @@ static void test_fo_miniscoping_and_global_subsumption() {
 
 static void test_fo_avatar_modulo_helix_theories() {
     // 1. UFLIA: Superposition/Resolution derives ground `(< (+ a 5) 10)` which conflicts with `(>= a 5)` in Helix LIA!
-    const std::string uflia_unsat = R"(
-        (set-logic UFLIA)
-        (set-option :fo-sup-mode "only")
-        (declare-fun P (Int) Bool)
-        (declare-fun Q (Int) Bool)
-        (declare-const a Int)
-        (assert (forall ((x Int)) (=> (P x) (< x 10))))
-        (assert (forall ((x Int)) (=> (Q x) (P (+ x 5)))))
-        (assert (Q a))
-        (assert (>= a 5))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(uflia_unsat)) == "unsat");
+    // Moved to tests/regress/fo/fo_avatar_modulo_helix_theories_01.smt2
 
     // 2. UFLIA AVATAR branching + Helix theory backtracking:
     //    Branch 1 `(< a 0)` refuted by `(> a 10)` in Helix -> backtracks to `(P a)` -> `R(a)` vs `¬R(a)`!
-    const std::string uflia_branch = R"(
-        (set-logic UFLIA)
-        (set-option :fo-sup-mode "only")
-        (declare-fun P (Int) Bool)
-        (declare-fun R (Int) Bool)
-        (declare-const a Int)
-        (assert (or (< a 0) (P a)))
-        (assert (> a 10))
-        (assert (forall ((x Int)) (=> (P x) (R x))))
-        (assert (not (R a)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(uflia_branch)) == "unsat");
+    // Moved to tests/regress/fo/fo_avatar_modulo_helix_theories_02.smt2
 
     // 3. Theory-predicate protection: `<` only occurs positively (`(< a 0)` and `(< 0 a)`),
     //    so Pure Predicate Elim / BCE MUST NOT delete it; `(= 0 1)` MUST NOT be collapsed!
-    const std::string uflia_pure_lt = R"(
-        (set-logic UFLIA)
-        (set-option :fo-sup-mode "only")
-        (declare-const a Int)
-        (declare-fun Dummy (Int) Bool)
-        (assert (forall ((x Int)) (Dummy x)))
-        (assert (< a 0))
-        (assert (< 0 a))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(uflia_pure_lt)) == "unsat");
+    // Moved to tests/regress/fo/fo_avatar_modulo_helix_theories_03.smt2
 
-    const std::string uflia_zero_eq_one = R"(
-        (set-logic UFLIA)
-        (set-option :fo-sup-mode "only")
-        (declare-fun Dummy (Int) Bool)
-        (assert (forall ((x Int)) (Dummy x)))
-        (assert (= 0 1))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(uflia_zero_eq_one)) == "unsat");
+    // Moved to tests/regress/fo/fo_avatar_modulo_helix_theories_04.smt2
 
     // 4. UFLIA commutative `+` canonicalization (`(+ x 1)` vs `(+ 1 x)`) & total-order normalization:
-    const std::string uflia_comm_ord = R"(
-        (set-logic UFLIA)
-        (set-option :fo-sup-mode "only")
-        (declare-fun f (Int) Int)
-        (declare-const a Int)
-        (declare-const b Int)
-        (assert (forall ((x Int)) (=> (<= b x) (= (f (+ 1 x)) x))))
-        (assert (not (> b a)))
-        (assert (not (= (f (+ a 1)) a)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(uflia_comm_ord)) == "unsat");
+    // Moved to tests/regress/fo/fo_avatar_modulo_helix_theories_05.smt2
 
     // 5. UFDTLIA: Datatype with Int fields + selector law + LIA refutation!
-    const std::string ufdtlia_unsat = R"(
-        (set-logic UFDTLIA)
-        (set-option :fo-sup-mode "only")
-        (declare-datatype Pair ((mk (fst Int) (snd Int))))
-        (declare-fun Good (Pair) Bool)
-        (declare-const a Int)
-        (assert (forall ((p Pair)) (=> (Good p) (> (fst p) (snd p)))))
-        (assert (Good (mk (+ a 1) (+ a 2))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(ufdtlia_unsat)) == "unsat");
+    // Moved to tests/regress/fo/fo_avatar_modulo_helix_theories_06.smt2
 
     // 6. AUFLIA: Array select/store + UF predicate + LIA!
-    const std::string auflia_unsat = R"(
-        (set-logic AUFLIA)
-        (set-option :fo-sup-mode "only")
-        (declare-fun P (Int) Bool)
-        (declare-const arr (Array Int Int))
-        (declare-const i Int)
-        (declare-const a Int)
-        (declare-const b Int)
-        (assert (forall ((x Int)) (=> (P x) (< x 0))))
-        (assert (= (select (store arr i (+ a 1)) i) b))
-        (assert (P b))
-        (assert (>= a 0))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(auflia_unsat)) == "unsat");
+    // Moved to tests/regress/fo/fo_avatar_modulo_helix_theories_07.smt2
 
     // 7. UFBV: BitVec8 + FO quantifier!
-    const std::string ufbv_unsat = R"(
-        (set-logic UFBV)
-        (set-option :fo-sup-mode "only")
-        (declare-fun P ((_ BitVec 8)) Bool)
-        (declare-const a (_ BitVec 8))
-        (assert (forall ((x (_ BitVec 8))) (=> (P x) (bvult x #x05))))
-        (assert (P (bvadd a #x01)))
-        (assert (bvugt a #x10))
-        (assert (bvult a #xf0))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(ufbv_unsat)) == "unsat");
+    // Moved to tests/regress/fo/fo_avatar_modulo_helix_theories_08.smt2
 
     // 8. SAT soundness for UFLIA, UFDTLIA, UFBV (MUST NEVER return unsat!):
-    const std::string uflia_sat = R"(
-        (set-logic UFLIA)
-        (set-option :fo-sup-mode "only")
-        (set-option :timeout 400)
-        (declare-fun P (Int) Bool)
-        (declare-const a Int)
-        (assert (forall ((x Int)) (=> (P x) (< x 10))))
-        (assert (P a))
-        (assert (>= a 5))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(uflia_sat)) == "unknown");
+    // Moved to tests/regress/fo/fo_avatar_modulo_helix_theories_09.smt2
 
-    const std::string ufdtlia_sat = R"(
-        (set-logic UFDTLIA)
-        (set-option :fo-sup-mode "only")
-        (set-option :timeout 400)
-        (declare-datatype Pair ((mk (fst Int) (snd Int))))
-        (declare-fun Good (Pair) Bool)
-        (declare-const a Int)
-        (assert (forall ((p Pair)) (=> (Good p) (> (fst p) (snd p)))))
-        (assert (Good (mk (+ a 2) (+ a 1))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(ufdtlia_sat)) == "unknown");
+    // Moved to tests/regress/fo/fo_avatar_modulo_helix_theories_10.smt2
 
-    const std::string ufbv_sat = R"(
-        (set-logic UFBV)
-        (set-option :fo-sup-mode "only")
-        (set-option :timeout 400)
-        (declare-fun P ((_ BitVec 8)) Bool)
-        (declare-const a (_ BitVec 8))
-        (assert (forall ((x (_ BitVec 8))) (=> (P x) (bvult x #x05))))
-        (assert (P a))
-        (assert (bvult a #x05))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(ufbv_sat)) == "unknown");
+    // Moved to tests/regress/fo/fo_avatar_modulo_helix_theories_11.smt2
 
     std::cout << "[PASS] test_fo_avatar_modulo_helix_theories\n";
     ++g_passed;
@@ -730,92 +349,22 @@ static void test_fo_avatar_modulo_helix_theories() {
 
 static void test_fo_bce_and_acyclic_def_elimination() {
     // 1. Chained Acyclic Predicate Definition Elimination (`P <=> Q`, `Q <=> R(f(x))`)
-    const std::string pred_def_unsat = R"(
-        (set-logic UF)
-        (set-option :fo-sup-mode "only")
-        (declare-sort U 0)
-        (declare-fun f (U) U)
-        (declare-fun P (U) Bool)
-        (declare-fun Q (U) Bool)
-        (declare-fun R (U) Bool)
-        (declare-const a U)
-        (assert (forall ((x U)) (= (P x) (Q x))))
-        (assert (forall ((x U)) (= (Q x) (R (f x)))))
-        (assert (P a))
-        (assert (not (R (f a))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(pred_def_unsat)) == "unsat");
+    // Moved to tests/regress/fo/fo_bce_and_acyclic_def_elimination_01.smt2
 
     // 2. Chained Acyclic Function Definition Elimination (`g(x) = h(x, x)`, `f(x) = g(x)`)
-    const std::string fn_def_unsat = R"(
-        (set-logic UF)
-        (set-option :fo-sup-mode "only")
-        (declare-sort U 0)
-        (declare-fun h (U U) U)
-        (declare-fun g (U) U)
-        (declare-fun f (U) U)
-        (declare-const a U)
-        (assert (forall ((x U)) (= (g x) (h x x))))
-        (assert (forall ((x U)) (= (f x) (g x))))
-        (assert (not (= (f a) (h a a))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(fn_def_unsat)) == "unsat");
+    // Moved to tests/regress/fo/fo_bce_and_acyclic_def_elimination_02.smt2
 
     // 3. BCE Equality-Soundness Regression:
     //    `P(a) ∨ Q`, `¬P(b)`, `a = b`, `¬Q` IS UNSAT!
     //    Naive FO-BCE without flattening would falsely drop `P(a) ∨ Q` because `P(a)` doesn't
     //    syntactically unify with `P(b)`. Our equality-sound flat BCE MUST keep it and prove UNSAT!
-    const std::string bce_eq_sound = R"(
-        (set-logic UF)
-        (set-option :fo-sup-mode "only")
-        (declare-sort U 0)
-        (declare-fun P (U) Bool)
-        (declare-fun Q () Bool)
-        (declare-fun Dummy (U) Bool)
-        (declare-const a U)
-        (declare-const b U)
-        (assert (forall ((x U)) (Dummy x)))
-        (assert (or (P a) Q))
-        (assert (not (P b)))
-        (assert (= a b))
-        (assert (not Q))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(bce_eq_sound)) == "unsat");
+    // Moved to tests/regress/fo/fo_bce_and_acyclic_def_elimination_03.smt2
 
     // 4. BCE on blocked clauses: SAT stays unknown, UNSAT with extra blocked clauses stays unsat.
-    const std::string bce_sat = R"(
-        (set-logic UF)
-        (set-option :fo-sup-mode "only")
-        (set-option :timeout 400)
-        (declare-sort U 0)
-        (declare-fun P (U) Bool)
-        (declare-fun Q (U) Bool)
-        (declare-const a U)
-        (assert (forall ((x U)) (or (P x) (Q x))))
-        (assert (or (not (P a)) (not (Q a))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(bce_sat)) == "unknown");
+    // Moved to tests/regress/fo/fo_bce_and_acyclic_def_elimination_04.smt2
 
     // 5. Direct top-level `ite` lifting on equalities (zero `@fo_sk` indirection!)
-    const std::string ite_lift = R"(
-        (set-logic UF)
-        (set-option :fo-sup-mode "only")
-        (declare-sort U 0)
-        (declare-fun f (U) U)
-        (declare-fun g (U) U)
-        (declare-fun h (U) U)
-        (declare-const a U)
-        (declare-const c U)
-        (assert (forall ((x U)) (= (ite (= (f x) (f c)) (g c) (g x)) (h x))))
-        (assert (not (= (f a) (f c))))
-        (assert (not (= (g a) (h a))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(ite_lift)) == "unsat");
+    // Moved to tests/regress/fo/fo_bce_and_acyclic_def_elimination_05.smt2
 
     std::cout << "[PASS] test_fo_bce_and_acyclic_def_elimination\n";
     ++g_passed;
@@ -841,43 +390,10 @@ static void test_fo_curried_app_and_extensionality() {
     }
 
     // 2. Functional Extensionality with curried `app(f, x)` + Extensionality Resolution!
-    const std::string ext_unsat = R"(
-        (set-logic UF)
-        (set-option :fo-sup-mode "only")
-        (declare-sort U 0)
-        (declare-fun app (U U) U)
-        (declare-const f U)
-        (declare-const g U)
-        (declare-const comp U)
-        (declare-const id U)
-        (assert (forall ((h1 U) (h2 U))
-            (=> (forall ((x U)) (= (app h1 x) (app h2 x))) (= h1 h2))))
-        (assert (forall ((x U)) (= (app id x) x)))
-        (assert (forall ((h1 U) (h2 U) (x U))
-            (= (app (app (app comp h1) h2) x) (app h1 (app h2 x)))))
-        (assert (not (= (app (app comp id) f) f)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(ext_unsat)) == "unsat");
+    // Moved to tests/regress/fo/fo_curried_app_and_extensionality_01.smt2
 
     // 3. Extensionality SAT soundness (MUST NOT return unsat when `f != g` is satisfiable!)
-    const std::string ext_sat = R"(
-        (set-logic UF)
-        (set-option :fo-sup-mode "only")
-        (set-option :timeout 400)
-        (declare-sort U 0)
-        (declare-fun app (U U) U)
-        (declare-const f U)
-        (declare-const g U)
-        (declare-const a U)
-        (declare-const b U)
-        (assert (forall ((h1 U) (h2 U))
-            (=> (forall ((x U)) (= (app h1 x) (app h2 x))) (= h1 h2))))
-        (assert (not (= f g)))
-        (assert (= (app f a) b))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(ext_sat)) == "unknown");
+    // Moved to tests/regress/fo/fo_curried_app_and_extensionality_02.smt2
 
     std::cout << "[PASS] test_fo_curried_app_and_extensionality\n";
     ++g_passed;

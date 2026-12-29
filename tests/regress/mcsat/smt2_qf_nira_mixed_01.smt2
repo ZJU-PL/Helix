@@ -1,0 +1,7 @@
+(set-logic QF_NIRA)
+(declare-const r Real) (declare-const k Int)
+(assert (= (* 2.0 r) (- 1.0)))
+(assert (= k (to_int r)))
+(assert (not (= k (- 1))))
+(set-info :status unsat)
+(check-sat)

@@ -31,44 +31,11 @@ static void test_stratified_arrays() {
     CHECK(slt.finite_cardinality(bb, 16) == 4);
     CHECK(slt.finite_cardinality(bbi, 16) == 0);
 
-    const std::string arr5 = R"(
-        (set-logic QF_AX)
-        (declare-const a0 (Array Bool Bool))
-        (declare-const a1 (Array Bool Bool))
-        (declare-const a2 (Array Bool Bool))
-        (declare-const a3 (Array Bool Bool))
-        (declare-const a4 (Array Bool Bool))
-        (assert (distinct a0 a1 a2 a3 a4))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(arr5)) == "unsat");
+    // Moved to tests/regress/arrays_quant/stratified_arrays_01.smt2
 
-    const std::string arr4 = R"(
-        (set-logic QF_AX)
-        (set-option :produce-models true)
-        (set-option :model-check-mode true)
-        (declare-const a0 (Array Bool Bool))
-        (declare-const a1 (Array Bool Bool))
-        (declare-const a2 (Array Bool Bool))
-        (declare-const a3 (Array Bool Bool))
-        (assert (distinct a0 a1 a2 a3))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(arr4)) == "sat");
+    // Moved to tests/regress/arrays_quant/stratified_arrays_02.smt2
 
-    const std::string arr_nested = R"(
-        (set-logic QF_AUFLIA)
-        (declare-const f0 (Array Bool Bool))
-        (declare-const f1 (Array Bool Bool))
-        (declare-const g0 (Array (Array Bool Bool) Int))
-        (declare-const g1 (Array (Array Bool Bool) Int))
-        (assert (= (select f0 true) (select f1 true)))
-        (assert (= (select f0 false) (select f1 false)))
-        (assert (distinct f0 f1))
-        (assert (distinct g0 g1))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(arr_nested)) == "unsat");
+    // Moved to tests/regress/arrays_quant/stratified_arrays_03.smt2
 
     std::cout << "[PASS] test_stratified_arrays\n";
     ++g_passed;
@@ -253,19 +220,7 @@ static void test_ematch_priority_scheduler() {
     CHECK(res[0].subst[vy] == b);
 
     // End-to-end multi-pattern quantified UNSAT with proofs enabled (verifies proof gen stays intact!)
-    const std::string q_proof = R"(
-        (set-logic UFLIA)
-        (set-option :produce-proofs true)
-        (declare-fun P (Int Int) Bool)
-        (declare-fun Q (Int Int) Bool)
-        (declare-fun R (Int) Bool)
-        (assert (forall ((x Int) (y Int)) (! (=> (and (P x y) (Q y 0)) (R x)) :pattern ((P x y) (Q y 0)))))
-        (assert (P 7 3))
-        (assert (Q 3 0))
-        (assert (not (R 7)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(q_proof)) == "unsat");
+    // Moved to tests/regress/arrays_quant/ematch_priority_scheduler_01.smt2
 
     std::cout << "[PASS] test_ematch_priority_scheduler\n";
     ++g_passed;
@@ -274,73 +229,18 @@ static void test_ematch_priority_scheduler() {
 static void test_model_array_disambiguation_and_checked_eval() {
     // Regression 1 (Iter 5 CHK_QF_ALIA): distinct array index classes (B0 vs @diff(A0, A1))
     // must not both collapse to (const false) and overwrite select(A0, B0) in A0's model table.
-    const std::string arr_idx_collision = R"(
-        (set-option :produce-models true)
-        (set-option :model-check-mode true)
-        (set-logic QF_ALIA)
-        (declare-fun i2 () Int)
-        (declare-fun A0 () (Array (Array Int Bool) Int))
-        (declare-fun A1 () (Array (Array Int Bool) Int))
-        (declare-fun B0 () (Array Int Bool))
-        (assert (< (select A0 B0) (abs i2)))
-        (assert (distinct A0 A1))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(arr_idx_collision)) == "sat");
+    // Moved to tests/regress/arrays_quant/model_array_disambiguation_and_checked_eval_01.smt2
 
     // Regression 2 (Iter 5 CHK_ALIA): eval_checked() must propagate verifiable=false through
     // store/select/unhandled applications containing non-Bool quantifiers rather than falling back
     // to evaluate() and substituting false for the quantifier.
-    const std::string quant_inside_store = R"(
-        (set-option :produce-models true)
-        (set-option :model-check-mode true)
-        (set-logic ALIA)
-        (declare-fun v0 () Bool)
-        (declare-fun v1 () Bool)
-        (declare-fun v2 () Bool)
-        (declare-fun v6 () Bool)
-        (declare-fun i0 () Int)
-        (declare-fun i3 () Int)
-        (declare-fun a1 () (Array Int Bool))
-        (declare-fun a2 () (Array Int (Array Int Bool)))
-        (assert (= a2 (store a2 i0 (store a1 (- (abs i3) (abs 8) (- 92 i0 i3 92))
-            (= v2 (not (exists ((q0 Int) (q1 Bool) (q2 Bool) (q3 Int) (q4 Bool) (q5 Int) (q6 Int))
-                (=> (distinct v1 q2 q1 q2 q4 v6 v0 q4) (> i3 q6)))) (<= i0 i0) v1 v1)))))
-        (assert v1)
-        (assert v2)
-        (assert (= i0 (- 184)))
-        (assert (= i3 92))
-        (assert (= a1 (store ((as const (Array Int Bool)) false) 1 true)))
-        (assert (= a2 (store ((as const (Array Int (Array Int Bool))) ((as const (Array Int Bool)) false)) (- 184) a1)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(quant_inside_store)) == "sat");
+    // Moved to tests/regress/arrays_quant/model_array_disambiguation_and_checked_eval_02.smt2
 
     // Regression 3 (Iter 13 CHK_QF_AUFLIRA): unconstrained (to_real x) in array index must agree
     // with x (both 0-ary constants absent from CClosure and UF apps present in CClosure).
-    const std::string to_real_const_idx = R"(
-        (set-option :produce-models true)
-        (set-option :model-check-mode true)
-        (set-logic QF_AUFLIRA)
-        (declare-fun A () (Array Real Real))
-        (declare-fun i14 () Int)
-        (assert (= (store A (to_real i14) 5.0) A))
-        (assert (= (select A 0.0) 1.0))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(to_real_const_idx)) == "sat");
+    // Moved to tests/regress/arrays_quant/model_array_disambiguation_and_checked_eval_03.smt2
 
-    const std::string to_real_uf_idx = R"(
-        (set-option :produce-models true)
-        (set-option :model-check-mode true)
-        (set-logic QF_AUFLIRA)
-        (declare-fun A () (Array Real Real))
-        (declare-fun f (Int) Int)
-        (assert (= (store A (to_real (f 0)) 5.0) A))
-        (assert (= (select A 0.0) 1.0))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(to_real_uf_idx)) == "sat");
+    // Moved to tests/regress/arrays_quant/model_array_disambiguation_and_checked_eval_04.smt2
 
     // Regression 4 (Iter 13 ERR_UFLIRA): try_mbqi() default value for Int-sorted UF must be
     // integral even when max_num was bumped by a non-integral Real term.
@@ -357,28 +257,9 @@ static void test_model_array_disambiguation_and_checked_eval() {
 
     // Regression 5 (Iter 30 CHK_AUFLIA): array-indexed arrays B and store(B, k, v) in the same
     // store component must have extensionality enforced even without an explicit disequality.
-    const std::string nested_store_idx_unsat = R"(
-        (set-logic QF_ALIA)
-        (declare-fun A () (Array (Array Int Bool) Int))
-        (declare-fun B () (Array Int Bool))
-        (assert (= (select A B) 2698))
-        (assert (= A (store A (store B 825 false) (- 93))))
-        (assert (= (select B 825) false))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(nested_store_idx_unsat)) == "unsat");
+    // Moved to tests/regress/arrays_quant/model_array_disambiguation_and_checked_eval_05.smt2
 
-    const std::string nested_store_idx_sat = R"(
-        (set-option :produce-models true)
-        (set-option :model-check-mode true)
-        (set-logic QF_ALIA)
-        (declare-fun A () (Array (Array Int Bool) Int))
-        (declare-fun B () (Array Int Bool))
-        (assert (= (select A B) 2698))
-        (assert (= A (store A (store B 825 false) (- 93))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(nested_store_idx_sat)) == "sat");
+    // Moved to tests/regress/arrays_quant/model_array_disambiguation_and_checked_eval_06.smt2
 
     // Regression 6 (Iter 46 ERR_UFNIA): @qwitness_<sort> created for empty uninterpreted sorts
     // must carry UNINTERPRETEDINTERNAL so try_mbqi() collects and substitutes it before calling
@@ -409,24 +290,7 @@ static void test_weak_eq_reason_hash_regression() {
     // Backtracking can replace the CC explanation justifying the same store-chain
     // segment (e.g. from {=(x3,x2), =(x30,x29)} to {=(x3,x2)}). hash_weak_segment
     // must include pr.true_reasons so row_seen_ never suppresses the valid lemma.
-    const std::string swap_k4 = R"(
-        (set-logic QF_AUFLIA)
-        (declare-fun x28 ((Array Int Int) (Array Int Int)) Int)
-        (declare-fun x10 () (Array Int Int))
-        (declare-fun x3 () Int) (declare-fun x2 () Int) (declare-fun x30 () Int)
-        (declare-fun x29 () Int) (declare-fun x6 () Int) (declare-fun x32 () Int)
-        (assert (let ((a1 (store (store x10 x3 (select x10 x2)) x2 (select x10 x3))))
-                (let ((a2 (store (store a1 x30 (select a1 x29)) x29 (select a1 x30))))
-                (let ((a3 (store (store a2 x6 (select a2 x30)) x30 (select a2 x6))))
-                (let ((a4 (store (store a3 x32 (select a3 x2)) x2 (select a3 x32))))
-                (let ((b1 (store (store x10 x2 (select x10 x3)) x3 (select x10 x2))))
-                (let ((b2 (store (store b1 x30 (select b1 x29)) x29 (select b1 x30))))
-                (let ((b3 (store (store b2 x30 (select b2 x6)) x6 (select b2 x30))))
-                (let ((b4 (store (store b3 x2 (select b3 x32)) x32 (select b3 x2))))
-                  (let ((x22 (x28 a4 b4))) (not (= (select a4 x22) (select b4 x22)))))))))))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(swap_k4)) == "unsat");
+    // Moved to tests/regress/arrays_quant/weak_eq_reason_hash_regression_01.smt2
     std::cout << "[PASS] test_weak_eq_reason_hash_regression\n";
     ++g_passed;
 }
@@ -495,81 +359,22 @@ static void test_lia_bound_and_mbqi_regressions() {
 
 static void test_verit_trigger_selection() {
     // 1. General trigger g(x) preferred over ground-specific f(x, 0) / f(x, a) (unsat via g(b) -> f(b, 0)).
-    CHECK(trim(run_smt2(R"(
-        (set-logic UF)
-        (declare-sort S 0)
-        (declare-fun f (S S) Bool)
-        (declare-fun g (S) Bool)
-        (declare-const a S)
-        (declare-const b S)
-        (assert (forall ((x S)) (=> (g x) (f x a))))
-        (assert (g b))
-        (assert (not (f b a)))
-        (check-sat)
-    )")) == "unsat");
+    // Moved to tests/regress/arrays_quant/verit_trigger_selection_01.smt2
 
     // 2. Clean non-looping trigger Q(x) avoids looping trigger P(x) in `Q(x) /\ P(x) => P(s(x))`.
-    CHECK(trim(run_smt2(R"(
-        (set-logic UF)
-        (declare-sort S 0)
-        (declare-fun P (S) Bool)
-        (declare-fun Q (S) Bool)
-        (declare-fun s (S) S)
-        (declare-const c S)
-        (assert (forall ((x S)) (=> (and (Q x) (P x)) (P (s x)))))
-        (assert (Q c))
-        (assert (P c))
-        (assert (not (P (s c))))
-        (check-sat)
-    )")) == "unsat");
+    // Moved to tests/regress/arrays_quant/verit_trigger_selection_02.smt2
 
     // 3. Standalone inductive rule P(x) => P(s(x)) retains forward chaining from P(c).
-    CHECK(trim(run_smt2(R"(
-        (set-logic UF)
-        (declare-sort S 0)
-        (declare-fun P (S) Bool)
-        (declare-fun s (S) S)
-        (declare-const c S)
-        (assert (forall ((x S)) (=> (P x) (P (s x)))))
-        (assert (P c))
-        (assert (not (P (s (s c)))))
-        (check-sat)
-    )")) == "unsat");
+    // Moved to tests/regress/arrays_quant/verit_trigger_selection_03.smt2
 
     // 4. Arithmetic inductive rule P(x) => P(x + 1) retains forward chaining from P(0) (not beaten by P(x+1)).
-    CHECK(trim(run_smt2(R"(
-        (set-logic UFLIA)
-        (declare-fun P (Int) Bool)
-        (assert (forall ((x Int)) (=> (P x) (P (+ x 1)))))
-        (assert (P 0))
-        (assert (not (P 2)))
-        (check-sat)
-    )")) == "unsat");
+    // Moved to tests/regress/arrays_quant/verit_trigger_selection_04.smt2
 
     // 5. Multi-pattern fallback covering 2 variables when no single trigger covers both.
-    CHECK(trim(run_smt2(R"(
-        (set-logic UF)
-        (declare-sort S 0)
-        (declare-fun P (S) Bool)
-        (declare-fun Q (S) Bool)
-        (declare-fun R (S S) Bool)
-        (declare-const c S)
-        (declare-const d S)
-        (assert (forall ((x S) (y S)) (=> (and (P x) (Q y)) (R x y))))
-        (assert (P c))
-        (assert (Q d))
-        (assert (not (R c d)))
-        (check-sat)
-    )")) == "unsat");
+    // Moved to tests/regress/arrays_quant/verit_trigger_selection_05.smt2
 
     // 6. Nested forall joined by tidy_quantifiers + clean trigger yields exact sat/unsat.
-    CHECK(trim(run_smt2(R"(
-        (set-logic UFLIA)
-        (declare-fun f (Int Int) Int)
-        (assert (forall ((x Int)) (forall ((y Int)) (= (f x y) (f y x)))))
-        (assert (distinct (f 2 5) (f 5 2)))
-        (check-sat)
-    )")) == "unsat");
+    // Moved to tests/regress/arrays_quant/verit_trigger_selection_06.smt2
 
     std::cout << "[PASS] test_verit_trigger_selection\n";
     ++g_passed;
@@ -714,18 +519,7 @@ static void test_ematch_upgrade_and_push_pop() {
 
     // 4. End-to-end arithmetic-offset :pattern `f(x + 1)` matching ground `f(a)` with proofs checked!
     {
-        const std::string off_smt = R"(
-            (set-option :produce-proofs true)
-            (set-option :proof-check-mode true)
-            (set-logic UFLIA)
-            (declare-fun f (Int) Int)
-            (declare-fun g (Int) Int)
-            (declare-const a Int)
-            (assert (forall ((x Int)) (! (= (f (+ x 1)) (g x)) :pattern ((f (+ x 1))))))
-            (assert (not (= (f a) (g (- a 1)))))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(off_smt)) == "unsat");
+        // Moved to tests/regress/arrays_quant/ematch_upgrade_and_push_pop_01.smt2
     }
 
     std::cout << "[PASS] test_ematch_upgrade_and_push_pop\n";
@@ -735,44 +529,17 @@ static void test_ematch_upgrade_and_push_pop() {
 static void test_cegqi_unsat_soundness_and_proofs() {
     // 1. LIA symbolic bound projection: `a < b /\ forall x. (a <= x => b <= x)` -> UNSAT with checked proof!
     {
-        const std::string lia_sym = R"(
-            (set-option :produce-proofs true)
-            (set-option :proof-check-mode true)
-            (set-logic LIA)
-            (declare-const a Int)
-            (declare-const b Int)
-            (assert (< a b))
-            (assert (forall ((x Int)) (=> (<= a x) (<= b x))))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(lia_sym)) == "unsat");
+        // Moved to tests/regress/arrays_quant/cegqi_unsat_soundness_and_proofs_01.smt2
     }
 
     // 2. LIA non-unit coefficient (|c| > 1): `forall x. not (2 * x = 6)` -> UNSAT with checked proof!
     {
-        const std::string lia_coeff = R"(
-            (set-option :produce-proofs true)
-            (set-option :proof-check-mode true)
-            (set-logic LIA)
-            (assert (forall ((x Int)) (not (= (* 2 x) 6))))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(lia_coeff)) == "unsat");
+        // Moved to tests/regress/arrays_quant/cegqi_unsat_soundness_and_proofs_02.smt2
     }
 
     // 3. LRA dense midpoint CEGQI: `a < b /\ forall x. (a < x => b < x)` -> UNSAT with checked proof!
     {
-        const std::string lra_mid = R"(
-            (set-option :produce-proofs true)
-            (set-option :proof-check-mode true)
-            (set-logic LRA)
-            (declare-const a Real)
-            (declare-const b Real)
-            (assert (< a b))
-            (assert (forall ((x Real)) (=> (< a x) (< b x))))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(lra_mid)) == "unsat");
+        // Moved to tests/regress/arrays_quant/cegqi_unsat_soundness_and_proofs_03.smt2
     }
 
     // 4. UFLIA bounded interval quantifier with UNSAT core checking!
@@ -798,25 +565,12 @@ static void test_cegqi_unsat_soundness_and_proofs() {
 
     // 5. UFDTLIA datatype constructor/tester CEGQI with checked proof!
     {
-        const std::string dt_cegqi = R"(
-            (set-option :produce-proofs true)
-            (set-option :proof-check-mode true)
-            (set-logic UFDTLIA)
-            (declare-datatypes ((Opt 0)) (((None) (Some (val Int)))))
-            (assert (forall ((o Opt)) (not ((_ is None) o))))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(dt_cegqi)) == "unsat");
+        // Moved to tests/regress/arrays_quant/cegqi_unsat_soundness_and_proofs_04.smt2
     }
 
     // 6. BV triggerless quantifier CEGQI (`forall x:BV8. x != 0 /\ x != ~0` -> UNSAT).
     {
-        const std::string bv_cegqi = R"(
-            (set-logic BV)
-            (assert (forall ((x (_ BitVec 8))) (distinct x #x00)))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(bv_cegqi)) == "unsat");
+        // Moved to tests/regress/arrays_quant/cegqi_unsat_soundness_and_proofs_05.smt2
     }
 
     // 7. SAT soundness preservation: CEGQI must NEVER mark SAT unsoundly and MUST preserve

@@ -1,0 +1,8 @@
+(set-logic QF_NRA)
+(set-option :model-check-mode true)
+(declare-const x Real) (declare-const y Real)
+(assert (= (/ x y) 3.5))
+(assert (= (* y y) 4.0))
+(assert (> y 0.0))
+(set-info :status sat)
+(check-sat)

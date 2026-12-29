@@ -1,0 +1,8 @@
+(set-logic UF)
+(declare-sort S 0)
+(declare-fun R (S S) Bool)
+(declare-const c S)
+(assert (forall ((x S)) (exists ((y S)) (R x y))))
+(assert (not (exists ((z S)) (R c z))))
+(set-info :status unsat)
+(check-sat)

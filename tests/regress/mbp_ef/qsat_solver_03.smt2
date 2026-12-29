@@ -1,0 +1,6 @@
+(set-logic LIA)
+(set-option :qsat-solver on)
+(set-option :ef-solver off)
+(assert (forall ((x Int)) (exists ((y Int)) (= (+ x (* 2 y)) 10))))
+(set-info :status unsat)
+(check-sat)

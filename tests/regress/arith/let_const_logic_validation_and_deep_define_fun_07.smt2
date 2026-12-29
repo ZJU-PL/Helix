@@ -1,0 +1,6 @@
+(set-logic AUFLIRA)
+(declare-fun x () Int)
+(assert (= (* (to_int 2.9) (abs (+ 1 2)) x) 12))
+(assert (not (= x 2)))
+(set-info :status unsat)
+(check-sat)

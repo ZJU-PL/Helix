@@ -1,0 +1,8 @@
+(set-logic UFDT)
+(set-option :induct-mode "only")
+(declare-datatype Nat ((zero) (succ (pred Nat))))
+(define-fun-rec add ((x Nat) (y Nat)) Nat
+    (match x ((zero y) ((succ x1) (succ (add x1 y))))))
+(assert (not (forall ((x Nat)) (= (add x zero) x))))
+(set-info :status unsat)
+(check-sat)

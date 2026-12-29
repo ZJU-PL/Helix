@@ -25,29 +25,10 @@ static int g_passed = 0;
 
 static void test_induct_nat_add_zero_right() {
     // Pattern 1: define-fun-rec + Skolemized ground negated goal
-    const std::string skolem_smt = R"(
-        (set-logic UFDT)
-        (set-option :induct-mode "only")
-        (declare-datatype Nat ((zero) (succ (pred Nat))))
-        (define-fun-rec add ((x Nat) (y Nat)) Nat
-            (match x ((zero y) ((succ x1) (succ (add x1 y))))))
-        (declare-const n Nat)
-        (assert (not (= (add n zero) n)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(skolem_smt)) == "unsat");
+    // Moved to tests/regress/induct/induct_nat_add_zero_right_01.smt2
 
     // Pattern 2: explicit `(not (forall ...))` negated conjecture
-    const std::string explicit_smt = R"(
-        (set-logic UFDT)
-        (set-option :induct-mode "only")
-        (declare-datatype Nat ((zero) (succ (pred Nat))))
-        (define-fun-rec add ((x Nat) (y Nat)) Nat
-            (match x ((zero y) ((succ x1) (succ (add x1 y))))))
-        (assert (not (forall ((x Nat)) (= (add x zero) x))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(explicit_smt)) == "unsat");
+    // Moved to tests/regress/induct/induct_nat_add_zero_right_02.smt2
 
     std::cout << "[PASS] test_induct_nat_add_zero_right\n";
     ++g_passed;
@@ -100,18 +81,7 @@ static void test_induct_list_rev_acc_generalization() {
 
 static void test_induct_quant_axioms_len_nonneg() {
     // Pure quantified axioms + ground base-case axiom (no define-fun-rec)
-    const std::string smt = R"(
-        (set-logic UFDTLIA)
-        (set-option :induct-mode "only")
-        (declare-datatype List ((nil) (cons (head Int) (tail List))))
-        (declare-fun len (List) Int)
-        (assert (= (len nil) 0))
-        (assert (forall ((h Int) (t List)) (= (len (cons h t)) (+ 1 (len t)))))
-        (declare-const l List)
-        (assert (not (>= (len l) 0)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(smt)) == "unsat");
+    // Moved to tests/regress/induct/induct_quant_axioms_len_nonneg_01.smt2
 
     std::cout << "[PASS] test_induct_quant_axioms_len_nonneg\n";
     ++g_passed;
@@ -119,46 +89,13 @@ static void test_induct_quant_axioms_len_nonneg() {
 
 static void test_induct_int_upward_and_downward() {
     // Upward integer induction from 0: sum(0)=0, sum(k+1)=sum(k)+k+1 => sum(n) >= 0 for n >= 0
-    const std::string up_smt = R"(
-        (set-logic UFLIA)
-        (set-option :induct-mode "only")
-        (declare-fun sum (Int) Int)
-        (assert (= (sum 0) 0))
-        (assert (forall ((k Int)) (=> (>= k 0) (= (sum (+ k 1)) (+ (sum k) (+ k 1))))))
-        (declare-const n Int)
-        (assert (>= n 0))
-        (assert (not (>= (sum n) 0)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(up_smt)) == "unsat");
+    // Moved to tests/regress/induct/induct_int_upward_and_downward_01.smt2
 
     // Upward integer induction from lower bound 1: f(1)=2, f(k+1)=f(k)+3 => f(n) >= 2 for n >= 1
-    const std::string up1_smt = R"(
-        (set-logic UFLIA)
-        (set-option :induct-mode "only")
-        (declare-fun f (Int) Int)
-        (assert (= (f 1) 2))
-        (assert (forall ((k Int)) (=> (>= k 1) (= (f (+ k 1)) (+ (f k) 3)))))
-        (declare-const n Int)
-        (assert (>= n 1))
-        (assert (not (>= (f n) 2)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(up1_smt)) == "unsat");
+    // Moved to tests/regress/induct/induct_int_upward_and_downward_02.smt2
 
     // Downward integer induction from 0: g(0)=0, g(k-1)=g(k)-1 => g(n) <= 0 for n <= 0
-    const std::string down_smt = R"(
-        (set-logic UFLIA)
-        (set-option :induct-mode "only")
-        (declare-fun g (Int) Int)
-        (assert (= (g 0) 0))
-        (assert (forall ((k Int)) (=> (<= k 0) (= (g (- k 1)) (- (g k) 1)))))
-        (declare-const n Int)
-        (assert (<= n 0))
-        (assert (not (<= (g n) 0)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(down_smt)) == "unsat");
+    // Moved to tests/regress/induct/induct_int_upward_and_downward_03.smt2
 
     std::cout << "[PASS] test_induct_int_upward_and_downward\n";
     ++g_passed;
@@ -166,31 +103,10 @@ static void test_induct_int_upward_and_downward() {
 
 static void test_induct_false_conjectures_soundness() {
     // False ADT conjecture: add(n, succ(zero)) = n is FALSE (counterexample: n = zero)
-    const std::string false_adt = R"(
-        (set-logic UFDT)
-        (set-option :induct-mode "only")
-        (declare-datatype Nat ((zero) (succ (pred Nat))))
-        (define-fun-rec add ((x Nat) (y Nat)) Nat
-            (match x ((zero y) ((succ x1) (succ (add x1 y))))))
-        (declare-const n Nat)
-        (assert (not (= (add n (succ zero)) n)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(false_adt)) == "unknown");
+    // Moved to tests/regress/induct/induct_false_conjectures_soundness_01.smt2
 
     // False Int conjecture: sum(n) = 0 for n >= 0 is FALSE (counterexample: n = 1)
-    const std::string false_int = R"(
-        (set-logic UFLIA)
-        (set-option :induct-mode "only")
-        (declare-fun sum (Int) Int)
-        (assert (= (sum 0) 0))
-        (assert (forall ((k Int)) (=> (>= k 0) (= (sum (+ k 1)) (+ (sum k) (+ k 1))))))
-        (declare-const n Int)
-        (assert (>= n 0))
-        (assert (not (= (sum n) 0)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(false_int)) == "unknown");
+    // Moved to tests/regress/induct/induct_false_conjectures_soundness_02.smt2
 
     std::cout << "[PASS] test_induct_false_conjectures_soundness\n";
     ++g_passed;
@@ -198,37 +114,10 @@ static void test_induct_false_conjectures_soundness() {
 
 static void test_induct_simultaneous_case_split_and_curried_forall() {
     // 3-way simultaneous Nat equality predicate requiring DT constructor case-split + synchronous IH:
-    const std::string eq3_smt = R"(
-        (set-logic UFDT)
-        (set-option :induct-mode "only")
-        (declare-datatype Nat ((zero) (succ (pred Nat))))
-        (declare-fun eq3 (Nat Nat Nat) Bool)
-        (assert (= (eq3 zero zero zero) true))
-        (assert (forall ((y Nat) (z Nat)) (= (eq3 zero (succ y) z) false)))
-        (assert (forall ((y Nat) (z Nat)) (= (eq3 zero y (succ z)) false)))
-        (assert (forall ((x Nat) (z Nat)) (= (eq3 (succ x) zero z) false)))
-        (assert (forall ((x Nat) (y Nat)) (= (eq3 (succ x) y zero) false)))
-        (assert (forall ((x Nat) (y Nat) (z Nat)) (= (eq3 (succ x) (succ y) (succ z)) (eq3 x y z))))
-        (assert (not (forall ((a Nat) (b Nat) (c Nat)) (= (eq3 a b c) (and (= a b) (= b c))))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(eq3_smt)) == "unsat");
+    // Moved to tests/regress/induct/induct_simultaneous_case_split_and_curried_forall_01.smt2
 
     // Curried nested `forall` axioms (common in TIP / Isabelle exports):
-    const std::string curried_smt = R"(
-        (set-logic UFDT)
-        (set-option :induct-mode "only")
-        (declare-sort Elem 0)
-        (declare-datatype List ((nil) (cons (head Elem) (tail List))))
-        (declare-fun app (List List) List)
-        (assert (forall ((y List)) (= (app nil y) y)))
-        (assert (forall ((h Elem)) (forall ((t List)) (forall ((y List))
-            (= (app (cons h t) y) (cons h (app t y)))))))
-        (declare-const xs List)
-        (assert (not (= (app xs nil) xs)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(curried_smt)) == "unsat");
+    // Moved to tests/regress/induct/induct_simultaneous_case_split_and_curried_forall_02.smt2
 
     std::cout << "[PASS] test_induct_simultaneous_case_split_and_curried_forall\n";
     ++g_passed;
@@ -236,45 +125,13 @@ static void test_induct_simultaneous_case_split_and_curried_forall() {
 
 static void test_induct_ite_rec_symbolic_and_strong_int() {
     // `define-fun-rec` using `(ite (= xs nil) ...)` without `match`:
-    const std::string ite_rec = R"(
-        (set-logic UFDTLIA)
-        (set-option :induct-mode "only")
-        (declare-datatype List ((nil) (cons (head Int) (tail List))))
-        (define-fun-rec len ((xs List)) Int
-            (ite (= xs nil) 0 (+ 1 (len (tail xs)))))
-        (declare-const l List)
-        (assert (not (>= (len l) 0)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(ite_rec)) == "unsat");
+    // Moved to tests/regress/induct/induct_ite_rec_symbolic_and_strong_int_01.smt2
 
     // Symbolic lower bound `n >= m` with disjunctive guard `(or (< n m) ...)`:
-    const std::string sym_bound = R"(
-        (set-logic UFLIA)
-        (set-option :induct-mode "only")
-        (declare-fun f (Int) Int)
-        (declare-const m Int)
-        (assert (= (f m) m))
-        (assert (forall ((k Int)) (=> (>= k m) (= (f (+ k 1)) (+ (f k) 1)))))
-        (assert (not (forall ((n Int)) (or (< n m) (>= (f n) m)))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(sym_bound)) == "unsat");
+    // Moved to tests/regress/induct/induct_ite_rec_symbolic_and_strong_int_02.smt2
 
     // Strong (2-step) integer induction: fib(0)=1, fib(1)=1, fib(k+2)=fib(k+1)+fib(k) => fib(n) >= 1:
-    const std::string strong_fib = R"(
-        (set-logic UFLIA)
-        (set-option :induct-mode "only")
-        (declare-fun fib (Int) Int)
-        (assert (= (fib 0) 1))
-        (assert (= (fib 1) 1))
-        (assert (forall ((k Int)) (=> (>= k 0) (= (fib (+ k 2)) (+ (fib (+ k 1)) (fib k))))))
-        (declare-const n Int)
-        (assert (>= n 0))
-        (assert (not (>= (fib n) 1)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(strong_fib)) == "unsat");
+    // Moved to tests/regress/induct/induct_ite_rec_symbolic_and_strong_int_03.smt2
 
     std::cout << "[PASS] test_induct_ite_rec_symbolic_and_strong_int\n";
     ++g_passed;
@@ -282,81 +139,18 @@ static void test_induct_ite_rec_symbolic_and_strong_int() {
 
 static void test_induct_lemma_discovery_and_rev_rev() {
     // 1. `rev(rev(xs)) = xs` with pure quantified axioms (requires Reverse-IH + subterm generalization!)
-    const std::string rev_rev = R"(
-        (set-logic UFDT)
-        (set-option :induct-mode "only")
-        (declare-datatypes ((Nat 0) (List 0))
-            (((S (p Nat)) (Z))
-             ((cons (hd Nat) (tl List)) (nil))))
-        (declare-fun rev (List) List)
-        (declare-fun app (List List) List)
-        (assert (= (rev nil) nil))
-        (assert (forall ((h Nat) (t List) (y List)) (= (app (cons h t) y) (cons h (app t y)))))
-        (assert (forall ((y List)) (= (app nil y) y)))
-        (assert (forall ((h Nat) (t List)) (= (rev (cons h t)) (app (rev t) (cons h nil)))))
-        (assert (not (forall ((xs List)) (= (rev (rev xs)) xs))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(rev_rev)) == "unsat");
+    // Moved to tests/regress/induct/induct_lemma_discovery_and_rev_rev_01.smt2
 
     // 2. Peano multiplication commutativity (requires sound multi-lemma discovery: add_0, add_S, add_comm, mul_0, mul_S)
-    const std::string mul_comm = R"(
-        (set-logic UFDT)
-        (set-option :induct-mode "only")
-        (declare-datatypes ((Nat 0)) (((S (p Nat)) (Z))))
-        (declare-fun add (Nat Nat) Nat)
-        (declare-fun mul (Nat Nat) Nat)
-        (assert (forall ((y Nat)) (= (add Z y) y)))
-        (assert (forall ((x Nat) (y Nat)) (= (add (S x) y) (S (add x y)))))
-        (assert (forall ((y Nat)) (= (mul Z y) Z)))
-        (assert (forall ((x Nat) (y Nat)) (= (mul (S x) y) (add y (mul x y)))))
-        (assert (not (forall ((x Nat) (y Nat)) (= (mul x y) (mul y x)))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(mul_comm)) == "unsat");
+    // Moved to tests/regress/induct/induct_lemma_discovery_and_rev_rev_02.smt2
 
     // 3. `x <= x + y` (requires sound binary predicate & add helper lemma discovery)
-    const std::string leq_add = R"(
-        (set-logic UFDT)
-        (set-option :induct-mode "only")
-        (declare-datatypes ((Nat 0)) (((S (p Nat)) (Z))))
-        (declare-fun leq (Nat Nat) Bool)
-        (declare-fun add (Nat Nat) Nat)
-        (assert (forall ((x Nat)) (leq x x)))
-        (assert (forall ((x Nat) (y Nat)) (=> (leq x y) (leq x (S y)))))
-        (assert (forall ((y Nat)) (= (add Z y) y)))
-        (assert (forall ((x Nat) (y Nat)) (= (add (S x) y) (S (add x y)))))
-        (assert (not (forall ((x Nat) (y Nat)) (leq x (add x y)))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(leq_add)) == "unsat");
+    // Moved to tests/regress/induct/induct_lemma_discovery_and_rev_rev_03.smt2
 
     // 4. Polymorphic ADT with two instantiations + soundness on mutually recursive false conjecture
-    const std::string poly_adt = R"(
-        (set-logic UFDTLIA)
-        (set-option :induct-mode "only")
-        (declare-datatype List (par (T) ((nil) (cons (head T) (tail (List T))))))
-        (define-fun-rec lenI ((xs (List Int))) Int
-            (match xs ((nil 0) ((cons h t) (+ 1 (lenI t))))))
-        (define-fun-rec lenB ((xs (List Bool))) Int
-            (match xs ((nil 0) ((cons h t) (+ 1 (lenB t))))))
-        (assert (not (forall ((xs (List Int))) (>= (lenI xs) 0))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(poly_adt)) == "unsat");
+    // Moved to tests/regress/induct/induct_lemma_discovery_and_rev_rev_04.smt2
 
-    const std::string false_mut = R"(
-        (set-logic UFDT)
-        (set-option :induct-mode "only")
-        (declare-datatypes ((Tree 0) (Forest 0))
-            (((leaf) (node (val Forest)))
-             ((fnil) (fcons (hd Tree) (tl Forest)))))
-        (define-fun-rec fcopy ((f Forest)) Forest
-            (match f ((fnil fnil) ((fcons h t) (fcons h (fcopy t))))))
-        (assert (not (forall ((f Forest)) (= (fcopy f) fnil))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(false_mut)) == "unknown");
+    // Moved to tests/regress/induct/induct_lemma_discovery_and_rev_rev_05.smt2
 
     std::cout << "[PASS] test_induct_lemma_discovery_and_rev_rev\n";
     ++g_passed;
@@ -377,77 +171,18 @@ static void test_induct_default_off() {
 
 static void test_induct_mutual_adt_step2_int_and_eq_nil() {
     // 1. Quantified `(= xs nil)` inside `ite` axiom (no `define-fun-rec`)
-    const std::string eq_nil_smt = R"(
-        (set-logic UFDTLIA)
-        (set-option :induct-mode "only")
-        (declare-datatypes ((Lst 0)) (((nil) (cons (hd Int) (tl Lst)))))
-        (declare-fun len (Lst) Int)
-        (assert (forall ((xs Lst)) (= (len xs) (ite (= xs nil) 0 (+ 1 (len (tl xs)))))))
-        (assert (not (forall ((xs Lst)) (>= (len xs) 0))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(eq_nil_smt)) == "unsat");
+    // Moved to tests/regress/induct/induct_mutual_adt_step2_int_and_eq_nil_01.smt2
 
     // 2. Mutual ADT structural induction (`Tree` <-> `Forest`)
-    const std::string mutual_true = R"(
-        (set-logic UFDTLIA)
-        (set-option :induct-mode "only")
-        (declare-datatypes ((Tree 0) (Forest 0))
-            (((leaf) (node (children Forest)))
-             ((fnil) (fcons (thd Tree) (ttl Forest)))))
-        (declare-fun tsize (Tree) Int)
-        (declare-fun fsize (Forest) Int)
-        (assert (= (tsize leaf) 1))
-        (assert (forall ((f Forest)) (= (tsize (node f)) (+ 1 (fsize f)))))
-        (assert (= (fsize fnil) 0))
-        (assert (forall ((t Tree) (f Forest)) (= (fsize (fcons t f)) (+ (tsize t) (fsize f)))))
-        (assert (not (forall ((t Tree)) (>= (tsize t) 1))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(mutual_true)) == "unsat");
+    // Moved to tests/regress/induct/induct_mutual_adt_step2_int_and_eq_nil_02.smt2
 
     // Mutual ADT soundness check: false Tree property MUST NOT return unsat!
-    const std::string mutual_false = R"(
-        (set-logic UFDTLIA)
-        (set-option :induct-mode "only")
-        (declare-datatypes ((Tree 0) (Forest 0))
-            (((leaf) (node (children Forest)))
-             ((fnil) (fcons (thd Tree) (ttl Forest)))))
-        (declare-fun tsize (Tree) Int)
-        (declare-fun fsize (Forest) Int)
-        (assert (= (tsize leaf) 1))
-        (assert (forall ((f Forest)) (= (tsize (node f)) (+ 1 (fsize f)))))
-        (assert (= (fsize fnil) 0))
-        (assert (forall ((t Tree) (f Forest)) (= (fsize (fcons t f)) (+ (tsize t) (fsize f)))))
-        (assert (not (forall ((t Tree)) (<= (tsize t) 2))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(mutual_false)) == "unknown");
+    // Moved to tests/regress/induct/induct_mutual_adt_step2_int_and_eq_nil_03.smt2
 
     // 3. Step-2 / Fibonacci integer induction (`P(0) /\ P(1)` + `P(k) /\ P(k+1) => P(k+2)`)
-    const std::string fib_smt = R"(
-        (set-logic UFLIA)
-        (set-option :induct-mode "only")
-        (declare-fun fib (Int) Int)
-        (assert (= (fib 0) 0))
-        (assert (= (fib 1) 1))
-        (assert (forall ((n Int)) (=> (>= n 2) (= (fib n) (+ (fib (- n 1)) (fib (- n 2)))))))
-        (assert (not (forall ((n Int)) (=> (>= n 0) (>= (fib n) 0)))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(fib_smt)) == "unsat");
+    // Moved to tests/regress/induct/induct_mutual_adt_step2_int_and_eq_nil_04.smt2
 
-    const std::string step2_smt = R"(
-        (set-logic UFLIA)
-        (set-option :induct-mode "only")
-        (declare-fun step2 (Int) Int)
-        (assert (= (step2 0) 0))
-        (assert (= (step2 1) 1))
-        (assert (forall ((n Int)) (=> (>= n 2) (= (step2 n) (+ (step2 (- n 2)) 2)))))
-        (assert (not (forall ((n Int)) (=> (>= n 0) (= (step2 n) n)))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(step2_smt)) == "unsat");
+    // Moved to tests/regress/induct/induct_mutual_adt_step2_int_and_eq_nil_05.smt2
 
     std::cout << "[PASS] test_induct_mutual_adt_step2_int_and_eq_nil\n";
     ++g_passed;
@@ -455,49 +190,13 @@ static void test_induct_mutual_adt_step2_int_and_eq_nil() {
 
 static void test_induct_simultaneous_pair_and_homomorphism() {
     // 1. Simultaneous two-variable ADT structural induction: antisymmetry of `leq` on Nat!
-    const std::string sim_antisym = R"(
-        (set-logic UFDT)
-        (set-option :induct-mode "only")
-        (declare-datatypes ((Nat 0)) (((S (p Nat)) (Z))))
-        (declare-fun leq (Nat Nat) Bool)
-        (assert (forall ((y Nat)) (leq Z y)))
-        (assert (forall ((x Nat)) (not (leq (S x) Z))))
-        (assert (forall ((x Nat) (y Nat)) (= (leq (S x) (S y)) (leq x y))))
-        (assert (not (forall ((x Nat) (y Nat)) (=> (and (leq x y) (leq y x)) (= x y)))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(sim_antisym)) == "unsat");
+    // Moved to tests/regress/induct/induct_simultaneous_pair_and_homomorphism_01.smt2
 
     // 2. Simultaneous two-variable soundness: false binary relation MUST NOT return unsat!
-    const std::string sim_false = R"(
-        (set-logic UFDT)
-        (set-option :induct-mode "only")
-        (declare-datatypes ((Nat 0)) (((S (p Nat)) (Z))))
-        (declare-fun leq (Nat Nat) Bool)
-        (assert (forall ((y Nat)) (leq Z y)))
-        (assert (forall ((x Nat)) (not (leq (S x) Z))))
-        (assert (forall ((x Nat) (y Nat)) (= (leq (S x) (S y)) (leq x y))))
-        (assert (not (forall ((x Nat) (y Nat)) (leq x y))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(sim_false)) == "unknown");
+    // Moved to tests/regress/induct/induct_simultaneous_pair_and_homomorphism_02.smt2
 
     // 3. Unary-measure homomorphism lemma `len(app(x, y)) = len(x) + len(y)` discovered automatically!
-    const std::string len_hom = R"(
-        (set-logic UFDTLIA)
-        (set-option :induct-mode "only")
-        (declare-datatypes ((Lst 0)) (((nil) (cons (hd Int) (tl Lst)))))
-        (declare-fun app (Lst Lst) Lst)
-        (declare-fun len (Lst) Int)
-        (assert (forall ((ys Lst)) (= (app nil ys) ys)))
-        (assert (forall ((h Int) (xs Lst) (ys Lst)) (= (app (cons h xs) ys) (cons h (app xs ys)))))
-        (assert (= (len nil) 0))
-        (assert (forall ((h Int) (xs Lst)) (= (len (cons h xs)) (+ 1 (len xs)))))
-        (assert (not (forall ((xs Lst) (ys Lst) (zs Lst))
-            (= (len (app (app xs ys) zs)) (+ (+ (len xs) (len ys)) (len zs))))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(len_hom)) == "unsat");
+    // Moved to tests/regress/induct/induct_simultaneous_pair_and_homomorphism_03.smt2
 
     std::cout << "[PASS] test_induct_simultaneous_pair_and_homomorphism\n";
     ++g_passed;
@@ -505,114 +204,31 @@ static void test_induct_simultaneous_pair_and_homomorphism() {
 
 static void test_induct_functional_induction() {
     // 1. Unconditional `define-fun-rec` Int recursion (`ite (<= x 0) 0 (+ x (sum_r (- x 1)))`)
-    const std::string sum_uncond = R"(
-        (set-logic UFLIA)
-        (set-option :induct-mode "only")
-        (define-fun-rec sum_r ((x Int)) Int
-            (ite (<= x 0) 0 (+ x (sum_r (- x 1)))))
-        (assert (not (forall ((x Int)) (>= (sum_r x) 0))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(sum_uncond)) == "unsat");
+    // Moved to tests/regress/induct/induct_functional_induction_01.smt2
 
     // 2. Euclidean subtraction `define-fun-rec` (`ite (<= x y) x (rem_r (- x y) y)` — satisfiable axiom!)
-    const std::string rem_rec = R"(
-        (set-logic UFLIA)
-        (set-option :induct-mode "only")
-        (define-fun-rec rem_r ((x Int) (y Int)) Int
-            (ite (<= x y) x (rem_r (- x y) y)))
-        (assert (not (forall ((x Int) (y Int)) (=> (>= y 1) (<= (rem_r x y) y)))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(rem_rec)) == "unsat");
+    // Moved to tests/regress/induct/induct_functional_induction_02.smt2
 
     // 3. Quantified `ite (<= x y)` axiom (no `define-fun-rec`) + Skolemized goal (satisfiable axiom!)
-    const std::string rem_quant = R"(
-        (set-logic UFLIA)
-        (set-option :induct-mode "only")
-        (declare-fun rem_q (Int Int) Int)
-        (assert (forall ((x Int) (y Int))
-            (= (rem_q x y) (ite (<= x y) x (rem_q (- x y) y)))))
-        (declare-const a Int)
-        (declare-const b Int)
-        (assert (> b 0))
-        (assert (not (<= (rem_q a b) b)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(rem_quant)) == "unsat");
+    // Moved to tests/regress/induct/induct_functional_induction_03.smt2
 
     // 4. Lexicographic pair decrease: Ackermann function `ack(m, n) > 0` for `m >= 0, n >= 0`
-    const std::string ackermann = R"(
-        (set-logic UFLIA)
-        (set-option :induct-mode "only")
-        (define-fun-rec ack ((m Int) (n Int)) Int
-            (ite (<= m 0) (+ n 1)
-                 (ite (<= n 0) (ack (- m 1) 1)
-                      (ack (- m 1) (ack m (- n 1))))))
-        (assert (not (forall ((m Int) (n Int))
-            (=> (and (>= m 0) (>= n 0)) (> (ack m n) 0)))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(ackermann)) == "unsat");
+    // Moved to tests/regress/induct/induct_functional_induction_04.smt2
 
     // 5. Multi-argument nested `match` definition (`le_nat` antisymmetry)
-    const std::string multi_match = R"(
-        (set-logic UFDT)
-        (set-option :induct-mode "only")
-        (declare-datatype Nat ((zero) (succ (pred Nat))))
-        (define-fun-rec le_nat ((x Nat) (y Nat)) Bool
-            (match x ((zero true)
-                      ((succ x1) (match y ((zero false)
-                                           ((succ y1) (le_nat x1 y1))))))))
-        (assert (not (forall ((x Nat) (y Nat))
-            (=> (and (le_nat x y) (le_nat y x)) (= x y)))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(multi_match)) == "unsat");
+    // Moved to tests/regress/induct/induct_functional_induction_05.smt2
 
     // 6. CRITICAL SOUNDNESS CHECKS: genuinely SAT non-well-founded `ite (= x 0)` & unguarded `rem_r`
     // MUST NOT return unsat!
-    const std::string bad_eq0 = R"(
-        (set-logic UFLIA)
-        (set-option :induct-mode "only")
-        (define-fun-rec bad ((x Int)) Int
-            (ite (= x 0) 0 (+ 1 (bad (- x 1)))))
-        (assert (not (forall ((x Int)) (>= x 0))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(bad_eq0)) == "unknown");
+    // Moved to tests/regress/induct/induct_functional_induction_06.smt2
 
     // Satisfiable model for `rem_r`: rem_r(x, y) = y + 1 whenever x > y and y <= 0;
     // falsifies BOTH `rem_r(x, y) <= y` (at x=1, y=0) AND `y >= 1` (at y=0)!
-    const std::string bad_rem_unguarded = R"(
-        (set-logic UFLIA)
-        (set-option :induct-mode "only")
-        (define-fun-rec rem_r ((x Int) (y Int)) Int
-            (ite (<= x y) x (rem_r (- x y) y)))
-        (assert (not (forall ((x Int) (y Int)) (<= (rem_r x y) y))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(bad_rem_unguarded)) == "unknown");
+    // Moved to tests/regress/induct/induct_functional_induction_07.smt2
 
-    const std::string bad_rem_y_ge_1 = R"(
-        (set-logic UFLIA)
-        (set-option :induct-mode "only")
-        (define-fun-rec rem_r ((x Int) (y Int)) Int
-            (ite (<= x y) x (rem_r (- x y) y)))
-        (assert (not (forall ((x Int) (y Int)) (>= y 1))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(bad_rem_y_ge_1)) == "unknown");
+    // Moved to tests/regress/induct/induct_functional_induction_08.smt2
 
-    const std::string false_sum = R"(
-        (set-logic UFLIA)
-        (set-option :induct-mode "only")
-        (define-fun-rec sum_r ((x Int)) Int
-            (ite (<= x 0) 0 (+ x (sum_r (- x 1)))))
-        (assert (not (forall ((x Int)) (>= (sum_r x) 1))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(false_sum)) == "unknown");
+    // Moved to tests/regress/induct/induct_functional_induction_09.smt2
 
     std::cout << "[PASS] test_induct_functional_induction\n";
     ++g_passed;
@@ -735,19 +351,7 @@ static void test_induct_quickcheck_evaluator() {
 
 static void test_induct_list_tree_lemma_discovery() {
     // 1. `rev(app(xs, ys)) = app(rev(ys), rev(xs))` (automatic right-id + assoc + anti-homomorphism discovery!)
-    const std::string rev_app = R"(
-        (set-logic UFDTLIA)
-        (set-option :induct-mode "only")
-        (declare-datatype List ((nil) (cons (hd Int) (tl List))))
-        (define-fun-rec app ((xs List) (ys List)) List
-            (match xs ((nil ys) ((cons h t) (cons h (app t ys))))))
-        (define-fun-rec rev ((xs List)) List
-            (match xs ((nil nil) ((cons h t) (app (rev t) (cons h nil))))))
-        (assert (not (forall ((xs List) (ys List))
-            (= (rev (app xs ys)) (app (rev ys) (rev xs))))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(rev_app)) == "unsat");
+    // Moved to tests/regress/induct/induct_list_tree_lemma_discovery_01.smt2
 
     // 2. `len(rev(xs)) = len(xs)` + verify QuickCheck actively filtered candidates!
     {
@@ -785,44 +389,12 @@ static void test_induct_list_tree_lemma_discovery() {
     }
 
     // 3. Binary Tree mirror involution + size preservation
-    const std::string tree_mirror = R"(
-        (set-logic UFDTLIA)
-        (set-option :induct-mode "only")
-        (declare-datatype Tree ((leaf) (node (val Int) (left Tree) (right Tree))))
-        (define-fun-rec mirror ((t Tree)) Tree
-            (match t ((leaf leaf) ((node v l r) (node v (mirror r) (mirror l))))))
-        (define-fun-rec tsize ((t Tree)) Int
-            (match t ((leaf 0) ((node v l r) (+ 1 (+ (tsize l) (tsize r)))))))
-        (assert (not (forall ((t Tree))
-            (and (= (mirror (mirror t)) t) (= (tsize (mirror t)) (tsize t))))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(tree_mirror)) == "unsat");
+    // Moved to tests/regress/induct/induct_list_tree_lemma_discovery_02.smt2
 
     // 4. False List & Tree conjectures MUST NEVER return unsat!
-    const std::string false_rev = R"(
-        (set-logic UFDTLIA)
-        (set-option :induct-mode "only")
-        (declare-datatype List ((nil) (cons (hd Int) (tl List))))
-        (define-fun-rec app ((xs List) (ys List)) List
-            (match xs ((nil ys) ((cons h t) (cons h (app t ys))))))
-        (define-fun-rec rev ((xs List)) List
-            (match xs ((nil nil) ((cons h t) (app (rev t) (cons h nil))))))
-        (assert (not (forall ((xs List)) (= (rev xs) xs))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(false_rev)) == "unknown");
+    // Moved to tests/regress/induct/induct_list_tree_lemma_discovery_03.smt2
 
-    const std::string false_mirror = R"(
-        (set-logic UFDTLIA)
-        (set-option :induct-mode "only")
-        (declare-datatype Tree ((leaf) (node (val Int) (left Tree) (right Tree))))
-        (define-fun-rec mirror ((t Tree)) Tree
-            (match t ((leaf leaf) ((node v l r) (node v (mirror r) (mirror l))))))
-        (assert (not (forall ((t Tree)) (= (mirror t) t))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(false_mirror)) == "unknown");
+    // Moved to tests/regress/induct/induct_list_tree_lemma_discovery_04.smt2
 
     std::cout << "[PASS] test_induct_list_tree_lemma_discovery\n";
     ++g_passed;
@@ -830,64 +402,16 @@ static void test_induct_list_tree_lemma_discovery() {
 
 static void test_induct_mixed_int_adt_specialization() {
     // 1. Quantified `ite (<= n 0)` axiom specialized on `0` and `k + 1`
-    const std::string quant_le0 = R"(
-        (set-logic UFLIA)
-        (set-option :induct-mode "only")
-        (declare-fun sum (Int) Int)
-        (assert (forall ((n Int)) (= (sum n) (ite (<= n 0) 0 (+ n (sum (- n 1)))))))
-        (declare-const k Int)
-        (assert (>= k 0))
-        (assert (not (>= (sum k) 0)))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(quant_le0)) == "unsat");
+    // Moved to tests/regress/induct/induct_mixed_int_adt_specialization_01.smt2
 
     // 2. Quantified `ite (= n 0)` axiom specialized on `0` and `k + 1`
-    const std::string quant_eq0 = R"(
-        (set-logic UFLIA)
-        (set-option :induct-mode "only")
-        (declare-fun f (Int) Int)
-        (assert (forall ((n Int)) (= (f n) (ite (= n 0) 1 (+ 2 (f (- n 1)))))))
-        (assert (not (forall ((n Int)) (=> (>= n 0) (>= (f n) 1)))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(quant_eq0)) == "unsat");
+    // Moved to tests/regress/induct/induct_mixed_int_adt_specialization_02.smt2
 
     // 3. Mixed Int + ADT (`take n xs`) quantified axiom specialization
-    const std::string mixed_take = R"(
-        (set-logic UFDTLIA)
-        (set-option :induct-mode "only")
-        (declare-datatype List ((nil) (cons (hd Int) (tl List))))
-        (declare-fun take (Int List) List)
-        (declare-fun len (List) Int)
-        (assert (= (len nil) 0))
-        (assert (forall ((h Int) (t List)) (= (len (cons h t)) (+ 1 (len t)))))
-        (assert (forall ((n Int) (xs List))
-            (= (take n xs)
-               (ite (<= n 0) nil
-                    (ite (= xs nil) nil (cons (hd xs) (take (- n 1) (tl xs))))))))
-        (assert (not (forall ((n Int) (xs List)) (=> (>= n 0) (<= (len (take n xs)) n)))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(mixed_take)) == "unsat");
+    // Moved to tests/regress/induct/induct_mixed_int_adt_specialization_03.smt2
 
     // 4. False mixed Int + ADT conjecture (`len(take n xs) = n` fails for `xs = nil, n = 1`)
-    const std::string false_take = R"(
-        (set-logic UFDTLIA)
-        (set-option :induct-mode "only")
-        (declare-datatype List ((nil) (cons (hd Int) (tl List))))
-        (declare-fun take (Int List) List)
-        (declare-fun len (List) Int)
-        (assert (= (len nil) 0))
-        (assert (forall ((h Int) (t List)) (= (len (cons h t)) (+ 1 (len t)))))
-        (assert (forall ((n Int) (xs List))
-            (= (take n xs)
-               (ite (<= n 0) nil
-                    (ite (= xs nil) nil (cons (hd xs) (take (- n 1) (tl xs))))))))
-        (assert (not (forall ((n Int) (xs List)) (=> (>= n 0) (= (len (take n xs)) n)))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(false_take)) == "unknown");
+    // Moved to tests/regress/induct/induct_mixed_int_adt_specialization_04.smt2
 
     std::cout << "[PASS] test_induct_mixed_int_adt_specialization\n";
     ++g_passed;
@@ -1321,38 +845,10 @@ static void test_induct_tstp_proof_skeletons() {
 
 static void test_induct_step2_adt_insort_and_wrapper_adt() {
     // 1. 2-step ADT structural induction (`plus2(a, s(s(b))) = s(s(plus2(a, b)))`)
-    const std::string step2_adt = R"(
-        (set-logic UFDT)
-        (set-option :induct-mode "only")
-        (declare-datatypes ((N 0)) (((s (y N)) (z))))
-        (declare-fun plus2 (N N) N)
-        (assert (forall ((a N)) (= (plus2 a z) z)))
-        (assert (forall ((a N)) (= (plus2 a (s z)) (s z))))
-        (assert (forall ((a N) (b N)) (= (plus2 a (s (s b))) (s (s (plus2 a b))))))
-        (declare-fun plus1 (N N) N)
-        (assert (forall ((a N)) (= (plus1 a z) z)))
-        (assert (forall ((a N) (b N)) (= (plus1 a (s b)) (s (plus1 a b)))))
-        (assert (not (forall ((a N) (b N)) (= (plus1 a b) (plus2 a b)))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(step2_adt)) == "unsat");
+    // Moved to tests/regress/induct/induct_step2_adt_insort_and_wrapper_adt_01.smt2
 
     // Soundness check for 2-step ADT: false base case `plus2(a, s(z)) = z` MUST NOT return unsat!
-    const std::string false_step2_adt = R"(
-        (set-logic UFDT)
-        (set-option :induct-mode "only")
-        (declare-datatypes ((N 0)) (((s (y N)) (z))))
-        (declare-fun plus2 (N N) N)
-        (assert (forall ((a N)) (= (plus2 a z) z)))
-        (assert (forall ((a N)) (= (plus2 a (s z)) z)))
-        (assert (forall ((a N) (b N)) (= (plus2 a (s (s b))) (s (s (plus2 a b))))))
-        (declare-fun plus1 (N N) N)
-        (assert (forall ((a N)) (= (plus1 a z) z)))
-        (assert (forall ((a N) (b N)) (= (plus1 a (s b)) (s (plus1 a b)))))
-        (assert (not (forall ((a N) (b N)) (= (plus1 a b) (plus2 a b)))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(false_step2_adt)) == "unknown");
+    // Moved to tests/regress/induct/induct_step2_adt_insort_and_wrapper_adt_02.smt2
 
     // 2. ADT-valued measure + element-insertion Stage 2.5 lemma (`len(sort(xs)) = len(xs)` over Nat)
     //    AND verify multi-lemma TSTP proof skeleton!
@@ -1380,33 +876,9 @@ static void test_induct_step2_adt_insort_and_wrapper_adt() {
     run_proof_trace_case(insort_len, "insort_len_sort", "adt_structural", 2);
 
     // 3. Wrapper-ADT case-split + nested induction (`Integer = P(Nat) | N(Nat)`) + SAT soundness
-    const std::string wrapper_true = R"(
-        (set-logic UFDT)
-        (set-option :induct-mode "only")
-        (declare-datatype Nat ((zero) (succ (p Nat))))
-        (declare-datatype Signed ((P (pos Nat)) (N (neg Nat))))
-        (define-fun-rec add ((x Nat) (y Nat)) Nat
-            (match x ((zero y) ((succ x1) (succ (add x1 y))))))
-        (define-fun abs_n ((s Signed)) Nat
-            (match s (((P a) a) ((N a) a))))
-        (assert (not (forall ((s Signed)) (= (add (abs_n s) zero) (abs_n s)))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(wrapper_true)) == "unsat");
+    // Moved to tests/regress/induct/induct_step2_adt_insort_and_wrapper_adt_03.smt2
 
-    const std::string wrapper_false = R"(
-        (set-logic UFDT)
-        (set-option :induct-mode "only")
-        (declare-datatype Nat ((zero) (succ (p Nat))))
-        (declare-datatype Signed ((P (pos Nat)) (N (neg Nat))))
-        (define-fun-rec add ((x Nat) (y Nat)) Nat
-            (match x ((zero y) ((succ x1) (succ (add x1 y))))))
-        (define-fun abs_n ((s Signed)) Nat
-            (match s (((P a) a) ((N a) a))))
-        (assert (not (forall ((s Signed)) (= (add (abs_n s) (succ zero)) (abs_n s)))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(wrapper_false)) == "unknown");
+    // Moved to tests/regress/induct/induct_step2_adt_insort_and_wrapper_adt_04.smt2
 
     std::cout << "[PASS] test_induct_step2_adt_insort_and_wrapper_adt\n";
     ++g_passed;

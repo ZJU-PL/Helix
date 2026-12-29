@@ -1,0 +1,7 @@
+(set-logic QF_IDL)
+(set-option :diff-logic-fast true)
+(declare-const b Bool) (declare-const x Int) (declare-const y Int)
+(assert (= x 0)) (assert (= y 0))
+(assert (= (ite b x y) 5))
+(set-info :status unsat)
+(check-sat)

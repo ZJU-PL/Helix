@@ -1,0 +1,8 @@
+(set-logic QF_NIRA)
+(set-option :model-check-mode true)
+(declare-const r Real) (declare-const n Int)
+(assert (= (* r r) (to_real (+ (* n n) 1))))
+(assert (= (to_int r) 3))
+(assert (> n 0))
+(set-info :status sat)
+(check-sat)

@@ -1,0 +1,7 @@
+(set-logic QF_FF)
+(set-option :model-check-mode true)
+(define-sort F () (_ FiniteField 5))
+(declare-const x F)
+(assert (= (ff.add (ff.mul x x) #f1m5) (_ ff0 5)))
+(set-info :status sat)
+(check-sat)

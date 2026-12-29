@@ -1,0 +1,6 @@
+(set-logic QF_FF)
+(define-sort F2 () (_ FiniteField 2))
+(declare-const a F2) (declare-const b F2) (declare-const c F2)
+(assert (distinct a b c))
+(set-info :status unsat)
+(check-sat)

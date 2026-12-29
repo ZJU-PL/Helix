@@ -1,0 +1,7 @@
+(set-logic QF_NIA)
+(declare-const n Int) (declare-const in_n Int) (declare-const t Bool)
+(assert (= n in_n))
+(assert (= t (< 2 (mod n 4294967296))))
+(assert (xor t (< 2 (mod in_n 4294967296))))
+(set-info :status unsat)
+(check-sat)

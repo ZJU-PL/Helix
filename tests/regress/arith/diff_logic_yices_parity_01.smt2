@@ -1,0 +1,8 @@
+(set-logic QF_IDL)
+(set-option :diff-logic-fast true)
+(declare-const x Int) (declare-const y Int) (declare-const z Int)
+(assert (<= (- x y) 9223372036854775807))
+(assert (<= (- y z) 9223372036854775807))
+(assert (< (- z x) (- 18446744073709551614)))
+(set-info :status unsat)
+(check-sat)

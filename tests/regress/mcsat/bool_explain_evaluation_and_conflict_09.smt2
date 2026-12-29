@@ -1,0 +1,7 @@
+(set-logic QF_NIA)
+(set-option :mcsat on)
+(set-option :model-check-mode true)
+(declare-const x Int)
+(assert (not (= (mod (+ (* 3 x x x x) (* 2 x x x) (* 3 x x)) 4) 0)))
+(set-info :status unsat)
+(check-sat)

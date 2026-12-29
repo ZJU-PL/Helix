@@ -1,0 +1,8 @@
+(set-logic QF_NRA)
+(set-option :mcsat-na-mgcd true)
+(set-option :mcsat-na-nlsat true)
+(declare-const x Real) (declare-const y Real)
+(assert (< (+ (* x x) (* y y)) 1.0))
+(assert (> (+ x y) 2.0))
+(set-info :status unsat)
+(check-sat)

@@ -1,0 +1,7 @@
+(set-logic QF_AUFNIA)
+(declare-fun A () (Array Int Int))
+(declare-fun K () Int)
+(declare-fun x () Int)
+(assert (= (select (store A K (* x x)) K) 2))
+(set-info :status unsat)
+(check-sat)

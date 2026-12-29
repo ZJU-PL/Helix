@@ -278,42 +278,16 @@ static void test_smt2_qf_nra_algebraic() {
 
 static void test_smt2_qf_nra_cad_conflicts() {
     // Disjoint circle and line
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NRA)
-        (declare-const x Real) (declare-const y Real)
-        (assert (< (+ (* x x) (* y y)) 1.0))
-        (assert (> (+ x y) 2.0))
-        (check-sat)
-    )")) == "unsat");
+    // Moved to tests/regress/mcsat/smt2_qf_nra_cad_conflicts_01.smt2
 
     // Hyperbola xy = 1 with x = 0 (vanishing leading coefficient)
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NRA)
-        (declare-const x Real) (declare-const y Real)
-        (assert (= (* x y) 1.0))
-        (assert (= x 0.0))
-        (check-sat)
-    )")) == "unsat");
+    // Moved to tests/regress/mcsat/smt2_qf_nra_cad_conflicts_02.smt2
 
     // Real division by zero congruence
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NRA)
-        (declare-const x Real) (declare-const y Real) (declare-const z Real)
-        (assert (= x y))
-        (assert (= z 0.0))
-        (assert (distinct (/ x z) (/ y z)))
-        (check-sat)
-    )")) == "unsat");
+    // Moved to tests/regress/mcsat/smt2_qf_nra_cad_conflicts_03.smt2
 
     // Non-zero real division SAT with model check
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NRA)
-        (declare-const x Real) (declare-const y Real)
-        (assert (= (/ x y) 3.5))
-        (assert (= (* y y) 4.0))
-        (assert (> y 0.0))
-        (check-sat)
-    )", {{":model-check-mode", "true"}})) == "sat");
+    // Moved to tests/regress/mcsat/smt2_qf_nra_cad_conflicts_04.smt2
 
     std::cout << "[PASS] test_smt2_qf_nra_cad_conflicts\n";
     ++g_passed;
@@ -321,47 +295,19 @@ static void test_smt2_qf_nra_cad_conflicts() {
 
 static void test_smt2_qf_nia_diophantine() {
     // Pythagorean triple SAT with model check
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NIA)
-        (declare-const x Int) (declare-const y Int) (declare-const z Int)
-        (assert (> x 0)) (assert (> y 0)) (assert (> z 0))
-        (assert (= (* z z) (+ (* x x) (* y y))))
-        (check-sat)
-    )", {{":model-check-mode", "true"}})) == "sat");
+    // Moved to tests/regress/mcsat/smt2_qf_nia_diophantine_01.smt2
 
     // Sum of 3 squares: x^2 + y^2 + z^2 = 194 -> SAT
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NIA)
-        (declare-const x Int) (declare-const y Int) (declare-const z Int)
-        (assert (= (+ (* x x) (* y y) (* z z)) 194))
-        (check-sat)
-    )", {{":model-check-mode", "true"}})) == "sat");
+    // Moved to tests/regress/mcsat/smt2_qf_nia_diophantine_02.smt2
 
     // Prime 7 factoring UNSAT
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NIA)
-        (declare-const x Int) (declare-const y Int)
-        (assert (> x 1)) (assert (< x 7))
-        (assert (> y 1)) (assert (< y 7))
-        (assert (= (* x y) 7))
-        (check-sat)
-    )")) == "unsat");
+    // Moved to tests/regress/mcsat/smt2_qf_nia_diophantine_03.smt2
 
     // Linear Diophantine GCD UNSAT
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NIA)
-        (declare-const x Int) (declare-const y Int)
-        (assert (= (+ (* 2 x) (* 4 y)) 1))
-        (check-sat)
-    )")) == "unsat");
+    // Moved to tests/regress/mcsat/smt2_qf_nia_diophantine_04.smt2
 
     // Quadratic modular UNSAT: x^2 + y^2 = 4z + 3
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NIA)
-        (declare-const x Int) (declare-const y Int) (declare-const z Int)
-        (assert (= (+ (* x x) (* y y)) (+ (* 4 z) 3)))
-        (check-sat)
-    )")) == "unsat");
+    // Moved to tests/regress/mcsat/smt2_qf_nia_diophantine_05.smt2
 
     std::cout << "[PASS] test_smt2_qf_nia_diophantine\n";
     ++g_passed;
@@ -369,59 +315,19 @@ static void test_smt2_qf_nia_diophantine() {
 
 static void test_smt2_qf_nia_div_mod_abs() {
     // Euclidean div/mod with positive & negative divisors
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NIA)
-        (declare-const x Int) (declare-const y Int)
-        (assert (= x (- 7)))
-        (assert (= y (- 3)))
-        (assert (= (div x y) 3))
-        (assert (= (mod x y) 2))
-        (check-sat)
-    )", {{":model-check-mode", "true"}})) == "sat");
+    // Moved to tests/regress/mcsat/smt2_qf_nia_div_mod_abs_01.smt2
 
     // Symbolic divisor & divisible: |a| = 15, -10 < b < 0, (mod a b) = 2 is UNSAT (no divisor of 13 or 17 in [1,9])
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NIA)
-        (declare-const a Int) (declare-const b Int)
-        (assert (< b 0))
-        (assert (> b (- 10)))
-        (assert (= (mod a b) 2))
-        (assert ((_ divisible 5) a))
-        (assert (= (abs a) 15))
-        (check-sat)
-    )")) == "unsat");
+    // Moved to tests/regress/mcsat/smt2_qf_nia_div_mod_abs_02.smt2
 
     // Symbolic divisor & divisible SAT: a = 15, b = -7 => 15 = (-7)*(-2) + 1
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NIA)
-        (declare-const a Int) (declare-const b Int)
-        (assert (< b 0))
-        (assert (> b (- 10)))
-        (assert (= (mod a b) 1))
-        (assert ((_ divisible 5) a))
-        (assert (= (abs a) 15))
-        (check-sat)
-    )", {{":model-check-mode", "true"}})) == "sat");
+    // Moved to tests/regress/mcsat/smt2_qf_nia_div_mod_abs_03.smt2
 
     // Division-by-zero congruence on div & mod
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NIA)
-        (declare-const x Int) (declare-const y Int)
-        (assert (= x y))
-        (assert (or (distinct (div x 0) (div y 0))
-                    (distinct (mod x 0) (mod y 0))))
-        (check-sat)
-    )")) == "unsat");
+    // Moved to tests/regress/mcsat/smt2_qf_nia_div_mod_abs_04.smt2
 
     // Large constant-modulus congruence (linear_sea.ch pattern)
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NIA)
-        (declare-const n Int) (declare-const in_n Int) (declare-const t Bool)
-        (assert (= n in_n))
-        (assert (= t (< 2 (mod n 4294967296))))
-        (assert (xor t (< 2 (mod in_n 4294967296))))
-        (check-sat)
-    )")) == "unsat");
+    // Moved to tests/regress/mcsat/smt2_qf_nia_div_mod_abs_05.smt2
 
     std::cout << "[PASS] test_smt2_qf_nia_div_mod_abs\n";
     ++g_passed;
@@ -429,33 +335,13 @@ static void test_smt2_qf_nia_div_mod_abs() {
 
 static void test_smt2_qf_nira_mixed() {
     // to_int floor semantics on negative non-integer
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NIRA)
-        (declare-const r Real) (declare-const k Int)
-        (assert (= (* 2.0 r) (- 1.0)))
-        (assert (= k (to_int r)))
-        (assert (not (= k (- 1))))
-        (check-sat)
-    )")) == "unsat");
+    // Moved to tests/regress/mcsat/smt2_qf_nira_mixed_01.smt2
 
     // is_int with irrational square root -> UNSAT
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NIRA)
-        (declare-const r Real)
-        (assert (= (* r r) 2.0))
-        (assert (is_int r))
-        (check-sat)
-    )")) == "unsat");
+    // Moved to tests/regress/mcsat/smt2_qf_nira_mixed_02.smt2
 
     // Mixed to_real & is_int SAT with model verification
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NIRA)
-        (declare-const r Real) (declare-const n Int)
-        (assert (= (* r r) (to_real (+ (* n n) 1))))
-        (assert (= (to_int r) 3))
-        (assert (> n 0))
-        (check-sat)
-    )", {{":model-check-mode", "true"}})) == "sat");
+    // Moved to tests/regress/mcsat/smt2_qf_nira_mixed_03.smt2
 
     std::cout << "[PASS] test_smt2_qf_nira_mixed\n";
     ++g_passed;
@@ -463,37 +349,12 @@ static void test_smt2_qf_nira_mixed() {
 
 static void test_smt2_ite_and_deep_let() {
     // Nested arith ITE inside nonlinear polynomial + preprocessor interaction
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NRA)
-        (declare-const c Bool)
-        (declare-const x Real) (declare-const y Real) (declare-const z Real)
-        (assert (= z (ite c (+ x 1.0) (- x 1.0))))
-        (assert (= (* z z) 4.0))
-        (assert (= x 1.0))
-        (assert (not c))
-        (check-sat)
-    )")) == "unsat");
+    // Moved to tests/regress/mcsat/smt2_ite_and_deep_let_01.smt2
 
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NRA)
-        (declare-const c Bool)
-        (declare-const x Real) (declare-const z Real)
-        (assert (= z (ite c (+ x 1.0) (- x 1.0))))
-        (assert (= (* z z) 4.0))
-        (assert (= x 1.0))
-        (check-sat)
-    )", {{":model-check-mode", "true"}})) == "sat");
+    // Moved to tests/regress/mcsat/smt2_ite_and_deep_let_02.smt2
 
     // define-fun + distinct + chainable inequalities + xor + =>
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NRA)
-        (define-fun sq ((a Real)) Real (* a a))
-        (declare-const x Real) (declare-const y Real) (declare-const z Real)
-        (assert (distinct x y z))
-        (assert (< 0.0 x y z))
-        (assert (= (+ (sq x) (sq y)) (sq z)))
-        (check-sat)
-    )", {{":model-check-mode", "true"}})) == "sat");
+    // Moved to tests/regress/mcsat/smt2_ite_and_deep_let_03.smt2
 
     // Deeply nested let chain (3000 levels) - regression test against stack overflow
     {
@@ -514,23 +375,7 @@ static void test_smt2_ite_and_deep_let() {
 }
 
 static void test_smt2_incremental_and_assumptions() {
-    const std::string inc = R"(
-        (set-logic QF_NRA)
-        (declare-const x Real) (declare-const y Real)
-        (assert (= (+ (* x x) (* y y)) 4.0))
-        (check-sat)
-        (push 1)
-        (assert (> x 3.0))
-        (check-sat)
-        (pop 1)
-        (check-sat)
-        (push 1)
-        (assert (= (ite (> x 0.0) x (- x)) 2.0))
-        (check-sat)
-        (pop 1)
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(inc, {{":model-check-mode", "true"}})) == "sat\nunsat\nsat\nsat\nsat");
+    // Moved to tests/regress/mcsat/smt2_incremental_and_assumptions_01.smt2
 
     // check-sat-assuming + get-unsat-assumptions
     const std::string assumps = R"(
@@ -552,16 +397,7 @@ static void test_smt2_incremental_and_assumptions() {
     CHECK(out.rfind("sat") != std::string::npos);
 
     // reset-assertions
-    const std::string rst = R"(
-        (set-logic QF_NIA)
-        (declare-const x Int)
-        (assert (= (* x x) 2))
-        (check-sat)
-        (reset-assertions)
-        (assert (= (* x x) 4))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(rst, {{":model-check-mode", "true"}})) == "unsat\nsat");
+    // Moved to tests/regress/mcsat/smt2_incremental_and_assumptions_02.smt2
 
     std::cout << "[PASS] test_smt2_incremental_and_assumptions\n";
     ++g_passed;
@@ -569,38 +405,15 @@ static void test_smt2_incremental_and_assumptions() {
 
 static void test_smt2_options_and_edge_cases() {
     // :mcsat=on forces MCSAT on QF_LRA / QF_LIA
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_LRA)
-        (declare-const x Real) (declare-const y Real)
-        (assert (= (+ x y) 5.0))
-        (assert (= (- x y) 1.0))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "sat");
+    // Moved to tests/regress/mcsat/smt2_options_and_edge_cases_01.smt2
 
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_LIA)
-        (declare-const x Int) (declare-const y Int)
-        (assert (= (+ (* 2 x) (* 2 y)) 3))
-        (check-sat)
-    )", {{":mcsat", "on"}})) == "unsat");
+    // Moved to tests/regress/mcsat/smt2_options_and_edge_cases_02.smt2
 
     // :mcsat=off falls back to CDCL(T) nonlinear solver
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NRA)
-        (declare-const x Real)
-        (assert (= (* x x) 4.0))
-        (assert (> x 0.0))
-        (check-sat)
-    )", {{":mcsat", "off"}})) == "sat");
+    // Moved to tests/regress/mcsat/smt2_options_and_edge_cases_03.smt2
 
     // :mcsat-na-mgcd and :mcsat-na-nlsat options
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NRA)
-        (declare-const x Real) (declare-const y Real)
-        (assert (< (+ (* x x) (* y y)) 1.0))
-        (assert (> (+ x y) 2.0))
-        (check-sat)
-    )", {{":mcsat-na-mgcd", "true"}, {":mcsat-na-nlsat", "true"}})) == "unsat");
+    // Moved to tests/regress/mcsat/smt2_options_and_edge_cases_04.smt2
 
     // Edge cases: empty assertions, true, false, unconstrained variables in get-model, ALL logic
     CHECK(trim(run_smt2("(set-logic QF_NRA)(check-sat)")) == "sat");
@@ -620,14 +433,7 @@ static void test_smt2_options_and_edge_cases() {
     CHECK(unconst.find("define-fun b") != std::string::npos);
 
     // ALL logic with nonlinear arithmetic routes to MCSAT in auto mode
-    CHECK(trim(run_smt2(R"(
-        (set-logic ALL)
-        (declare-const x Real) (declare-const y Real)
-        (assert (= (* x x) 2.0))
-        (assert (= (* y y) 3.0))
-        (assert (> (* x y) 0.0))
-        (check-sat)
-    )", {{":model-check-mode", "true"}})) == "sat");
+    // Moved to tests/regress/mcsat/smt2_options_and_edge_cases_05.smt2
 
     std::cout << "[PASS] test_smt2_options_and_edge_cases\n";
     ++g_passed;
@@ -635,30 +441,12 @@ static void test_smt2_options_and_edge_cases() {
 
 static void test_mcsat_review_regressions() {
     // 1. Preprocessor cyclic BOOL_EQ referencing ARITH_ITE (must be UNSAT, no stack overflow)
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NIA)
-        (declare-const b Bool)
-        (assert (= b (= (ite b 1 2) 2)))
-        (check-sat)
-    )", {{":model-check-mode", "true"}})) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_review_regressions_01.smt2
 
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NIA)
-        (declare-const b Bool)
-        (assert (= b (= (ite b 1 2) 2)))
-        (assert b)
-        (check-sat)
-    )", {{":model-check-mode", "true"}})) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_review_regressions_02.smt2
 
     // Two-step mutual cycle through nested ARITH_ITE
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NIA)
-        (declare-const b1 Bool)
-        (declare-const b2 Bool)
-        (assert (= b1 (= (ite b2 1 2) 1)))
-        (assert (= b2 (= (ite b1 1 2) 2)))
-        (check-sat)
-    )", {{":model-check-mode", "true"}})) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_review_regressions_03.smt2
 
     // 2. Preprocessor model reconstruction for eliminated BOOL_VAR referencing ARITH_ITE
     {
@@ -696,22 +484,7 @@ static void test_mcsat_review_regressions() {
     }
 
     // 4. Unsynced push followed by pop preserves synced lower scopes
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NRA)
-        (declare-const x Real)
-        (assert (= (* x x) 4.0))
-        (push 1)
-        (assert (> x 0.0))
-        (check-sat)
-        (push 1)
-        (assert (< x 0.0))
-        (pop 1)
-        (assert (< x 0.0))
-        (check-sat)
-        (pop 1)
-        (assert (< x 0.0))
-        (check-sat)
-    )", {{":model-check-mode", "true"}})) == "sat\nunsat\nsat");
+    // Moved to tests/regress/mcsat/mcsat_review_regressions_04.smt2
 
     // 5. check_all_sat on QF_NRA with irrational roots
     {
@@ -1354,139 +1127,42 @@ static void test_bool_explain_evaluation_and_conflict() {
     // lp_polynomial_constraint_get_feasible_set on an already-assigned univariate
     // variable (LibPoly clears lp_assignment_[top] when isolating >= 2 roots).
     {
-        const std::string hycomp_repro = R"(
-            (set-logic QF_NRA)
-            (declare-const x Real)
-            (declare-const y Real)
-            (assert (>= x 1.0))
-            (assert (<= x 1.0))
-            (assert (or (<= (* (- x 0.0) (- x 2.0)) 0.0) (= x 1.0)))
-            (assert (= (+ (* x x) (* y y)) 5.0))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(hycomp_repro, {{":model-check-mode", "true"}})) == "sat");
+        // Moved to tests/regress/mcsat/bool_explain_evaluation_and_conflict_01.smt2
 
-        const std::string hycomp_repro_unsat = R"(
-            (set-logic QF_NRA)
-            (declare-const x Real)
-            (declare-const y Real)
-            (assert (>= x 1.0))
-            (assert (<= x 1.0))
-            (assert (or (<= (* (- x 0.0) (- x 2.0)) 0.0) (<= (* (- x 1.0) (- x 3.0)) 0.0)))
-            (assert (< x 0.5))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(hycomp_repro_unsat, {{":model-check-mode", "true"}})) == "unsat");
+        // Moved to tests/regress/mcsat/bool_explain_evaluation_and_conflict_02.smt2
     }
 
     // Improvements regression tests:
     // 1. Algebraic model-check polynomial evaluation (must not blow up in lp_value_add)
     {
-        const std::string alg_cm = R"(
-            (set-logic QF_NRA)
-            (declare-const x1 Real) (declare-const x2 Real)
-            (declare-const x3 Real) (declare-const x4 Real)
-            (assert (= (+ (* (- 4) x3 x3) 1) 0))
-            (assert (= (+ 1 (* (- 4) x1 x1) (* 4 x3 x3)) 0))
-            (assert (= (+ (* (- 4) x4 x4) 1 (* 4 x3 x3)) 0))
-            (assert (> x1 0)) (assert (> x4 0)) (assert (< 0 x2))
-            (assert (= 0 (+ (* x4 x1 x1) x4 (* (- 1) x4 x4 x4) (* (- 1) x4 x2) (* (- 1) x1 x1 x1)
-                            (* (- 1) x4 x4 x2) (* (- 1) x2 x4 x4 x1) (* x4 x4 x1) (* 6 x1 x4)
-                            x1 (* (- 1) x2 x1) (* (- 1) x4 x2 x1 x1) (* x1 x1) (- 1) x2
-                            (* x1 x1 x1 x2) (* x2 x4 x4 x4) (* 2 x2 x1 x4) (* (- 1) x2 x1 x1) (* x4 x4))))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(alg_cm, {{":model-check-mode", "true"}})) == "sat");
+        // Moved to tests/regress/mcsat/bool_explain_evaluation_and_conflict_03.smt2
     }
 
     // 2. Direct constant-divisor div elimination (including negative dividend & negative divisor)
     {
-        const std::string div_neg = R"(
-            (set-logic QF_NIA)
-            (declare-const x Int)
-            (assert (= x (- 1)))
-            (assert (= (div x 2) (- 1)))
-            (assert (= (div x (- 2)) 1))
-            (assert (<= (- 1) (div x 2)))
-            (assert (>= (- 1) (div x 2)))
-            (assert (<= 1 (div x (- 2))))
-            (assert (>= 1 (div x (- 2))))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(div_neg, {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "sat");
+        // Moved to tests/regress/mcsat/bool_explain_evaluation_and_conflict_04.smt2
 
-        const std::string sqrt_div = R"(
-            (set-logic QF_NIA)
-            (declare-const x1 Int) (declare-const x2 Int) (declare-const x3 Int)
-            (assert (not (and (> (* (+ x3 1) (+ x3 1)) x2)
-                              (or (<= (* x3 x3) (+ x2 (div x2 1639))) (>= (+ x2 x3) (* x3 x3))))))
-            (assert (or (<= (* x1 x1) (div (* 1681 x2) 1600)) (<= (* x1 x1) (+ x1 x2))))
-            (assert (and (>= x2 1) (>= x1 1)))
-            (assert (> (* (+ 1 x1) (+ 1 x1)) x2))
-            (assert (= (div (+ (div x2 x1) x1) 2) x3))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(sqrt_div, {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+        // Moved to tests/regress/mcsat/bool_explain_evaluation_and_conflict_05.smt2
     }
 
     // 3. Symbolic variable-divisor mod reduction (sound for both b != 0 and b == 0)
     {
-        const std::string sym_mod_unsat = R"(
-            (set-logic QF_NIA)
-            (declare-const x1 Int) (declare-const x2 Int)
-            (assert (> x2 1))
-            (assert (not (= (mod (+ (* x2 x1) 1) x2) 1)))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(sym_mod_unsat, {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+        // Moved to tests/regress/mcsat/bool_explain_evaluation_and_conflict_06.smt2
 
         // When x2 = 0, (mod (+ (* x2 x1) 1) x2) = (mod 1 0), which is uninterpreted and CAN != 1!
-        const std::string sym_mod_zero_sat = R"(
-            (set-logic QF_NIA)
-            (declare-const x1 Int) (declare-const x2 Int)
-            (assert (= x2 0))
-            (assert (not (= (mod (+ (* x2 x1) 1) x2) 1)))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(sym_mod_zero_sat, {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "sat");
+        // Moved to tests/regress/mcsat/bool_explain_evaluation_and_conflict_07.smt2
     }
 
     // 4. Nested constant-modulus congruence collapse & small-modulus constant-residue detection
     {
-        const std::string nested_mod = R"(
-            (set-logic QF_NIA)
-            (declare-const x1 Int) (declare-const x2 Int)
-            (declare-const x3 Int) (declare-const x4 Int)
-            (assert (let ((x5 (mod x2 4294967296)))
-              (and (not (= (mod (+ (* x1 2 (mod x3 2147483648)) x4) 4294967296) x5))
-                   (= x5 (mod (+ x4 (* 2 x1 x3)) 4294967296)))))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(nested_mod, {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+        // Moved to tests/regress/mcsat/bool_explain_evaluation_and_conflict_08.smt2
 
-        const std::string const_res_mod = R"(
-            (set-logic QF_NIA)
-            (declare-const x Int)
-            (assert (not (= (mod (+ (* 3 x x x x) (* 2 x x x) (* 3 x x)) 4) 0)))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(const_res_mod, {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+        // Moved to tests/regress/mcsat/bool_explain_evaluation_and_conflict_09.smt2
     }
 
     // 5. Nonzero factor cancellation + sparse linear-in-v nonlinear-RHS elimination
     {
-        const std::string factor_cancel = R"(
-            (set-logic QF_NRA)
-            (declare-const x1 Real) (declare-const x4 Real) (declare-const x5 Real)
-            (declare-const x6 Real) (declare-const x7 Real) (declare-const x8 Real)
-            (declare-const x3 Real)
-            (assert (> x5 0)) (assert (> x7 0)) (assert (> x4 0)) (assert (> x8 0))
-            (assert (= (+ (- (* x8 x5)) (* x5 x6) (- (* x4 x4 x4 x4 x5 x8))) 0))
-            (assert (= (+ (* 4 x1 x6) (- (* 4 x1 x8 x4 x4 x4 x4)) (- (* 4 x8 x1)) (* x3 x7) (- (* x4 x7))) 0))
-            (assert (not (= x3 x4)))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(factor_cancel, {{":model-check-mode", "true"}})) == "unsat");
+        // Moved to tests/regress/mcsat/bool_explain_evaluation_and_conflict_10.smt2
     }
 
     std::cout << "[PASS] test_bool_explain_evaluation_and_conflict\n";
@@ -1495,53 +1171,14 @@ static void test_bool_explain_evaluation_and_conflict() {
 
 static void test_mcsat_eq_uf_basic() {
     // 1. Pure QF_UF (:mcsat=on): congruence chain, diamond, multi-arg, predicates, negated Bool args
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_UF)
-        (declare-sort U 0)
-        (declare-fun f (U) U)
-        (declare-const a U)
-        (assert (= (f (f (f a))) a))
-        (assert (= (f (f a)) a))
-        (assert (not (= (f a) a)))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_eq_uf_basic_01.smt2
 
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_UF)
-        (declare-sort U 0)
-        (declare-fun f (U) U)
-        (declare-const a U) (declare-const b U) (declare-const c U) (declare-const d U)
-        (assert (or (= a b) (= a c)))
-        (assert (or (= b d) (= c d)))
-        (assert (or (= a b) (= c d)))
-        (assert (or (= a c) (= b d)))
-        (assert (not (= (f a) (f d))))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_eq_uf_basic_02.smt2
 
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_UF)
-        (declare-sort U 0)
-        (declare-fun g (U U) U)
-        (declare-fun P (U) Bool)
-        (declare-const a U) (declare-const b U) (declare-const c U) (declare-const d U)
-        (assert (= a c))
-        (assert (= b d))
-        (assert (P (g a b)))
-        (assert (not (P (g c d))))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_eq_uf_basic_03.smt2
 
     // Negated Bool argument inside UF
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_UF)
-        (declare-fun h (Bool) Bool)
-        (declare-const p Bool) (declare-const q Bool)
-        (assert (= (not p) q))
-        (assert (h (not p)))
-        (assert (not (h q)))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_eq_uf_basic_04.smt2
 
     // SAT QF_UF with get-model, get-value, TERM_ITE, distinct, and --check-models
     {
@@ -1573,15 +1210,7 @@ static void test_mcsat_eq_uf_basic() {
 
 static void test_mcsat_uf_nl_arith() {
     // 1. QF_UFNRA: algebraic root equality forces UF congruence!
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_UFNRA)
-        (declare-fun f (Real) Real)
-        (declare-const x Real) (declare-const y Real)
-        (assert (= (* x x) 2.0)) (assert (> x 0.0))
-        (assert (= (* y y) 2.0)) (assert (> y 0.0))
-        (assert (not (= (f x) (f y))))
-        (check-sat)
-    )", {{":model-check-mode", "true"}})) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_uf_nl_arith_01.smt2
 
     // 2. QF_UFNRA SAT with algebraic real args and algebraic real UF return + --check-models
     {
@@ -1600,73 +1229,20 @@ static void test_mcsat_uf_nl_arith() {
     }
 
     // 3. Compound polynomial argument purification in UF
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_UFNRA)
-        (declare-fun f (Real) Real)
-        (declare-const x Real) (declare-const y Real)
-        (assert (= (+ (* x x) 1.0) y))
-        (assert (= (f (+ (* x x) 1.0)) 7.0))
-        (assert (not (= (f y) 7.0)))
-        (check-sat)
-    )", {{":model-check-mode", "true"}})) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_uf_nl_arith_02.smt2
 
     // 4. QF_UFNIA UNSAT & SAT with nonlinear arithmetic + UF
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_UFNIA)
-        (declare-fun f (Int) Int)
-        (declare-const x Int)
-        (assert (= (+ (* x x) (- (* 2 x)) 1) 0))
-        (assert (not (= (f x) (f 1))))
-        (check-sat)
-    )", {{":model-check-mode", "true"}})) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_uf_nl_arith_03.smt2
 
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_UFNIA)
-        (declare-fun f (Int) Int)
-        (declare-const x Int) (declare-const y Int)
-        (assert (= (* x y) 6))
-        (assert (> x 1)) (assert (> y 1))
-        (assert (= (+ (f x) (f y)) 10))
-        (assert (not (= (f x) (f y))))
-        (check-sat)
-    )", {{":model-check-mode", "true"}})) == "sat");
+    // Moved to tests/regress/mcsat/mcsat_uf_nl_arith_04.smt2
 
     // 5. QF_UFNIRA mixed Int/Real: non-integer Real equated to Int must be UNSAT!
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_UFNIRA)
-        (declare-fun f (Real) Real)
-        (declare-const k Int) (declare-const r Real)
-        (assert (= (to_real k) r))
-        (assert (= (* 2.0 r) 1.0))
-        (assert (= (f r) 5.0))
-        (check-sat)
-    )", {{":model-check-mode", "true"}})) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_uf_nl_arith_05.smt2
 
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_UFNIRA)
-        (declare-fun f (Real) Real)
-        (declare-const k Int) (declare-const r Real)
-        (assert (= (to_real k) r))
-        (assert (= (* k k) 9))
-        (assert (> k 0))
-        (assert (not (= (f r) (f 3.0))))
-        (check-sat)
-    )", {{":model-check-mode", "true"}})) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_uf_nl_arith_06.smt2
 
     // 6. ROOT_ATOM + UF arithmetic propagation interaction
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_UFNRA)
-        (declare-sort U 0)
-        (declare-fun g (U) Real)
-        (declare-const a U) (declare-const b U)
-        (declare-const x Real) (declare-const y Real)
-        (assert (= a b))
-        (assert (= (* x x) 2.0)) (assert (> x 0.0))
-        (assert (= (g a) x))
-        (assert (= y (g b)))
-        (assert (not (= (* y y) 2.0)))
-        (check-sat)
-    )", {{":model-check-mode", "true"}})) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_uf_nl_arith_07.smt2
 
     std::cout << "[PASS] test_mcsat_uf_nl_arith\n";
     ++g_passed;
@@ -1674,55 +1250,16 @@ static void test_mcsat_uf_nl_arith() {
 
 static void test_mcsat_weq_arrays() {
     // 1. ROW1 & ROW2 & multi-step weak-eq chain (QF_AX, :mcsat=on)
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_AX)
-        (declare-sort I 0) (declare-sort E 0)
-        (declare-const a (Array I E))
-        (declare-const i I) (declare-const v E)
-        (assert (not (= (select (store a i v) i) v)))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_weq_arrays_01.smt2
 
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_AX)
-        (declare-sort I 0) (declare-sort E 0)
-        (declare-const a (Array I E))
-        (declare-const i1 I) (declare-const i2 I) (declare-const j I)
-        (declare-const v1 E) (declare-const v2 E)
-        (assert (not (= j i1)))
-        (assert (not (= j i2)))
-        (assert (not (= (select (store (store a i1 v1) i2 v2) j) (select a j))))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_weq_arrays_02.smt2
 
     // 2. Extensionality (EXT): store-select identity, commuting stores, double-write
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_AX)
-        (declare-sort I 0) (declare-sort E 0)
-        (declare-const a (Array I E)) (declare-const i I)
-        (assert (not (= (store a i (select a i)) a)))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_weq_arrays_03.smt2
 
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_AX)
-        (declare-sort I 0) (declare-sort E 0)
-        (declare-const a (Array I E))
-        (declare-const i I) (declare-const j I)
-        (declare-const v E) (declare-const w E)
-        (assert (not (= i j)))
-        (assert (not (= (store (store a i v) j w) (store (store a j w) i v))))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_weq_arrays_04.smt2
 
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_AX)
-        (declare-sort I 0) (declare-sort E 0)
-        (declare-const a (Array I E))
-        (declare-const i I) (declare-const v1 E) (declare-const v2 E)
-        (assert (not (= (store (store a i v1) i v2) (store a i v2))))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_weq_arrays_05.smt2
 
     // 3. Extensionality SAT: distinguishable arrays with --check-models & get-model
     {
@@ -1744,91 +1281,27 @@ static void test_mcsat_weq_arrays() {
     }
 
     // 4. CONST_ARRAY: ROW_CONST, EXT_CONST, infinite index impossibility
-    CHECK(trim(run_smt2(R"(
-        (set-logic ALL)
-        (declare-const i Int) (declare-const j Int)
-        (assert (not (= i j)))
-        (assert (not (= (select (store ((as const (Array Int Int)) 5) i 7) j) 5)))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_weq_arrays_06.smt2
 
-    CHECK(trim(run_smt2(R"(
-        (set-logic ALL)
-        (declare-const x Int)
-        (assert (= x 5))
-        (assert (not (= ((as const (Array Int Int)) 5) ((as const (Array Int Int)) x))))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_weq_arrays_07.smt2
 
-    CHECK(trim(run_smt2(R"(
-        (set-logic ALL)
-        (declare-const i Int)
-        (assert (= (store ((as const (Array Int Int)) 0) i 1) ((as const (Array Int Int)) 1)))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_weq_arrays_08.smt2
 
     // 5. Finite Bool-indexed arrays (EXT_BOOL): 5 distinct (Array Bool Bool) is UNSAT, 4 is SAT!
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_AX)
-        (declare-const a1 (Array Bool Bool))
-        (declare-const a2 (Array Bool Bool))
-        (declare-const a3 (Array Bool Bool))
-        (declare-const a4 (Array Bool Bool))
-        (declare-const a5 (Array Bool Bool))
-        (assert (distinct a1 a2 a3 a4 a5))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_weq_arrays_09.smt2
 
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_AX)
-        (declare-const a1 (Array Bool Bool))
-        (declare-const a2 (Array Bool Bool))
-        (declare-const a3 (Array Bool Bool))
-        (declare-const a4 (Array Bool Bool))
-        (assert (distinct a1 a2 a3 a4))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "sat");
+    // Moved to tests/regress/mcsat/mcsat_weq_arrays_10.smt2
 
     // 6. Bool-codomain pigeonhole: 3 distinct arrays differing at a single index over Bool -> UNSAT!
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_ALIA)
-        (declare-const a (Array Int Bool))
-        (declare-const i Int)
-        (declare-const x Bool) (declare-const y Bool)
-        (assert (distinct a (store a i x) (store a i y)))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_weq_arrays_11.smt2
 
     // 7. Nested arrays (Array Int (Array Int Int))
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_ALIA)
-        (declare-const a (Array Int (Array Int Int)))
-        (declare-const i Int) (declare-const j Int)
-        (assert (not (= (select (select (store a i (store (select a i) j 42)) i) j) 42)))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_weq_arrays_12.smt2
 
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_ALIA)
-        (declare-const a (Array Int (Array Int Int)))
-        (declare-const b (Array Int (Array Int Int)))
-        (declare-const i Int) (declare-const j Int)
-        (assert (= b (store a i (store (select a i) j 42))))
-        (assert (not (= a b)))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "sat");
+    // Moved to tests/regress/mcsat/mcsat_weq_arrays_13.smt2
 
     // 8. Combined QF_AUFNRA & QF_AUFNIA (NL arith + UF + Arrays)
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_AUFNRA)
-        (declare-fun f (Real) Real)
-        (declare-const a (Array Real Real))
-        (declare-const x Real) (declare-const y Real)
-        (assert (= (* x x) 2.0)) (assert (> x 0.0))
-        (assert (= (* y y) 2.0)) (assert (> y 0.0))
-        (assert (not (= (select (store a x (f y)) y) (f x))))
-        (check-sat)
-    )", {{":model-check-mode", "true"}})) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_weq_arrays_14.smt2
 
     {
         std::string out = run_smt2(R"(
@@ -1856,36 +1329,10 @@ static void test_mcsat_weq_arrays() {
 
 static void test_mcsat_uf_weq_incremental() {
     // 1. Push/pop with UF, Arrays, and ROW1 inside popped scope
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_AUFNIA)
-        (declare-fun f (Int) Int)
-        (declare-const a (Array Int Int))
-        (declare-const x Int) (declare-const y Int)
-        (assert (= (* x x) (* y y)))
-        (assert (> x 0))
-        (push 1)
-        (assert (> y 0))
-        (assert (not (= (select (store a x (f x)) y) (f y))))
-        (check-sat)
-        (pop 1)
-        (assert (< y 0))
-        (assert (= (select (store a x (f x)) y) 10))
-        (assert (= (f y) 20))
-        (check-sat)
-    )", {{":model-check-mode", "true"}})) == "unsat\nsat");
+    // Moved to tests/regress/mcsat/mcsat_uf_weq_incremental_01.smt2
 
     // 2. Incremental variable elimination in batch 1, then UF references that variable in batch 2!
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_UFNIA)
-        (declare-fun f (Int) Int)
-        (declare-const x Int) (declare-const y Int)
-        (assert (= x 5))
-        (assert (= (* y y) 25))
-        (check-sat)
-        (assert (> y 0))
-        (assert (not (= (f x) (f y))))
-        (check-sat)
-    )", {{":model-check-mode", "true"}})) == "sat\nunsat");
+    // Moved to tests/regress/mcsat/mcsat_uf_weq_incremental_02.smt2
 
     // 3. check-sat-assuming + get-unsat-assumptions on QF_UFNRA
     {
@@ -1911,94 +1358,23 @@ static void test_mcsat_uf_weq_incremental() {
 
     // 4. Regression: [backjump-learn] must resolve theory propagation in NaPlugin eval conflicts
     //    (must not stop on tautology P \/ ~P and falsely declare UNSAT).
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_ANIA)
-        (declare-fun x52 () Int)(declare-fun x6 () Int)
-        (declare-fun x29 () Int)(declare-fun x21 () Int)(declare-fun x42 () Int)
-        (declare-fun x19 () Int)(declare-fun x18 () Int)(declare-fun x47 () Int)
-        (declare-fun x11 () Int)(declare-fun x24 () (Array Int Int))
-        (assert (= x11 x21))
-        (assert (let ((x13 (* x29 1))) (let ((x28 (+ x21 x13))) (let ((x7 (* x29 4))) (let ((x38 (+ x19 x7)))
-          (let ((x20 (* x29 3))) (let ((x12 (+ x20 x6))) (let ((x26 (* 2 x29))) (let ((x37 (+ x26 x47)))
-          (let ((x50 (store x24 x37 (+ 1 (select x24 x37)))))
-          (let ((x17 (store x50 x12 (+ (select x50 x12) 1))))
-          (let ((x5 (store x17 x38 (+ (select x17 x38) 1))))
-          (let ((x9 (store x5 x28 (+ (select x5 x28) 1))))
-          (let ((x33 (+ x11 x7))) (let ((x45 (+ x20 x52))) (let ((x51 (+ x42 x26))) (let ((x48 (+ x13 x18)))
-          (let ((x22 (store x24 x48 (+ (select x24 x48) 1))))
-          (let ((x16 (store x22 x51 (+ 1 (select x22 x51)))))
-          (let ((x32 (store x16 x45 (+ 1 (select x16 x45)))))
-          (let ((x41 (store x32 x33 (+ 1 (select x32 x33)))))
-            (= x9 x41))))))))))))))))))))))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "sat");
+    // Moved to tests/regress/mcsat/mcsat_uf_weq_incremental_03.smt2
 
     // 5. Regression: Preprocessor must not eliminate v = (select (select a i) j) and drop the select
     //    from McsatSolver (would break model construction / --check-models).
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_ANIA)
-        (declare-const a (Array Int (Array Int Int)))
-        (declare-const b (Array Int (Array Int Int)))
-        (declare-const i Int) (declare-const j Int) (declare-const v Int)
-        (assert (= b (store a i (store (select a i) (+ j 10) 0))))
-        (assert (= v (select (select b i) j)))
-        (assert (not (= a b)))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "sat");
+    // Moved to tests/regress/mcsat/mcsat_uf_weq_incremental_04.smt2
 
     // 6. Regression (yinyang opfuzz Y4b): Preprocessor must not eliminate Bool vars
     //    defined in terms of SELECT/UF terms (ModelEvaluator would default them to false).
-    CHECK(trim(run_smt2(R"(
-        (declare-const i Bool)
-        (declare-const A (Array Bool Bool))
-        (declare-const AA (Array Bool (Array Bool Bool)))
-        (assert (select A true))
-        (assert (distinct i (select (select AA true) true)))
-        (assert (select (select AA (select A true)) true))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "sat");
+    // Moved to tests/regress/mcsat/mcsat_uf_weq_incremental_05.smt2
 
     // 7. Regression (yinyang opfuzz Y4a): Bool-indexed array extensionality separation
     //    in HelixMcsatBridge::ensure_uf_array_model.
-    CHECK(trim(run_smt2(R"(
-        (declare-fun c0 () Bool)
-        (declare-fun c1 () Bool)
-        (declare-fun c2 () Bool)
-        (declare-fun i0 () Bool)
-        (declare-fun i1 () Bool)
-        (declare-fun v0 () (Array Bool Bool))
-        (declare-fun v1 () (Array Bool Bool))
-        (declare-fun a0 () (Array Bool (Array Bool Bool)))
-        (declare-fun a1 () (Array Bool (Array Bool Bool)))
-        (declare-fun f ((Array Bool (Array Bool Bool))) Bool)
-        (declare-fun b0 () (Array Bool (Array Bool Bool)))
-        (assert (= (store a1 i1 (select a0 i1)) b0))
-        (declare-fun b1 () (Array Bool (Array Bool Bool)))
-        (assert (= (store a0 i0 (select a0 i0)) b1))
-        (declare-fun b2 () (Array Bool (Array Bool Bool)))
-        (assert (= (store a0 i0 v1) b2))
-        (assert (distinct (select (ite c2 a1 (store a1 i1 (select a0 i1))) i0) (select a1 i1)))
-        (assert (= (select (ite c0 a0 (store a0 i0 v1)) i1) (select a1 i1)))
-        (assert (not (distinct a1 (ite c2 a1 (store a1 i1 (select a0 i1))))))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "sat");
+    // Moved to tests/regress/mcsat/mcsat_uf_weq_incremental_06.smt2
 
     // 8. Regression (yinyang C2 - ufnra_00 stack overflow): Preprocessor must not create
     //    indirect substitution cycles (x -> y, y -> x) across incremental UF re-materialization.
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_UFNRA)
-        (declare-fun x () Real)
-        (declare-fun y () Real)
-        (push)
-        (assert (= x y))
-        (check-sat)
-        (declare-fun f (Real) Real)
-        (push)
-        (assert (not (distinct (f (* x y)) (f y))))
-        (check-sat)
-        (pop)
-        (check-sat)
-    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "sat\nsat\nsat");
+    // Moved to tests/regress/mcsat/mcsat_uf_weq_incremental_07.smt2
 
     std::cout << "[PASS] test_mcsat_uf_weq_incremental\n";
     ++g_passed;
@@ -2045,74 +1421,24 @@ static void test_mcsat_na_bound() {
 
     // 3. :mcsat-na-bound-min and :mcsat-na-bound-max semantics.
     //    x >= 10 /\ x^2 = 100 -> SAT with max=10, UNSAT with max=9.
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NIA)
-        (declare-const x Int)
-        (assert (>= x 10))
-        (assert (= (* x x) 100))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":mcsat-na-bound", "true"}, {":mcsat-na-bound-max", "10"}, {":model-check-mode", "true"}})) == "sat");
+    // Moved to tests/regress/mcsat/mcsat_na_bound_01.smt2
 
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NIA)
-        (declare-const x Int)
-        (assert (>= x 10))
-        (assert (= (* x x) 100))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":mcsat-na-bound", "true"}, {":mcsat-na-bound-max", "9"}})) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_na_bound_02.smt2
 
     // Direct definitional equality (= x 5) must also respect :mcsat-na-bound-max 3 when :mcsat=on.
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NIA)
-        (declare-const x Int)
-        (assert (= x 5))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":mcsat-na-bound", "true"}, {":mcsat-na-bound-max", "3"}})) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_na_bound_03.smt2
 
     // min > max is immediately UNSAT.
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NRA)
-        (declare-const x Real)
-        (assert (>= x 0.0))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":mcsat-na-bound", "true"}, {":mcsat-na-bound-min", "5"}, {":mcsat-na-bound-max", "3"}})) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_na_bound_04.smt2
 
     // min <= max with feasible solution in range.
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NRA)
-        (declare-const x Real) (declare-const y Real)
-        (assert (= (* x x) 2.0))
-        (assert (= (+ x y) 5.0))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":mcsat-na-bound", "true"}, {":mcsat-na-bound-min", "2"}, {":mcsat-na-bound-max", "10"},
-         {":model-check-mode", "true"}})) == "sat");
+    // Moved to tests/regress/mcsat/mcsat_na_bound_05.smt2
 
     // 4. UNSAT QF_NRA with unbounded na_bound (soundness/completeness check).
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NRA)
-        (declare-const x Real) (declare-const y Real)
-        (assert (= (+ (* x x) (* y y)) 1.0))
-        (assert (>= (+ x y) 2.0))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":mcsat-na-bound", "true"}})) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_na_bound_06.smt2
 
     // 5. Incremental push/pop with :mcsat-na-bound true.
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NIA)
-        (declare-const x Int) (declare-const y Int)
-        (assert (> x 0))
-        (push 1)
-        (assert (= (* x x) 16))
-        (assert (= y (+ x 1)))
-        (check-sat)
-        (pop 1)
-        (push 1)
-        (assert (= (* x x) 3))
-        (check-sat)
-        (pop 1)
-        (assert (= (* x x) 49))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":mcsat-na-bound", "true"}, {":model-check-mode", "true"}})) == "sat\nunsat\nsat");
+    // Moved to tests/regress/mcsat/mcsat_na_bound_07.smt2
 
     std::cout << "[PASS] test_mcsat_na_bound\n";
     ++g_passed;
@@ -2193,76 +1519,21 @@ static void test_mcsat_l2o() {
     }
 
     // 2. End-to-end SMT-LIB QF_NRA SAT & UNSAT with :mcsat-l2o true.
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NRA)
-        (declare-const x Real) (declare-const y Real) (declare-const z Real)
-        (assert (= (+ (* x x) (* y y)) 25.0))
-        (assert (= (* x y) 12.0))
-        (assert (= (+ x y z) 10.0))
-        (assert (> x y))
-        (assert (> y 0.0))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":mcsat-l2o", "true"}, {":model-check-mode", "true"}})) == "sat");
+    // Moved to tests/regress/mcsat/mcsat_l2o_01.smt2
 
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NRA)
-        (declare-const x Real) (declare-const y Real)
-        (assert (= (+ (* x x) (* y y)) 1.0))
-        (assert (> (* x y) 1.0))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":mcsat-l2o", "true"}})) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_l2o_02.smt2
 
     // 3. End-to-end SMT-LIB QF_NIA with :mcsat-l2o true, ARITH_ITE, XOR, and incremental push/pop.
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NIA)
-        (declare-const x Int) (declare-const y Int) (declare-const z Int)
-        (declare-const p Bool) (declare-const q Bool)
-        (assert (xor p q))
-        (assert (= z (ite p (* x x) (+ (* x x) 1))))
-        (assert (> x 2))
-        (assert (> y 2))
-        (assert (= (+ z (* y y)) 50))
-        (push 1)
-        (assert (= (+ x y) 10))
-        (check-sat)
-        (pop 1)
-        (assert (= (+ x y) 100))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":mcsat-l2o", "true"}, {":model-check-mode", "true"}})) == "sat\nunsat");
+    // Moved to tests/regress/mcsat/mcsat_l2o_03.smt2
 
     // 4. Graceful skip on QF_UFNRA when :mcsat-l2o true is set globally.
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_UFNRA)
-        (declare-fun f (Real) Real)
-        (declare-const x Real) (declare-const y Real)
-        (assert (= (* x x) 2.0))
-        (assert (= (* y y) 2.0))
-        (assert (> x 0.0))
-        (assert (> y 0.0))
-        (assert (not (= (f x) (f y))))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":mcsat-l2o", "true"}})) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_l2o_04.smt2
 
     // 5. Combined :mcsat-l2o true + :mcsat-na-bound true on QF_NRA and QF_NIA.
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NIA)
-        (declare-const a Int) (declare-const b Int) (declare-const c Int)
-        (assert (> a 0)) (assert (> b 0)) (assert (> c 0))
-        (assert (= (+ (* a a) (* b b)) (* c c)))
-        (assert (> c 6))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":mcsat-l2o", "true"}, {":mcsat-na-bound", "true"}, {":model-check-mode", "true"}})) == "sat");
+    // Moved to tests/regress/mcsat/mcsat_l2o_05.smt2
 
     // 6. check-sat-assuming with :mcsat-l2o true.
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NRA)
-        (declare-const x Real) (declare-const y Real)
-        (declare-const p Bool) (declare-const q Bool)
-        (assert (=> p (= (+ (* x x) (* y y)) 4.0)))
-        (assert (=> q (>= (+ x y) 3.0)))
-        (check-sat-assuming (p q))
-        (check-sat-assuming (p (not q)))
-    )", {{":mcsat", "on"}, {":mcsat-l2o", "true"}, {":model-check-mode", "true"}})) == "unsat\nsat");
+    // Moved to tests/regress/mcsat/mcsat_l2o_06.smt2
 
     std::cout << "[PASS] test_mcsat_l2o\n";
     ++g_passed;
@@ -2306,13 +1577,7 @@ static void test_mcsat_fm_resolution_fast_path() {
     }
 
     // 3. SAT system with FM conflicts during search (verify soundness & exact model!).
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NRA)
-        (declare-const x Real) (declare-const y Real) (declare-const z Real)
-        (assert (or (and (> y (+ (* x x) 2.0)) (< y (+ (* x x) 1.0)))
-                    (and (= y (+ (* x x) 1.0)) (= z (+ y x)) (> x 1.0))))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "sat");
+    // Moved to tests/regress/mcsat/mcsat_fm_resolution_fast_path_01.smt2
 
     std::cout << "[PASS] test_mcsat_fm_resolution_fast_path\n";
     ++g_passed;
@@ -2408,27 +1673,10 @@ static void test_mcsat_equality_sensitivity() {
     }
 
     // 3. Array passed as UF argument -> array sort IS equality-sensitive via congruence -> UNSAT!
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_AUFLIA)
-        (declare-fun f ((Array Int Int)) Int)
-        (declare-const a (Array Int Int))
-        (declare-const i Int)
-        (assert (not (= (f a) (f (store a i (select a i))))))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_equality_sensitivity_01.smt2
 
     // 4. TERM_ITE over array sort marks array sort equality-sensitive -> sound UNSAT on const-array contradiction!
-    CHECK(trim(run_smt2(R"(
-        (set-logic ALL)
-        (declare-const c Bool)
-        (declare-const i Int)
-        (declare-const x Int)
-        (define-fun a1 () (Array Int Int) (store ((as const (Array Int Int)) 0) i 1))
-        (define-fun a2 () (Array Int Int) ((as const (Array Int Int)) 1))
-        (assert (= (ite c a1 a2) a1))
-        (assert (= (ite c a1 a2) a2))
-        (check-sat)
-    )", {{":mcsat", "on"}})) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_equality_sensitivity_02.smt2
 
     std::cout << "[PASS] test_mcsat_equality_sensitivity\n";
     ++g_passed;
@@ -2464,80 +1712,27 @@ static void test_mcsat_finite_fields() {
 
     // 2. SMT-LIB QF_FF: all 3 literal syntaxes (#fKmP, (_ ffK p), (as ffK (_ FiniteField p))),
     //    all operators (ff.add, ff.sub, ff.neg, ff.mul, ff.bitsum, ite, distinct), quadratic residue/non-residue.
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_FF)
-        (define-sort F () (_ FiniteField 5))
-        (declare-const x F)
-        (assert (= (ff.add (ff.mul x x) #f1m5) (_ ff0 5)))
-        (check-sat)
-    )", {{":model-check-mode", "true"}})) == "sat");
+    // Moved to tests/regress/mcsat/mcsat_finite_fields_01.smt2
 
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_FF)
-        (define-sort F () (_ FiniteField 7))
-        (declare-const x F)
-        (assert (= (ff.add (ff.mul x x) (as ff1 (_ FiniteField 7))) (as ff0 (_ FiniteField 7))))
-        (check-sat)
-    )")) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_finite_fields_02.smt2
 
     // 3. Algebraic multivariate conflicts:
     //    (a) a*x = 1 /\ a = 0 -> UNSAT (zero leading coefficient reduction)
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_FF)
-        (define-sort F () (_ FiniteField 11))
-        (declare-const a F) (declare-const x F)
-        (assert (= (ff.mul a x) #f1m11))
-        (assert (= a #f0m11))
-        (check-sat)
-    )")) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_finite_fields_03.smt2
 
     //    (b) Multiplicity-2 root with disequality: (x - y)^2 = 0 /\ x != y -> UNSAT!
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_FF)
-        (define-sort F () (_ FiniteField 13))
-        (declare-const x F) (declare-const y F)
-        (assert (= (ff.mul (ff.sub x y) (ff.sub x y)) #f0m13))
-        (assert (distinct x y))
-        (check-sat)
-    )")) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_finite_fields_04.smt2
 
     //    (c) Coupled nonlinear system over F_17: x + y = 5, x*y = 6 -> SAT ({2, 3}),
     //        and x + y = 1, x*y = 1 in F_5 -> x^2 - x + 1 = 0 has discriminant -3 = 2 (non-residue mod 5) -> UNSAT!
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_FF)
-        (define-sort F () (_ FiniteField 17))
-        (declare-const x F) (declare-const y F)
-        (assert (= (ff.add x y) #f5m17))
-        (assert (= (ff.mul x y) #f6m17))
-        (assert (distinct x #f2m17))
-        (check-sat)
-    )", {{":model-check-mode", "true"}})) == "sat");
+    // Moved to tests/regress/mcsat/mcsat_finite_fields_05.smt2
 
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_FF)
-        (define-sort F () (_ FiniteField 5))
-        (declare-const x F) (declare-const y F)
-        (assert (= (ff.add x y) #f1m5))
-        (assert (= (ff.mul x y) #f1m5))
-        (check-sat)
-    )")) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_finite_fields_06.smt2
 
     // 4. Small-field pigeonhole in F_2 and F_3.
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_FF)
-        (define-sort F2 () (_ FiniteField 2))
-        (declare-const a F2) (declare-const b F2) (declare-const c F2)
-        (assert (distinct a b c))
-        (check-sat)
-    )")) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_finite_fields_07.smt2
 
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_FF)
-        (define-sort F2 () (_ FiniteField 2))
-        (declare-const a F2) (declare-const b F2)
-        (assert (distinct a b))
-        (check-sat)
-    )", {{":model-check-mode", "true"}})) == "sat");
+    // Moved to tests/regress/mcsat/mcsat_finite_fields_08.smt2
 
     // 5. 254-bit BN254 R1CS bit-decomposition circuit with ff.bitsum + model check!
     {
@@ -2562,46 +1757,12 @@ static void test_mcsat_finite_fields() {
     }
 
     // 6. Multiple distinct prime fields (F_5 and F_7) + ITE + incremental push/pop + assumptions!
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_FF)
-        (define-sort F5 () (_ FiniteField 5))
-        (define-sort F7 () (_ FiniteField 7))
-        (declare-const a F5) (declare-const b F7)
-        (declare-const flag Bool)
-        (assert (= a (ite flag #f2m5 #f3m5)))
-        (assert (= (ff.mul a a) #f4m5))
-        (assert (= (ff.add b (ff.neg #f2m7)) #f3m7))
-        (push 1)
-        (assert (= b #f0m7))
-        (check-sat)
-        (pop 1)
-        (check-sat-assuming (flag))
-        (check-sat-assuming ((not flag)))
-    )", {{":model-check-mode", "true"}})) == "unsat\nsat\nsat");
+    // Moved to tests/regress/mcsat/mcsat_finite_fields_09.smt2
 
     // 7. Combined ALL: UF + Arrays over Finite Fields!
-    CHECK(trim(run_smt2(R"(
-        (set-logic ALL)
-        (define-sort F7 () (_ FiniteField 7))
-        (declare-fun f (F7) F7)
-        (declare-const arr (Array F7 F7))
-        (declare-const x F7) (declare-const y F7)
-        (assert (= (ff.mul x #f3m7) #f1m7))
-        (assert (= y #f5m7))
-        (assert (not (= (select (store arr x (f y)) y) (f x))))
-        (check-sat)
-    )")) == "unsat");
+    // Moved to tests/regress/mcsat/mcsat_finite_fields_10.smt2
 
-    CHECK(trim(run_smt2(R"(
-        (set-logic ALL)
-        (define-sort F7 () (_ FiniteField 7))
-        (declare-fun f (F7) F7)
-        (declare-const arr (Array F7 F7))
-        (declare-const x F7)
-        (assert (= (ff.mul x #f3m7) #f1m7))
-        (assert (= (select (store arr x (f x)) #f5m7) #f4m7))
-        (check-sat)
-    )", {{":model-check-mode", "true"}})) == "sat");
+    // Moved to tests/regress/mcsat/mcsat_finite_fields_11.smt2
 
     std::cout << "[PASS] test_mcsat_finite_fields\n";
     ++g_passed;
@@ -2636,16 +1797,7 @@ static void test_mcsat_brown_ordering_and_icp() {
     }
 
     // SMT-LIB cubic + linear chain SAT/UNSAT with model verification.
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NRA)
-        (declare-const x Real) (declare-const y Real) (declare-const z Real) (declare-const w Real)
-        (assert (= (+ (* x x x) y) 1.0))
-        (assert (= (+ y z) 2.0))
-        (assert (= (+ z w) 3.0))
-        (assert (>= w 0.0))
-        (assert (<= w 2.0))
-        (check-sat)
-    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "sat");
+    // Moved to tests/regress/mcsat/mcsat_brown_ordering_and_icp_01.smt2
 
     // 2. Base-level Candidate ICP in NaPlugin::learn():
     //    (a) Multi-round chained inequality contraction (beyond single-constraint infer_bounds & Pass 1):
@@ -2723,24 +1875,7 @@ static void test_mcsat_brown_ordering_and_icp() {
     }
 
     //    (d) Incremental push/pop + assumptions soundness with Candidate ICP.
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_NRA)
-        (declare-const x Real) (declare-const y Real)
-        (declare-const p Bool)
-        (assert (<= (+ (* x x) (* y y)) 4.0))
-        (push 1)
-        (assert (>= x 3.0))
-        (check-sat)
-        (pop 1)
-        (push 1)
-        (assert (>= x 1.0))
-        (assert (>= y 1.0))
-        (check-sat)
-        (pop 1)
-        (assert (=> p (<= (+ (* x x) (* y y) 1.0) 0.0)))
-        (check-sat-assuming (p))
-        (check-sat-assuming ((not p)))
-    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat\nsat\nunsat\nsat");
+    // Moved to tests/regress/mcsat/mcsat_brown_ordering_and_icp_02.smt2
 
     std::cout << "[PASS] test_mcsat_brown_ordering_and_icp\n";
     ++g_passed;

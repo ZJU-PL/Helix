@@ -1,0 +1,8 @@
+(set-logic UFLIA)
+(set-option :produce-models true)
+(set-option :model-check-mode true)
+(declare-fun x () Int)
+(assert (= (* 2 (abs (- 3)) (div 10 3) (mod 11 4) x) 54))
+(assert (= x 1))
+(set-info :status sat)
+(check-sat)

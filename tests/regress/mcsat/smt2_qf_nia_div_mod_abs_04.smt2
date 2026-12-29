@@ -1,0 +1,7 @@
+(set-logic QF_NIA)
+(declare-const x Int) (declare-const y Int)
+(assert (= x y))
+(assert (or (distinct (div x 0) (div y 0))
+            (distinct (mod x 0) (mod y 0))))
+(set-info :status unsat)
+(check-sat)

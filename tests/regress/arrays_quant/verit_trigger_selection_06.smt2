@@ -1,0 +1,6 @@
+(set-logic UFLIA)
+(declare-fun f (Int Int) Int)
+(assert (forall ((x Int)) (forall ((y Int)) (= (f x y) (f y x)))))
+(assert (distinct (f 2 5) (f 5 2)))
+(set-info :status unsat)
+(check-sat)

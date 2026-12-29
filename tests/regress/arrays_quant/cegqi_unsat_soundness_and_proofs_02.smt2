@@ -1,0 +1,6 @@
+(set-option :produce-proofs true)
+(set-option :proof-check-mode true)
+(set-logic LIA)
+(assert (forall ((x Int)) (not (= (* 2 x) 6))))
+(set-info :status unsat)
+(check-sat)

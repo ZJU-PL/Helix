@@ -1,0 +1,6 @@
+(set-logic QF_LIA)
+(declare-fun x () Int)
+(assert (let ((k 5)) (= (mod x k) 3)))
+(assert (= x 8))
+(set-info :status sat)
+(check-sat)

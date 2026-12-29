@@ -1,0 +1,6 @@
+(set-logic QF_LIA)
+(declare-const x Int)
+(assert (or (distinct (div x (- 3)) (- (div x 3)))
+            (distinct (mod x (- 3)) (mod x 3))))
+(set-info :status unsat)
+(check-sat)

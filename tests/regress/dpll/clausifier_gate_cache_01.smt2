@@ -1,0 +1,6 @@
+(set-logic QF_UF)
+(declare-const c Bool)
+(declare-const a Bool)
+(assert (distinct (ite c a (not c)) (or (not c) a)))
+(set-info :status unsat)
+(check-sat)

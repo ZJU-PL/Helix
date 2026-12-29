@@ -1,0 +1,10 @@
+(set-logic UFDT)
+(set-option :induct-mode "only")
+(declare-datatypes ((Tree 0) (Forest 0))
+    (((leaf) (node (val Forest)))
+     ((fnil) (fcons (hd Tree) (tl Forest)))))
+(define-fun-rec fcopy ((f Forest)) Forest
+    (match f ((fnil fnil) ((fcons h t) (fcons h (fcopy t))))))
+(assert (not (forall ((f Forest)) (= (fcopy f) fnil))))
+(set-info :status unknown)
+(check-sat)

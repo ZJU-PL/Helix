@@ -1,0 +1,8 @@
+(set-logic UF)
+(set-option :fo-sup-mode "only")
+(declare-sort U 0)
+(declare-fun P (U) Bool)
+(assert (forall ((x U) (y U)) (or (P x) (P y))))
+(assert (forall ((u U) (v U)) (or (not (P u)) (not (P v)))))
+(set-info :status unsat)
+(check-sat)
