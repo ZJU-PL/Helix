@@ -1800,17 +1800,33 @@ void HelixMcsatBridge::ConcreteArray::write(const ConcreteVal& idx, const Concre
 }
 
 bool HelixMcsatBridge::ConcreteArray::equals_extensional(const ConcreteArray& o) const noexcept {
-    if (sort->real_sort()->args()[0]->real_sort()->is_bool_sort()) {
+    Sort* idx_s = sort->real_sort()->args()[0]->real_sort();
+    if (idx_s->is_bool_sort()) {
         ConcreteVal bt = ConcreteVal::from_scalar(McsatValue::from_bool(true));
         ConcreteVal bf = ConcreteVal::from_scalar(McsatValue::from_bool(false));
         return read(bt) == o.read(bt) && read(bf) == o.read(bf);
     }
-    if (default_val != o.default_val) return false;
-    if (overrides.size() != o.overrides.size()) return false;
-    for (const auto& [k, v] : overrides) {
-        if (o.read(k) != v) return false;
+    if (default_val == o.default_val) {
+        if (overrides.size() != o.overrides.size()) return false;
+        for (const auto& [k, v] : overrides) {
+            if (o.read(k) != v) return false;
+        }
+        return true;
     }
-    return true;
+    if (idx_s->is_finite_field_sort()) {
+        const BigInt& ord = idx_s->ff_order();
+        if (ord.fits_u64()) {
+            const uint64_t card = ord.to_u64();
+            if (card > 0 && card <= 256 && overrides.size() + o.overrides.size() >= card) {
+                for (uint64_t i = 0; i < card; ++i) {
+                    ConcreteVal k = ConcreteVal::from_scalar(McsatValue::from_int(static_cast<int64_t>(i)));
+                    if (read(k) != o.read(k)) return false;
+                }
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 HelixMcsatBridge::ConcreteVal HelixMcsatBridge::default_concrete_val(Sort* sort) const {
@@ -2211,6 +2227,17 @@ void HelixMcsatBridge::ensure_uf_array_model() {
                     out.push_back(ConcreteVal::from_scalar(McsatValue::from_bool(true)));
                     return true;
                 }
+                if (rs->is_finite_field_sort()) {
+                    const BigInt& ord = rs->ff_order();
+                    if (!ord.fits_u64()) return false;
+                    const uint64_t card = ord.to_u64();
+                    if (card == 0 || card > max_card) return false;
+                    for (uint64_t i = 0; i < card; ++i) {
+                        out.push_back(ConcreteVal::from_scalar(
+                            McsatValue::from_int(static_cast<int64_t>(i))));
+                    }
+                    return true;
+                }
                 if (rs->is_array_sort()) {
                     std::vector<ConcreteVal> eks, evs;
                     if (!self(self, rs->args()[0], 8, eks)) return false;
@@ -2242,7 +2269,8 @@ void HelixMcsatBridge::ensure_uf_array_model() {
             };
             std::vector<ConcreteVal> finite_idx_dom;
             const bool has_finite_idx_dom =
-                idx_sort->is_array_sort() && enum_finite_concrete(enum_finite_concrete, idx_sort, 16, finite_idx_dom);
+                (idx_sort->is_array_sort() || idx_sort->is_finite_field_sort()) &&
+                enum_finite_concrete(enum_finite_concrete, idx_sort, 16, finite_idx_dom);
 
             for (uint32_t v1 = 0; v1 < NV; ++v1) {
                 for (uint32_t v2 = v1 + 1; v2 < NV; ++v2) {

@@ -718,6 +718,83 @@ bool WeakEqGraph::check_array_conflict(std::vector<TermId>& out_conflict,
                 }
             }
         }
+
+        // === 6. EXT_FF: finite-domain extensionality for small FiniteField-indexed arrays ===
+        const McsatSortId idx_sort_id = terms_.sort_info(arr_sort).idx_sort;
+        const McsatSortInfo& idx_sort_info = terms_.sort_info(idx_sort_id);
+        if (idx_sort_info.kind == VarType::FF && V >= 2 && idx_sort_info.ff_order.fits_u64()) {
+            const uint64_t card = idx_sort_info.ff_order.to_u64();
+            if (card >= 2 && card <= 256) {
+                std::unordered_map<uint64_t, std::pair<EqNodeId, TermId>> ff_idx_map;
+                auto record_ff_idx = [&](TermId idx_t) {
+                    if (!eq_graph_.has_value(idx_t)) return;
+                    const McsatValue& iv = eq_graph_.get_value(idx_t);
+                    if (!iv.is_integer()) return;
+                    const BigInt b = iv.to_bigint();
+                    if (b.is_negative() || b >= idx_sort_info.ff_order || !b.fits_u64()) return;
+                    const EqNodeId n = eq_graph_.find_term_node(idx_t);
+                    if (n == kNullEqNode) return;
+                    ff_idx_map.emplace(b.to_u64(), std::pair{eq_graph_.find_rep(n), idx_t});
+                };
+                for (TermId sel : bucket.selects) record_ff_idx(terms_.node(sel).children[1]);
+                for (TermId st : bucket.stores) record_ff_idx(terms_.node(st).children[1]);
+
+                if (ff_idx_map.size() == card) {
+                    std::vector<std::pair<EqNodeId, TermId>> ff_elems;
+                    ff_elems.reserve(static_cast<size_t>(card));
+                    for (uint64_t i = 0; i < card; ++i) {
+                        ff_elems.push_back(ff_idx_map.at(i));
+                    }
+                    for (uint32_t v1 = 0; v1 < V; ++v1) {
+                        for (uint32_t v2 = v1 + 1; v2 < V; ++v2) {
+                            bool all_eq = true;
+                            for (const auto& [k_rep, _] : ff_elems) {
+                                if (!is_weakly_congruent_at(v1, v2, k_rep)) {
+                                    all_eq = false;
+                                    break;
+                                }
+                            }
+                            if (all_eq) {
+                                eq_graph_.explain_diseq_terms(witness[v1], witness[v2], out_conflict);
+                                for (const auto& [k_rep, k_term] : ff_elems) {
+                                    explain_weak_congruence_at(v1, v2, k_rep, k_term);
+                                }
+                                last_clean_state_.clear();
+                                return true;
+                            }
+                        }
+                    }
+                }
+
+                // Lazily emit complete finite-domain extensionality lemma for small prime fields.
+                if (card <= 16) {
+                    for (uint32_t v1 = 0; v1 < V; ++v1) {
+                        for (uint32_t v2 = v1 + 1; v2 < V; ++v2) {
+                            TermId a = witness[v1];
+                            TermId b = witness[v2];
+                            if (a > b) std::swap(a, b);
+                            const uint64_t pair_key =
+                                (static_cast<uint64_t>(static_cast<uint32_t>(a)) << 32) |
+                                static_cast<uint64_t>(static_cast<uint32_t>(b));
+                            if (bool_ext_emitted_.insert(pair_key).second) {
+                                std::vector<TermId> lits;
+                                lits.reserve(static_cast<size_t>(card) + 1);
+                                lits.push_back(terms_.mk_term_eq(a, b));
+                                for (uint64_t i = 0; i < card; ++i) {
+                                    const TermId kt = terms_.mk_ff_const(BigInt(i), idx_sort_id);
+                                    const TermId sa = terms_.mk_select(a, kt);
+                                    const TermId sb = terms_.mk_select(b, kt);
+                                    lits.push_back(negate_term(terms_.mk_any_eq(sa, sb)));
+                                }
+                                prop.lemma(terms_.mk_or(lits));
+                                last_clean_state_.clear();
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     last_clean_state_ = std::move(cur_state);
