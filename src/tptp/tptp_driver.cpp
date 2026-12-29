@@ -1674,10 +1674,11 @@ private:
             case TptpFormula::Kind::Forall:
             case TptpFormula::Kind::Exists: {
                 bool has_tv = false;
-                bool has_val = false;
                 for (const auto& bv : f.bound_vars) {
-                    if (bv.is_type_var) has_tv = true;
-                    else has_val = true;
+                    if (bv.is_type_var) {
+                        has_tv = true;
+                        break;
+                    }
                 }
 
                 const bool is_univ_pol =
@@ -1732,7 +1733,9 @@ private:
                     }
                 }
 
-                const uint32_t next_univ = outer_val_univ + ((is_univ_pol && has_val) ? 1u : 0u);
+                // Track ANY enclosing universal quantifier (value OR $tType) so inner
+                // existential $tType is never unsoundly 0-ary Skolemized across universal $tType.
+                const uint32_t next_univ = outer_val_univ + (is_univ_pol ? 1u : 0u);
                 auto body = preprocess_and_skolemize(*f.sub[0], pol, next_univ, next_bound, next_sk);
                 if (kept_vars.empty()) {
                     return body;
@@ -2162,6 +2165,7 @@ private:
                 TptpLetBinding nb;
                 nb.name = b.name;
                 nb.params = b.params;
+                nb.type = b.type;
                 nb.line = b.line;
                 if (!b.type.ret_type.name.empty()) {
                     nb.type.ret_sort = ensure_mono_sort_name(subst_type_node(b.type.ret_type, sub));
@@ -2273,6 +2277,7 @@ private:
                     TptpLetBinding nb;
                     nb.name = b.name;
                     nb.params = b.params;
+                    nb.type = b.type;
                     nb.line = b.line;
                     if (!b.type.ret_type.name.empty()) {
                         nb.type.ret_sort = ensure_mono_sort_name(subst_type_node(b.type.ret_type, sub));
@@ -3121,6 +3126,29 @@ private:
                 return {th_.mk_ite(cond, t_br.term, e_br.term), t_br.sort, t_br.kind};
             }
             case TptpTerm::Kind::Let: {
+                // TPTP $let bindings are simultaneous (parallel): evaluate ALL RHSes
+                // in the enclosing scope before installing any new local bindings.
+                std::vector<std::pair<std::string, TypedTerm>> eval_terms;
+                std::vector<std::pair<std::string, Term*>> eval_forms;
+                for (const auto& b : t.let_bindings) {
+                    if (!b.params.empty() || !b.type.arg_sorts.empty() || !b.type.arg_types.empty()) {
+                        throw TptpGaveUpError("Parameterized $let definitions are not supported");
+                    }
+                    if (b.form_def) {
+                        eval_forms.emplace_back(b.name, translate_formula(*b.form_def, env, lang));
+                    } else if (b.term_def) {
+                        TypedTerm tv = translate_term(*b.term_def, env, lang);
+                        if (!b.type.ret_sort.empty()) {
+                            Sort* exp_s = resolve_sort(b.type.ret_sort, b.line);
+                            TptpSortKind exp_k = sort_kind_from_name(b.type.ret_sort);
+                            if (tv.kind != exp_k || !tv.sort->real_sort()->equals_sort(exp_s->real_sort())) {
+                                throw TptpTranslationError("Sort mismatch in $let binding for '" + b.name +
+                                                           "' at line " + std::to_string(b.line));
+                            }
+                        }
+                        eval_terms.emplace_back(b.name, tv);
+                    }
+                }
                 struct SavedTermLet {
                     std::string name;
                     bool had_prev = false;
@@ -3133,50 +3161,43 @@ private:
                 };
                 std::vector<SavedTermLet> saved_t;
                 std::vector<SavedFormLet> saved_f;
-                for (const auto& b : t.let_bindings) {
-                    if (!b.params.empty()) {
-                        throw TptpGaveUpError("Parameterized $let definitions are not supported");
-                    }
-                    if (b.form_def) {
-                        Term* fv = translate_formula(*b.form_def, env, lang);
-                        auto it = let_form_env_.find(b.name);
-                        if (it != let_form_env_.end()) {
-                            saved_f.push_back({b.name, true, it->second});
-                            it->second = fv;
-                        } else {
-                            saved_f.push_back({b.name, false, nullptr});
-                            let_form_env_.emplace(b.name, fv);
-                        }
-                    } else if (b.term_def) {
-                        TypedTerm tv = translate_term(*b.term_def, env, lang);
-                        if (!b.type.ret_sort.empty()) {
-                            Sort* exp_s = resolve_sort(b.type.ret_sort, b.line);
-                            TptpSortKind exp_k = sort_kind_from_name(b.type.ret_sort);
-                            if (tv.kind != exp_k || !tv.sort->real_sort()->equals_sort(exp_s->real_sort())) {
-                                throw TptpTranslationError("Sort mismatch in $let binding for '" + b.name +
-                                                           "' at line " + std::to_string(b.line));
-                            }
-                        }
-                        auto it = let_term_env_.find(b.name);
-                        if (it != let_term_env_.end()) {
-                            saved_t.push_back({b.name, true, it->second});
-                            it->second = tv;
-                        } else {
-                            saved_t.push_back({b.name, false, TypedTerm{}});
-                            let_term_env_.emplace(b.name, tv);
-                        }
+                for (const auto& [nm, fv] : eval_forms) {
+                    auto it = let_form_env_.find(nm);
+                    if (it != let_form_env_.end()) {
+                        saved_f.push_back({nm, true, it->second});
+                        it->second = fv;
+                    } else {
+                        saved_f.push_back({nm, false, nullptr});
+                        let_form_env_.emplace(nm, fv);
                     }
                 }
-                TypedTerm res = translate_term(*t.args[0], env, lang);
-                for (auto it = saved_t.rbegin(); it != saved_t.rend(); ++it) {
-                    if (it->had_prev) let_term_env_[it->name] = it->prev;
-                    else let_term_env_.erase(it->name);
+                for (const auto& [nm, tv] : eval_terms) {
+                    auto it = let_term_env_.find(nm);
+                    if (it != let_term_env_.end()) {
+                        saved_t.push_back({nm, true, it->second});
+                        it->second = tv;
+                    } else {
+                        saved_t.push_back({nm, false, TypedTerm{}});
+                        let_term_env_.emplace(nm, tv);
+                    }
                 }
-                for (auto it = saved_f.rbegin(); it != saved_f.rend(); ++it) {
-                    if (it->had_prev) let_form_env_[it->name] = it->prev;
-                    else let_form_env_.erase(it->name);
-                }
-                return res;
+                struct LetRestoreGuard {
+                    std::unordered_map<std::string, TypedTerm>& te;
+                    std::unordered_map<std::string, Term*>& fe;
+                    const std::vector<SavedTermLet>& st;
+                    const std::vector<SavedFormLet>& sf;
+                    ~LetRestoreGuard() {
+                        for (auto it = st.rbegin(); it != st.rend(); ++it) {
+                            if (it->had_prev) te[it->name] = it->prev;
+                            else te.erase(it->name);
+                        }
+                        for (auto it = sf.rbegin(); it != sf.rend(); ++it) {
+                            if (it->had_prev) fe[it->name] = it->prev;
+                            else fe.erase(it->name);
+                        }
+                    }
+                } let_guard{let_term_env_, let_form_env_, saved_t, saved_f};
+                return translate_term(*t.args[0], env, lang);
             }
             case TptpTerm::Kind::App: {
                 if (t.is_defined) {
@@ -3388,6 +3409,29 @@ private:
                 return th_.mk_ite(c, t, e);
             }
             case TptpFormula::Kind::Let: {
+                // TPTP $let bindings are simultaneous (parallel): evaluate ALL RHSes
+                // in the enclosing scope before installing any new local bindings.
+                std::vector<std::pair<std::string, TypedTerm>> eval_terms;
+                std::vector<std::pair<std::string, Term*>> eval_forms;
+                for (const auto& b : f.let_bindings) {
+                    if (!b.params.empty() || !b.type.arg_sorts.empty() || !b.type.arg_types.empty()) {
+                        throw TptpGaveUpError("Parameterized $let definitions are not supported");
+                    }
+                    if (b.form_def) {
+                        eval_forms.emplace_back(b.name, translate_formula(*b.form_def, env, lang));
+                    } else if (b.term_def) {
+                        TypedTerm tv = translate_term(*b.term_def, env, lang);
+                        if (!b.type.ret_sort.empty()) {
+                            Sort* exp_s = resolve_sort(b.type.ret_sort, b.line);
+                            TptpSortKind exp_k = sort_kind_from_name(b.type.ret_sort);
+                            if (tv.kind != exp_k || !tv.sort->real_sort()->equals_sort(exp_s->real_sort())) {
+                                throw TptpTranslationError("Sort mismatch in $let binding for '" + b.name +
+                                                           "' at line " + std::to_string(b.line));
+                            }
+                        }
+                        eval_terms.emplace_back(b.name, tv);
+                    }
+                }
                 struct SavedTermLet {
                     std::string name;
                     bool had_prev = false;
@@ -3400,50 +3444,43 @@ private:
                 };
                 std::vector<SavedTermLet> saved_t;
                 std::vector<SavedFormLet> saved_f;
-                for (const auto& b : f.let_bindings) {
-                    if (!b.params.empty()) {
-                        throw TptpGaveUpError("Parameterized $let definitions are not supported");
-                    }
-                    if (b.form_def) {
-                        Term* fv = translate_formula(*b.form_def, env, lang);
-                        auto it = let_form_env_.find(b.name);
-                        if (it != let_form_env_.end()) {
-                            saved_f.push_back({b.name, true, it->second});
-                            it->second = fv;
-                        } else {
-                            saved_f.push_back({b.name, false, nullptr});
-                            let_form_env_.emplace(b.name, fv);
-                        }
-                    } else if (b.term_def) {
-                        TypedTerm tv = translate_term(*b.term_def, env, lang);
-                        if (!b.type.ret_sort.empty()) {
-                            Sort* exp_s = resolve_sort(b.type.ret_sort, b.line);
-                            TptpSortKind exp_k = sort_kind_from_name(b.type.ret_sort);
-                            if (tv.kind != exp_k || !tv.sort->real_sort()->equals_sort(exp_s->real_sort())) {
-                                throw TptpTranslationError("Sort mismatch in $let binding for '" + b.name +
-                                                           "' at line " + std::to_string(b.line));
-                            }
-                        }
-                        auto it = let_term_env_.find(b.name);
-                        if (it != let_term_env_.end()) {
-                            saved_t.push_back({b.name, true, it->second});
-                            it->second = tv;
-                        } else {
-                            saved_t.push_back({b.name, false, TypedTerm{}});
-                            let_term_env_.emplace(b.name, tv);
-                        }
+                for (const auto& [nm, fv] : eval_forms) {
+                    auto it = let_form_env_.find(nm);
+                    if (it != let_form_env_.end()) {
+                        saved_f.push_back({nm, true, it->second});
+                        it->second = fv;
+                    } else {
+                        saved_f.push_back({nm, false, nullptr});
+                        let_form_env_.emplace(nm, fv);
                     }
                 }
-                Term* res = translate_formula(*f.sub[0], env, lang);
-                for (auto it = saved_t.rbegin(); it != saved_t.rend(); ++it) {
-                    if (it->had_prev) let_term_env_[it->name] = it->prev;
-                    else let_term_env_.erase(it->name);
+                for (const auto& [nm, tv] : eval_terms) {
+                    auto it = let_term_env_.find(nm);
+                    if (it != let_term_env_.end()) {
+                        saved_t.push_back({nm, true, it->second});
+                        it->second = tv;
+                    } else {
+                        saved_t.push_back({nm, false, TypedTerm{}});
+                        let_term_env_.emplace(nm, tv);
+                    }
                 }
-                for (auto it = saved_f.rbegin(); it != saved_f.rend(); ++it) {
-                    if (it->had_prev) let_form_env_[it->name] = it->prev;
-                    else let_form_env_.erase(it->name);
-                }
-                return res;
+                struct LetRestoreGuard {
+                    std::unordered_map<std::string, TypedTerm>& te;
+                    std::unordered_map<std::string, Term*>& fe;
+                    const std::vector<SavedTermLet>& st;
+                    const std::vector<SavedFormLet>& sf;
+                    ~LetRestoreGuard() {
+                        for (auto it = st.rbegin(); it != st.rend(); ++it) {
+                            if (it->had_prev) te[it->name] = it->prev;
+                            else te.erase(it->name);
+                        }
+                        for (auto it = sf.rbegin(); it != sf.rend(); ++it) {
+                            if (it->had_prev) fe[it->name] = it->prev;
+                            else fe.erase(it->name);
+                        }
+                    }
+                } let_guard{let_term_env_, let_form_env_, saved_t, saved_f};
+                return translate_formula(*f.sub[0], env, lang);
             }
             case TptpFormula::Kind::Forall:
             case TptpFormula::Kind::Exists: {

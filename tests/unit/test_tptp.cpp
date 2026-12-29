@@ -781,7 +781,7 @@ void test_tf1_soundness_and_unsupported_gaveup() {
         CHECK(r.result.szs == SzsStatus::GaveUp);
     }
 
-    // 4. Existential $tType under universal value quantifier -> clean GaveUp!
+    // 4. Existential $tType under universal value OR universal $tType quantifier -> clean GaveUp!
     {
         const std::string ex_under_univ = R"(
             tff(a_t, type, a : $tType).
@@ -790,6 +790,26 @@ void test_tf1_soundness_and_unsupported_gaveup() {
         )";
         auto r = run_tptp(ex_under_univ);
         CHECK(r.result.ok && r.result.szs == SzsStatus::GaveUp);
+
+        // CRITICAL SOUNDNESS REGRESSION (gatekeeper #116):
+        // `![A:$tType]: ?[B:$tType]: p(A, B)` + `![A:$tType]: ~p(A, A)` is SAT (e.g. B != A)!
+        // Must NEVER 0-ary Skolemize B independent of A and falsely return Unsatisfiable!
+        const std::string ex_under_univ_type = R"(
+            tff(p_type, type, p : !>[A: $tType, B: $tType]: $o).
+            tff(ax1, axiom, ![A: $tType]: ?[B: $tType]: p(A, B)).
+            tff(ax2, axiom, ![A: $tType]: ~p(A, A)).
+        )";
+        auto r2 = run_tptp(ex_under_univ_type);
+        CHECK(r2.result.ok && r2.result.szs == SzsStatus::GaveUp);
+
+        // Dual in conjecture (negated polarity): `?[A:$tType]: ![B:$tType]: ...` -> GaveUp!
+        const std::string univ_under_ex_conj = R"(
+            tff(p_type, type, p : !>[A: $tType, B: $tType]: $o).
+            tff(ax, axiom, ![A: $tType]: p(A, A)).
+            tff(conj, conjecture, ?[A: $tType]: ![B: $tType]: p(A, B)).
+        )";
+        auto r3 = run_tptp(univ_under_ex_conj);
+        CHECK(r3.result.ok && r3.result.szs == SzsStatus::GaveUp);
     }
 
     // 5. Bipolar $tType quantifier -> clean GaveUp!
@@ -1088,6 +1108,32 @@ void test_fuzz_audit_regressions() {
         )";
         auto r3 = run_tptp(let_param);
         CHECK(r3.result.ok && r3.result.szs == SzsStatus::GaveUp);
+
+        // Parallel (simultaneous) $let binding semantics (gatekeeper #116):
+        // In `$let([a: $int, b: $int], [a := 1, b := a], ...)`, `b` MUST see outer `a` (2), NOT 1!
+        const std::string let_parallel_term = R"(
+            tff(a_t, type, a : $int).
+            tff(ax, axiom, a = 2).
+            tff(conj, conjecture, $let([a : $int, b : $int], [a := 1, b := a], b) = 2).
+        )";
+        auto r4 = run_tptp(let_parallel_term);
+        CHECK(r4.result.ok && r4.result.szs == SzsStatus::Theorem);
+
+        const std::string let_parallel_not_seq = R"(
+            tff(a_t, type, a : $int).
+            tff(ax, axiom, a = 2).
+            tff(conj, conjecture, $let([a : $int, b : $int], [a := 1, b := a], b) = 1).
+        )";
+        auto r5 = run_tptp(let_parallel_not_seq);
+        CHECK(r5.result.ok && r5.result.szs == SzsStatus::CounterSatisfiable);
+
+        const std::string let_parallel_form = R"(
+            tff(a_t, type, a : $int).
+            tff(ax, axiom, a = 2).
+            tff(conj, conjecture, $let([a : $int, b : $int], [a := 1, b := a], (a = 1 & b = 2))).
+        )";
+        auto r6 = run_tptp(let_parallel_form);
+        CHECK(r6.result.ok && r6.result.szs == SzsStatus::Theorem);
     }
 
     // 4. #102 Bug 2: `HelixSolver::clone_declarations_to` + `define-fun-rec` +
