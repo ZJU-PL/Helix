@@ -120,6 +120,28 @@ CCTerm* ArrayTheory::get_or_create_select(CCTerm* arr, CCTerm* idx) {
     register_select(app);
     if (t->sort()->is_numeric_sort() && cc_.linar()) {
         cc_.linar()->add_shared_term(app, SMTAffineTerm(t));
+        auto bit = bv_arr_info_.find(arr->flat_term());
+        if (bit == bv_arr_info_.end() && arr->rep()) {
+            for (CCTerm* m : arr->rep()->members) {
+                auto mit = bv_arr_info_.find(m->flat_term());
+                if (mit != bv_arr_info_.end()) { bit = mit; break; }
+            }
+        }
+        if (bit != bv_arr_info_.end() && bit->second.second > 0 && t->sort()->is_int_sort()) {
+            BigInt hi = BigInt::pow2(bit->second.second) - BigInt(1);
+            Sort* i2[2] = {th_.int_sort(), th_.int_sort()};
+            FunctionSymbol* leq_f = th_.get_function(smtlib::LEQ, i2);
+            SMTAffineTerm low_aff;
+            low_aff.add(Rational::mone(), t);
+            Term* lb_t = th_.term(leq_f, th_.numeral(0, th_.int_sort()), t);
+            Literal lb = cc_.linar()->create_bound_lit(low_aff, false, true, lb_t);
+            if (!lb.is_null()) engine_.add_formula_clause({lb}, engine_.own_annotation<TautologyAnnotation>("bvRange"));
+            SMTAffineTerm hi_aff(t);
+            hi_aff.add(Rational::value_of(hi, BigInt(1)).negate());
+            Term* ub_t = th_.term(leq_f, t, th_.numeral(hi, th_.int_sort()));
+            Literal ub = cc_.linar()->create_bound_lit(hi_aff, false, true, ub_t);
+            if (!ub.is_null()) engine_.add_formula_clause({ub}, engine_.own_annotation<TautologyAnnotation>("bvRange"));
+        }
     }
     if (t->sort()->is_datatype_sort() && cc_.datatype_theory()) {
         cc_.datatype_theory()->register_dt_term(app);
@@ -143,6 +165,23 @@ CCTerm* ArrayTheory::get_or_create_diff(CCTerm* a, CCTerm* b) {
     CCAppTerm* app = cc_.create_app_term(t, diff_fn, {a, b});
     if (t->sort()->is_numeric_sort() && cc_.linar()) {
         cc_.linar()->add_shared_term(app, SMTAffineTerm(t));
+        auto bit = bv_arr_info_.find(a->flat_term());
+        if (bit == bv_arr_info_.end()) bit = bv_arr_info_.find(b->flat_term());
+        if (bit != bv_arr_info_.end() && bit->second.first > 0 && t->sort()->is_int_sort()) {
+            BigInt hi = BigInt::pow2(bit->second.first) - BigInt(1);
+            Sort* i2[2] = {th_.int_sort(), th_.int_sort()};
+            FunctionSymbol* leq_f = th_.get_function(smtlib::LEQ, i2);
+            SMTAffineTerm low_aff;
+            low_aff.add(Rational::mone(), t);
+            Term* lb_t = th_.term(leq_f, th_.numeral(0, th_.int_sort()), t);
+            Literal lb = cc_.linar()->create_bound_lit(low_aff, false, true, lb_t);
+            if (!lb.is_null()) engine_.add_formula_clause({lb}, engine_.own_annotation<TautologyAnnotation>("bvRange"));
+            SMTAffineTerm hi_aff(t);
+            hi_aff.add(Rational::value_of(hi, BigInt(1)).negate());
+            Term* ub_t = th_.term(leq_f, t, th_.numeral(hi, th_.int_sort()));
+            Literal ub = cc_.linar()->create_bound_lit(hi_aff, false, true, ub_t);
+            if (!ub.is_null()) engine_.add_formula_clause({ub}, engine_.own_annotation<TautologyAnnotation>("bvRange"));
+        }
     }
     if (t->sort()->is_datatype_sort() && cc_.datatype_theory()) {
         cc_.datatype_theory()->register_dt_term(app);

@@ -717,7 +717,17 @@ Term* BvToIntUtils::to_uint(Term* bv) {
             if (b->is_constant()) {
                 BigInt sh = b->as_const()->rational().numerator();
                 if (sh >= BigInt(w)) res = th_.numeral(0, int_sort_);
-                else res = mod_pow2(th_.term(mul_f, a, mk_pow2(static_cast<uint32_t>(sh.to_u64()))), w);
+                else if (w > 256) {
+                    saw_incomplete_ = true;
+                    FunctionSymbol* sf = th_.get_or_create_fresh_aux_fun("@bvshl", {}, int_sort_);
+                    res = th_.term(sf);
+                    ensure_range(res, w);
+                } else res = mod_pow2(th_.term(mul_f, a, mk_pow2(static_cast<uint32_t>(sh.to_u64()))), w);
+            } else if (w > 64) {
+                saw_incomplete_ = true;
+                FunctionSymbol* sf = th_.get_or_create_fresh_aux_fun("@bvshl", {}, int_sort_);
+                res = th_.term(sf);
+                ensure_range(res, w);
             } else {
                 Term* acc = th_.numeral(0, int_sort_);
                 for (int32_t k = static_cast<int32_t>(w) - 1; k >= 0; --k) {
@@ -733,7 +743,17 @@ Term* BvToIntUtils::to_uint(Term* bv) {
                 BigInt sh = b->as_const()->rational().numerator();
                 if (sh >= BigInt(w)) res = th_.numeral(0, int_sort_);
                 else if (sh.is_zero()) res = a;
-                else res = th_.term(div_f, a, mk_pow2(static_cast<uint32_t>(sh.to_u64())));
+                else if (w > 256) {
+                    saw_incomplete_ = true;
+                    FunctionSymbol* sf = th_.get_or_create_fresh_aux_fun("@bvlshr", {}, int_sort_);
+                    res = th_.term(sf);
+                    ensure_range(res, w);
+                } else res = th_.term(div_f, a, mk_pow2(static_cast<uint32_t>(sh.to_u64())));
+            } else if (w > 64) {
+                saw_incomplete_ = true;
+                FunctionSymbol* sf = th_.get_or_create_fresh_aux_fun("@bvlshr", {}, int_sort_);
+                res = th_.term(sf);
+                ensure_range(res, w);
             } else {
                 Term* acc = th_.numeral(0, int_sort_);
                 for (int32_t k = static_cast<int32_t>(w) - 1; k >= 0; --k) {
@@ -745,32 +765,39 @@ Term* BvToIntUtils::to_uint(Term* bv) {
         } else if (fn == smtlib::BVASHR) {
             Term* a = to_uint(ps[0]);
             Term* b = to_uint(ps[1]);
-            Term* neg_a = th_.term(th_.get_function(smtlib::GEQ, i2), a, mk_pow2(w - 1));
-            BigInt full = BigInt::pow2(w);
-            Term* all1 = th_.numeral(full - BigInt(1), int_sort_);
-            Term* zero = th_.numeral(0, int_sort_);
-            if (b->is_constant()) {
-                BigInt sh = b->as_const()->rational().numerator();
-                if (sh >= BigInt(w)) res = th_.mk_ite(neg_a, all1, zero);
-                else if (sh.is_zero()) res = a;
-                else {
-                    uint32_t k = static_cast<uint32_t>(sh.to_u64());
-                    Term* q = th_.term(div_f, a, mk_pow2(k));
-                    Term* fill = th_.numeral(full - BigInt::pow2(w - k), int_sort_);
-                    res = th_.mk_ite(neg_a, th_.term(add_f, fill, q), q);
-                }
+            if (w > 64) {
+                saw_incomplete_ = true;
+                FunctionSymbol* sf = th_.get_or_create_fresh_aux_fun("@bvashr", {}, int_sort_);
+                res = th_.term(sf);
+                ensure_range(res, w);
             } else {
-                Term* acc = th_.mk_ite(neg_a, all1, zero);
-                for (int32_t k = static_cast<int32_t>(w) - 1; k >= 0; --k) {
-                    Term* val = a;
-                    if (k > 0) {
-                        Term* q = th_.term(div_f, a, mk_pow2(static_cast<uint32_t>(k)));
-                        Term* fill = th_.numeral(full - BigInt::pow2(w - static_cast<uint32_t>(k)), int_sort_);
-                        val = th_.mk_ite(neg_a, th_.term(add_f, fill, q), q);
+                Term* neg_a = th_.term(th_.get_function(smtlib::GEQ, i2), a, mk_pow2(w - 1));
+                BigInt full = BigInt::pow2(w);
+                Term* all1 = th_.numeral(full - BigInt(1), int_sort_);
+                Term* zero = th_.numeral(0, int_sort_);
+                if (b->is_constant()) {
+                    BigInt sh = b->as_const()->rational().numerator();
+                    if (sh >= BigInt(w)) res = th_.mk_ite(neg_a, all1, zero);
+                    else if (sh.is_zero()) res = a;
+                    else {
+                        uint32_t k = static_cast<uint32_t>(sh.to_u64());
+                        Term* q = th_.term(div_f, a, mk_pow2(k));
+                        Term* fill = th_.numeral(full - BigInt::pow2(w - k), int_sort_);
+                        res = th_.mk_ite(neg_a, th_.term(add_f, fill, q), q);
                     }
-                    acc = th_.mk_ite(th_.mk_eq(b, th_.numeral(k, int_sort_)), val, acc);
+                } else {
+                    Term* acc = th_.mk_ite(neg_a, all1, zero);
+                    for (int32_t k = static_cast<int32_t>(w) - 1; k >= 0; --k) {
+                        Term* val = a;
+                        if (k > 0) {
+                            Term* q = th_.term(div_f, a, mk_pow2(static_cast<uint32_t>(k)));
+                            Term* fill = th_.numeral(full - BigInt::pow2(w - static_cast<uint32_t>(k)), int_sort_);
+                            val = th_.mk_ite(neg_a, th_.term(add_f, fill, q), q);
+                        }
+                        acc = th_.mk_ite(th_.mk_eq(b, th_.numeral(k, int_sort_)), val, acc);
+                    }
+                    res = acc;
                 }
-                res = acc;
             }
         } else if (fn == smtlib::ROTATE_RIGHT || fn == smtlib::ROTATE_LEFT) {
             Term* a = to_uint(ps[0]);
@@ -1057,7 +1084,10 @@ Term* BvToIntUtils::lower_term(Term* t) {
         fn == smtlib::EQUALS || fn == smtlib::DISTINCT ||
         fn == smtlib::LEQ || fn == smtlib::LT || fn == smtlib::GEQ || fn == smtlib::GT ||
         fn == smtlib::PLUS || fn == smtlib::MINUS || fn == smtlib::MUL ||
-        fn == smtlib::DIV || fn == smtlib::MOD || fn == smtlib::SELECT || fn == smtlib::STORE ||
+        fn == smtlib::DIV || fn == smtlib::MOD || fn == smtlib::DIVIDE ||
+        fn == smtlib::ABS || fn == smtlib::TO_INT || fn == smtlib::TO_REAL ||
+        fn == smtlib::IS_INT || fn == smtlib::DIVISIBLE ||
+        fn == smtlib::SELECT || fn == smtlib::STORE || fn == smtlib::DIFF ||
         app->function()->is_uninterpreted()) {
         std::vector<Term*> nps;
         nps.reserve(ps.size());

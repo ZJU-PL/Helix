@@ -726,6 +726,31 @@ bool values_equal_ext(Term* a, Term* b) {
         }
         return true;
     }
+    if (ca && cb && idx_s->is_bitvec_sort()) {
+        uint32_t w = idx_s->bitvec_width();
+        if (w <= 8) {
+            uint64_t card = 1ULL << w;
+            if (ea.size() + eb.size() >= card) {
+                auto lookup_bv = [&](const std::vector<std::pair<Term*, Term*>>& es, Term* def,
+                                     const BigInt& bv) -> Term* {
+                    for (const auto& [k, v] : es) {
+                        if (k->is_constant() && k->as_const()->is_bitvec() &&
+                            k->as_const()->as_bigint() == bv) {
+                            return v;
+                        }
+                    }
+                    return def;
+                };
+                for (uint64_t p = 0; p < card; ++p) {
+                    BigInt bv(p);
+                    if (!values_equal_ext(lookup_bv(ea, da, bv), lookup_bv(eb, db, bv))) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        }
+    }
     if (ca && cb && idx_s->is_fp_sort()) {
         uint32_t eb_w = idx_s->fp_exp_width();
         uint32_t sb_w = idx_s->fp_sig_width();

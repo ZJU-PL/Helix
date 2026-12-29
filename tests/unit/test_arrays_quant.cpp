@@ -967,6 +967,110 @@ static void test_yinyang_opfuzz_array_regressions() {
         CHECK(trim(run_smt2(sat_bool_const, {{":mcsat", "off"}, {":model-check-mode", "true"}})) == "sat");
     }
 
+    // D1: BvArraySolver emit_const_pair must mark emitted_any so BvTheory continues refining.
+    {
+        const std::string adc = R"(
+            (set-logic QF_ABV)
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (declare-const ia (_ BitVec 1))
+            (declare-const xa (_ BitVec 4))
+            (declare-const xb (_ BitVec 4))
+            (define-const A (Array (_ BitVec 1) (_ BitVec 4)) ((as const (Array (_ BitVec 1) (_ BitVec 4))) #x0))
+            (define-const B (Array (_ BitVec 1) (_ BitVec 4)) ((as const (Array (_ BitVec 1) (_ BitVec 4))) #x1))
+            (assert (= (store (store A ia xa) #b0 xb) B))
+            (check-sat)
+            (declare-const i2 (_ BitVec 1))
+            (declare-const y0 (_ BitVec 4))
+            (declare-const y1 (_ BitVec 4))
+            (define-const D (Array (_ BitVec 1) (_ BitVec 4)) ((as const (Array (_ BitVec 1) (_ BitVec 4))) #x2))
+            (assert (= (store (store A i2 y0) #b0 y1) D))
+            (assert (= y0 #x0))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(adc)) == "sat\nunsat");
+    }
+
+    // D2: Huge BV shift width (20967 bits) in bv_to_int proof mode must not stack-overflow.
+    {
+        const std::string wide_sh = R"(
+            (set-logic QF_BV)
+            (declare-fun x () (_ BitVec 20967))
+            (declare-fun y () (_ BitVec 20967))
+            (declare-fun z () (_ BitVec 20967))
+            (assert (= z (bvshl x y)))
+            (assert (= z (bvsdiv x (_ bv1 20967))))
+            (assert (distinct x y))
+            (check-sat)
+        )";
+        std::string r = trim(run_smt2(wide_sh, {{":produce-proofs", "true"}, {":proof-check-mode", "true"}}));
+        CHECK(r == "sat" || r == "unknown");
+    }
+
+    // D3: ArrayTheory::get_or_create_select must emit bvRange for BV-lowered arrays.
+    {
+        const std::string bv_arr_ext = R"(
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (declare-const a (Array Int (_ BitVec 1)))
+            (assert (distinct a (store a 0 (bvnor #b1 (select a 1)))))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(bv_arr_ext, {{":mcsat", "off"}})) == "sat");
+    }
+
+    // D4: BvToIntUtils::lower_term must recurse into abs/to_int/to_real/is_int/divide/divisible.
+    {
+        const std::string abs_ubv = R"(
+            (declare-const __ (_ BitVec 1))
+            (assert (> (ubv_to_int ((_ zero_extend 37) __))
+                       (abs (ubv_to_int ((_ zero_extend 37) __)))))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(abs_ubv, {{":mcsat", "off"}, {":model-check-mode", "true"}})) == "unsat");
+    }
+
+    // D5: BvArraySolver full-domain const-array pairs must probe covered indices across shared base arrays.
+    {
+        const std::string full_dom_shared = R"(
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (declare-const v (_ BitVec 2))
+            (declare-const w (_ BitVec 2))
+            (declare-const x (_ BitVec 2))
+            (declare-const y (_ BitVec 2))
+            (declare-const a (Array (_ BitVec 2) (_ BitVec 2)))
+            (define-fun av () (Array (_ BitVec 2) (_ BitVec 2)) ((as const (Array (_ BitVec 2) (_ BitVec 2))) v))
+            (define-fun ax () (Array (_ BitVec 2) (_ BitVec 2)) ((as const (Array (_ BitVec 2) (_ BitVec 2))) x))
+            (declare-const iv1 (_ BitVec 2)) (declare-const iv2 (_ BitVec 2)) (declare-const iv3 (_ BitVec 2))
+            (declare-const ix1 (_ BitVec 2)) (declare-const ix2 (_ BitVec 2)) (declare-const ix3 (_ BitVec 2))
+            (declare-const uv1 (_ BitVec 2)) (declare-const uv2 (_ BitVec 2)) (declare-const uv3 (_ BitVec 2))
+            (declare-const ux1 (_ BitVec 2)) (declare-const ux2 (_ BitVec 2)) (declare-const ux3 (_ BitVec 2))
+            (assert (= (store av iv1 uv1) (store (store a iv2 uv2) iv3 uv3)))
+            (assert (= (store ax ix1 ux1) (store (store a ix2 ux2) ix3 ux3)))
+            (assert (distinct v w x y))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(full_dom_shared)) == "sat");
+        CHECK(trim(run_smt2(full_dom_shared, {{":mcsat", "off"}})) == "sat");
+    }
+    // D5b: Finite Bool-domain full-coverage const-array pair over shared base array.
+    {
+        const std::string bool_full = R"(
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (declare-const a (Array Bool (_ BitVec 2)))
+            (declare-const i1 Bool) (declare-const i2 Bool)
+            (declare-const u1 (_ BitVec 2)) (declare-const u2 (_ BitVec 2))
+            (assert (= (store ((as const (Array Bool (_ BitVec 2))) #b00) i1 u1) (store a i2 u2)))
+            (assert (= (store ((as const (Array Bool (_ BitVec 2))) #b01) i2 u2) (store a i1 u1)))
+            (assert (distinct i1 i2))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(bool_full)) == "sat");
+        CHECK(trim(run_smt2(bool_full, {{":mcsat", "off"}})) == "sat");
+    }
+
     std::cout << "[PASS] test_yinyang_opfuzz_array_regressions\n";
     ++g_passed;
 }

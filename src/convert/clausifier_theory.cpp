@@ -165,7 +165,10 @@ Term* Clausifier::preprocess(Term* t) {
                            fn == smtlib::EQUALS || fn == smtlib::DISTINCT ||
                            fn == smtlib::LEQ || fn == smtlib::LT || fn == smtlib::GEQ || fn == smtlib::GT ||
                            fn == smtlib::PLUS || fn == smtlib::MINUS || fn == smtlib::MUL ||
-                           fn == smtlib::DIV || fn == smtlib::MOD || fn == smtlib::SELECT || fn == smtlib::STORE ||
+                           fn == smtlib::DIV || fn == smtlib::MOD || fn == smtlib::DIVIDE ||
+                           fn == smtlib::ABS || fn == smtlib::TO_INT || fn == smtlib::TO_REAL ||
+                           fn == smtlib::IS_INT || fn == smtlib::DIVISIBLE ||
+                           fn == smtlib::SELECT || fn == smtlib::STORE || fn == smtlib::DIFF ||
                            app->function()->is_uninterpreted()) {
                     std::vector<Term*> nps;
                     nps.reserve(ps.size());

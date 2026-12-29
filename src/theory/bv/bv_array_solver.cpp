@@ -368,12 +368,7 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
         emit_and_mark(cl);
     };
 
-    auto check_access_obj = [&](Term* key_term, Term* arr_term, Term* idx_term, Term* elem_term) {
-        auto [cit_g, cins_g] = checked_gen_.try_emplace(key_term, cur_cgen);
-        if (!cins_g) {
-            if (cit_g->second == cur_cgen) return;
-            cit_g->second = cur_cgen;
-        }
+    auto run_access_check = [&](Term* arr_term, Term* idx_term, Term* elem_term) {
         size_t acc_id = accesses.size();
         int32_t s_seg = -1;
         uint32_t s_pos = 0;
@@ -502,6 +497,15 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
                 }
             }
         }
+    };
+
+    auto check_access_obj = [&](Term* key_term, Term* arr_term, Term* idx_term, Term* elem_term) {
+        auto [cit_g, cins_g] = checked_gen_.try_emplace(key_term, cur_cgen);
+        if (!cins_g) {
+            if (cit_g->second == cur_cgen) return;
+            cit_g->second = cur_cgen;
+        }
+        run_access_check(arr_term, idx_term, elem_term);
     };
 
     // 1. Check all registered selects (no eager select-over-store generation).
@@ -664,11 +668,11 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
         for (size_t ti = 0; ti < store_apps_.size(); ++ti) {
             store_by_rep[arr_find(store_apps_[ti].store_term)].push_back(ti);
         }
-        auto trace_const_chain = [&](Term* start, std::vector<Term*>& out_idxs) -> Term* {
+        auto trace_const_chain = [&](Term* start, std::vector<Term*>& out_idxs) -> const ConstEntry* {
             Term* cur = start;
             for (int hops = 0; hops < 256; ++hops) {
                 if (auto cit = const_map.find(cur); cit != const_map.end()) {
-                    return const_apps_[cit->second].val_term;
+                    return &const_apps_[cit->second];
                 }
                 auto smit = store_map.find(cur);
                 if (smit == store_map.end()) return nullptr;
@@ -677,7 +681,20 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
             }
             return nullptr;
         };
-        auto emit_const_pair = [&](Term* t1, Term* d1, Term* t2, Term* d2,
+        auto probe_full_domain_const_pair = [&](Term* c1, Term* d1, Term* c2, Term* d2,
+                                                const std::unordered_set<Term*, TermPtrHash, TermPtrEq>& uniq) {
+            std::vector<Term*> sorted_uniq(uniq.begin(), uniq.end());
+            std::sort(sorted_uniq.begin(), sorted_uniq.end(),
+                      [](Term* a, Term* b) { return a->id() < b->id(); });
+            std::unordered_set<BvValKey, BvValKeyHash> seen_vals;
+            seen_vals.reserve(sorted_uniq.size() * 2 + 1);
+            for (Term* ix : sorted_uniq) {
+                if (!seen_vals.insert(ctx.val_key(ix)).second) continue;
+                run_access_check(c1, ix, d1);
+                run_access_check(c2, ix, d2);
+            }
+        };
+        auto emit_const_pair = [&](Term* t1, Term* c1, Term* d1, Term* t2, Term* c2, Term* d2,
                                    const std::vector<AigLit>& base_lits,
                                    const std::unordered_set<Term*, TermPtrHash, TermPtrEq>& uniq) {
             if (!t1->sort()->equals_sort(t2->sort())) return;
@@ -708,13 +725,13 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
             if (has_free_idx) {
                 std::vector<AigLit> cl = base_lits;
                 cl.push_back(ctx.mk_term_eq_encoded(d1, d2));
-                ctx.emit(cl);
+                emit_and_mark(cl);
             } else if (finite_dom > 0 && idx_s->is_bitvec_sort() && ctx.mk_bv_const) {
                 // Coverage + DISTINCT_N missing-witness clause: instead of eagerly expanding
                 // 2^w select terms, find an uncovered domain value `miss` in the current model
                 // and emit O(|uniq|) clause: explain(path) => (d1 == d2 OR OR (idx == miss)).
-                // When all 2^w values are already covered by store indices, section 2 checks
-                // every written domain index directly.
+                // When all 2^w values are already covered by store indices, propagate const reads
+                // at every covered domain value so shared intermediate arrays stay consistent.
                 uint32_t w = idx_s->bitvec_width();
                 uint64_t dom = finite_dom;
                 const bool is_bijection = (uniq.size() == dom && dom <= 128);
@@ -745,7 +762,7 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
                                     std::vector<AigLit> cl = base_lits;
                                     cl.push_back(ctx.mk_term_eq_encoded(d1, d2));
                                     cl.push_back(ctx.mk_term_neq_encoded(bucket[i], bucket[j]));
-                                    ctx.emit(cl);
+                                    emit_and_mark(cl);
                                 }
                             }
                         }
@@ -759,8 +776,10 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
                         for (Term* ix : uniq) {
                             cl.push_back(ctx.mk_term_eq_encoded(ix, mc));
                         }
-                        ctx.emit(cl);
+                        emit_and_mark(cl);
                     }
+                } else {
+                    probe_full_domain_const_pair(c1, d1, c2, d2, uniq);
                 }
             } else if (finite_dom > 0 && ctx.mk_finite_val) {
                 // Finite non-BV domain (Bool: 2, RoundingMode: 5, small FloatingPoint):
@@ -780,14 +799,16 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
                         for (Term* ix : uniq) {
                             cl.push_back(ctx.mk_term_eq_encoded(ix, mc));
                         }
-                        ctx.emit(cl);
+                        emit_and_mark(cl);
                         break;
                     }
+                } else {
+                    probe_full_domain_const_pair(c1, d1, c2, d2, uniq);
                 }
             }
         };
-        auto emit_const_chain_pair = [&](Term* t1, Term* d1, const std::vector<Term*>& idxs1,
-                                         Term* t2, Term* d2, const std::vector<Term*>& idxs2) {
+        auto emit_const_chain_pair = [&](Term* t1, Term* c1, Term* d1, const std::vector<Term*>& idxs1,
+                                         Term* t2, Term* c2, Term* d2, const std::vector<Term*>& idxs2) {
             if (!t1->sort()->equals_sort(t2->sort())) return;
             if (ctx.term_equal_now(d1, d2)) return;
             std::unordered_set<Term*, TermPtrHash, TermPtrEq> uniq;
@@ -796,21 +817,23 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
             for (Term* ix : idxs2) uniq.insert(ix);
             std::vector<AigLit> base_lits;
             explain_eq_ite(t1, t2, base_lits);
-            emit_const_pair(t1, d1, t2, d2, base_lits, uniq);
+            emit_const_pair(t1, c1, d1, t2, c2, d2, base_lits, uniq);
         };
-        struct ConstChain { Term* arr; Term* def_val; std::vector<Term*> idxs; };
+        struct ConstChain { Term* arr; Term* const_term; Term* def_val; std::vector<Term*> idxs; };
         std::unordered_map<Term*, std::vector<ConstChain>, TermPtrHash, TermPtrEq> chains_by_rep;
         for (const auto& [ar, cis] : const_by_rep) {
             for (size_t ci : cis) {
-                chains_by_rep[ar].push_back({const_apps_[ci].const_term, const_apps_[ci].val_term, {}});
+                chains_by_rep[ar].push_back({const_apps_[ci].const_term, const_apps_[ci].const_term,
+                                              const_apps_[ci].val_term, {}});
             }
         }
         for (const auto& [ar, stis] : store_by_rep) {
             if (stis.size() < 2 && !const_by_rep.count(ar)) continue;
             for (size_t ti : stis) {
                 std::vector<Term*> idxs;
-                if (Term* dv = trace_const_chain(store_apps_[ti].store_term, idxs)) {
-                    chains_by_rep[ar].push_back({store_apps_[ti].store_term, dv, std::move(idxs)});
+                if (const ConstEntry* ce = trace_const_chain(store_apps_[ti].store_term, idxs)) {
+                    chains_by_rep[ar].push_back({store_apps_[ti].store_term, ce->const_term,
+                                                  ce->val_term, std::move(idxs)});
                 }
             }
         }
@@ -819,8 +842,8 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
             if (chains.size() < 2) continue;
             for (size_t a_i = 0; a_i < chains.size(); ++a_i) {
                 for (size_t b_i = a_i + 1; b_i < chains.size(); ++b_i) {
-                    emit_const_chain_pair(chains[a_i].arr, chains[a_i].def_val, chains[a_i].idxs,
-                                          chains[b_i].arr, chains[b_i].def_val, chains[b_i].idxs);
+                    emit_const_chain_pair(chains[a_i].arr, chains[a_i].const_term, chains[a_i].def_val, chains[a_i].idxs,
+                                          chains[b_i].arr, chains[b_i].const_term, chains[b_i].def_val, chains[b_i].idxs);
                 }
             }
         }
@@ -907,7 +930,8 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
                         if (e.store_idx) uniq.insert(e.store_idx);
                         walk_to_root(u, lits, seen_lits, uniq);
                         walk_to_root(e.dst, lits, seen_lits, uniq);
-                        emit_const_pair(c1.const_term, c1.val_term, c2.const_term, c2.val_term, lits, uniq);
+                        emit_const_pair(c1.const_term, c1.const_term, c1.val_term,
+                                        c2.const_term, c2.const_term, c2.val_term, lits, uniq);
                     }
                 }
             }
