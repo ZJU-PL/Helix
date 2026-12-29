@@ -1219,7 +1219,9 @@ static void test_induct_tstp_proof_skeletons() {
     )";
     run_proof_trace_case(int_down_smt, "int_downward_case", "int_downward", 1);
 
-    // (c3) Step-2 integer induction (`g(0)=c, g(1)=c, g(k+2)=h(g(k)), h(c)=c => g(n)=c` for `n >= 0`)
+    // (c3) Step-2 integer induction (`g(0)=c, g(1)=c, g(k+2)=h(g(k)), h(c)=c => g(n)=c` for `n >= 0`).
+    // Prefix `"int_upward"` accepts both `int_upward` (strong induction when QuantifierTheory
+    // discharges `subgoal_0_1_step_strong` directly) and `int_upward_step2`.
     const std::string int_step2_smt = R"(
         (set-logic UFLIA)
         (declare-sort U 0)
@@ -1232,7 +1234,7 @@ static void test_induct_tstp_proof_skeletons() {
         (assert (forall ((k Int)) (=> (>= k 0) (= (g (+ k 2)) (h (g k))))))
         (assert (not (forall ((n Int)) (=> (>= n 0) (= (g n) c)))))
     )";
-    run_proof_trace_case(int_step2_smt, "int_step2_uf", "int_upward_step2", 1);
+    run_proof_trace_case(int_step2_smt, "int_step2_uf", "int_upward", 1);
 
     // (d) Multi-lemma (Stage 2.5 helper lemmas + main lemma): `len(rev(xs)) = len(xs)`
     const std::string multi_lemma_smt = R"(
