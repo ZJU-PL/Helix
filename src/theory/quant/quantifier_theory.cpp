@@ -6,6 +6,7 @@
 #include "logic/print_term.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
+#include "model/model.hpp"
 #include "proof/resolute_rules.hpp"
 #include "smtlib2/helix_solver.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
@@ -45,6 +46,7 @@ void QuantifierTheory::invalidate_mbqi() noexcept {
     mbqi_verified_ = false;
     mbqi_rounds_ = 0;
     mbqi_verified_epoch_ = UINT64_MAX;
+    mbqi_fun_defaults_.clear();
     if (sygus_inst_) sygus_inst_->invalidate_verified();
 }
 
@@ -2598,17 +2600,6 @@ bool QuantifierTheory::try_mbqi(bool& out_added_inst) {
                !s->is_datatype_sort() && s->num_args() == 0;
     };
 
-    // Snapshot boolean truth values from DPLL engine + CClosure
-    std::unordered_map<Term*, bool> bool_vals;
-    for (DPLLAtom* atom : engine_.all_atoms()) {
-        if (!atom) continue;
-        Term* ft = atom->get_smt_formula(th_);
-        if (!ft || !ft->sort()->is_bool_sort()) continue;
-        Literal pos = atom->get_pos_lit();
-        if (engine_.is_true(pos)) bool_vals[ft] = true;
-        else if (engine_.is_false(pos)) bool_vals[ft] = false;
-    }
-
     // Collect finite Herbrand universes for every uninterpreted sort U mentioned in remaining quantifiers or CC
     std::unordered_map<Sort*, std::vector<Term*>> u_univ;
     std::unordered_map<Sort*, std::unordered_map<CCTerm*, size_t>> u_rep_to_idx;
@@ -2663,6 +2654,13 @@ bool QuantifierTheory::try_mbqi(bool& out_added_inst) {
             FunctionSymbol* fn = a->function();
             if (fn->is_intern() && !fn->is_uninterpreted()) {
                 std::string_view fname = fn->name();
+                if (fname == smtlib::IS_INT || fname == smtlib::TO_INT || fname == smtlib::TO_REAL) {
+                    need_int = true;
+                    need_real = true;
+                } else if (fname == smtlib::DIV || fname == smtlib::MOD ||
+                           fname == smtlib::DIVISIBLE || fname == smtlib::ABS) {
+                    need_int = true;
+                }
                 if (fname == smtlib::MUL) {
                     int nc = 0;
                     for (Term* p : a->parameters()) if (!p->is_constant()) ++nc;
@@ -2722,37 +2720,101 @@ bool QuantifierTheory::try_mbqi(bool& out_added_inst) {
         }
     }
 
-    // Helper: extract concrete value Term* (in th_) for a CCTerm* in the current model
+    // Build the exact ground model via ModelBuilder so MBQI agrees 100% with
+    // ModelBuilder (including distinct fresh values for LA-inactive numeric CC classes)
+    // and never collides distinct EUF classes (e.g. f(x) != f(0)).
+    ModelBuilder mb(th_, engine_, cc_, linar_, clausifier_, /*partial=*/true);
+    mb.set_string_theory(clausifier_.string_theory());
+    try {
+        mb.build();
+    } catch (...) {
+        return false;
+    }
+
+    auto same_mb_value = [&](Term* a, Term* b) -> bool {
+        if (!a || !b) return false;
+        if (a == b) return true;
+        if (a->is_constant() && b->is_constant() &&
+            a->sort()->real_sort()->is_numeric_sort() && b->sort()->real_sort()->is_numeric_sort()) {
+            return a->as_const()->rational() == b->as_const()->rational();
+        }
+        return false;
+    };
+
+    // Soundness guard 1: every active CClosure disequality must hold in `mb`.
+    for (const auto& d : cc_.diseq_stack()) {
+        if (!d.a || !d.b) continue;
+        if (d.a->rep() == d.b->rep()) return false;
+        Sort* ds = d.a->sort()->real_sort();
+        if (ds->is_int_sort() || ds->is_real_sort() || ds->is_bool_sort()) {
+            Term* va = mb.class_value_of(d.a->rep());
+            Term* vb = mb.class_value_of(d.b->rep());
+            if (!va || !vb || same_mb_value(va, vb)) return false;
+        }
+    }
+
+    // Soundness guard 2: every ground uninterpreted CCAppTerm (even for functions outside
+    // `target_fns`, e.g. f(x) != f(0)) must remain functionally consistent in `mb`.
+    {
+        struct GroundAppSample {
+            std::vector<Term*> args;
+            Term* ret = nullptr;
+            CCTerm* ret_rep = nullptr;
+        };
+        std::unordered_map<FunctionSymbol*, std::vector<GroundAppSample>> all_fn_samples;
+        for (CCTerm* t : cc_.all_terms()) {
+            if (!t->is_app()) continue;
+            CCAppTerm* app = t->as_app();
+            FunctionSymbol* fn = app->func();
+            if (!fn->is_uninterpreted() || fn->is_constructor() || fn->is_selector() || fn->is_model_value()) {
+                continue;
+            }
+            std::vector<Term*> avals;
+            avals.reserve(app->num_args());
+            bool ok_args = true;
+            for (CCTerm* a : app->args()) {
+                Term* av = mb.class_value_of(a->rep());
+                if (!av) { ok_args = false; break; }
+                avals.push_back(av);
+            }
+            Term* rval = mb.class_value_of(t->rep());
+            if (!ok_args || !rval) continue;
+            auto& samples = all_fn_samples[fn];
+            for (const auto& prev : samples) {
+                if (prev.args.size() != avals.size()) continue;
+                bool eq_args = true;
+                for (size_t i = 0; i < avals.size(); ++i) {
+                    if (!same_mb_value(prev.args[i], avals[i])) { eq_args = false; break; }
+                }
+                if (eq_args) {
+                    if (prev.ret_rep != t->rep() && !same_mb_value(prev.ret, rval)) {
+                        return false;
+                    }
+                    // Even if values match, if CC explicitly marks them disequal, reject!
+                    if (cc_.are_disequal(prev.ret_rep, t->rep())) {
+                        return false;
+                    }
+                }
+            }
+            samples.push_back({std::move(avals), rval, t->rep()});
+        }
+    }
+
+    // Helper: extract concrete value Term* (in th_) for a CCTerm* in the exact `mb` model
     auto concrete_val_term = [&](CCTerm* ct, Sort* rs) -> Term* {
         rs = rs->real_sort();
         if (rs->is_bool_sort()) {
-            if (cc_.true_cc() && ct->rep() == cc_.true_cc()->rep()) return th_.true_term();
-            if (cc_.false_cc() && ct->rep() == cc_.false_cc()->rep()) return th_.false_term();
-            for (CCTerm* m : ct->rep()->members) {
-                Term* ft = m->flat_term();
-                if (ft == th_.true_term()) return th_.true_term();
-                if (ft == th_.false_term()) return th_.false_term();
-                auto it = bool_vals.find(ft);
-                if (it != bool_vals.end()) return it->second ? th_.true_term() : th_.false_term();
-            }
-            return th_.false_term();
+            Term* mv = mb.class_value_of(ct->rep());
+            if (mv == th_.true_term() || mv == th_.false_term()) return mv;
+            return nullptr;
         }
         if (rs->is_int_sort() || rs->is_real_sort()) {
-            for (CCTerm* m : ct->rep()->members) {
-                if (m->flat_term()->is_constant()) {
-                    const Rational& rv = m->flat_term()->as_const()->rational();
-                    if (rv > max_num) max_num = rv;
-                    return m->flat_term();
-                }
-            }
-            if (linar_.has_var(ct->flat_term())) {
-                Rational mv = linar_.get_model_value(ct->flat_term());
-                if (!rs->is_int_sort() || mv.is_integral()) {
-                    if (mv > max_num) max_num = mv;
-                    return th_.constant(mv, rs);
-                }
-            }
-            return nullptr;
+            Term* mv = mb.class_value_of(ct->rep());
+            if (!mv || !mv->is_constant()) return nullptr;
+            const Rational& rv = mv->as_const()->rational();
+            if (rs->is_int_sort() && !rv.is_integral()) return nullptr;
+            if (rv > max_num) max_num = rv;
+            return mv;
         }
         if (is_uninterp_sort(rs)) {
             auto it = u_rep_to_idx.find(rs);
@@ -2777,13 +2839,15 @@ bool QuantifierTheory::try_mbqi(bool& out_added_inst) {
         if (cc_t) {
             cv = concrete_val_term(cc_t, rs);
         } else if (rs->is_int_sort() || rs->is_real_sort()) {
-            Rational mv = linar_.has_var(ct_term) ? linar_.get_model_value(ct_term) : Rational::zero();
-            if (rs->is_int_sort() && !mv.is_integral()) return false;
-            if (mv > max_num) max_num = mv;
-            cv = th_.constant(mv, rs);
+            Term* mv = mb.evaluate(ct_term);
+            if (!mv || !mv->is_constant()) return false;
+            const Rational& rv = mv->as_const()->rational();
+            if (rs->is_int_sort() && !rv.is_integral()) return false;
+            if (rv > max_num) max_num = rv;
+            cv = mv;
         } else if (rs->is_bool_sort()) {
-            auto it = bool_vals.find(ct_term);
-            cv = (it != bool_vals.end() && it->second) ? th_.true_term() : th_.false_term();
+            Term* mv = mb.evaluate(ct_term);
+            cv = (mv == th_.true_term()) ? th_.true_term() : th_.false_term();
         } else if (is_uninterp_sort(rs)) {
             FunctionSymbol* uf = th_.get_or_create_instantiated_fun(
                 u_elem_names[rs][0], {}, {}, rs, FunctionSymbol::INTERNAL);
@@ -2824,6 +2888,7 @@ bool QuantifierTheory::try_mbqi(bool& out_added_inst) {
         Term* default_val;
     };
     std::unordered_map<FunctionSymbol*, FnTemplate> fn_templates;
+    std::unordered_map<FunctionSymbol*, Term*> cand_fun_defaults;
     for (FunctionSymbol* fn : target_fns) {
         Sort* rs = fn->return_sort()->real_sort();
         std::vector<FnPoint> pts;
@@ -2865,16 +2930,23 @@ bool QuantifierTheory::try_mbqi(bool& out_added_inst) {
         if (rs->is_int_sort()) {
             max_num = max_num.ceil().add(Rational::one());
             def_v = th_.numeral(max_num.numerator(), rs);
+            cand_fun_defaults[fn] = def_v;
         } else if (rs->is_real_sort()) {
             max_num = max_num.add(Rational::one());
             def_v = th_.constant(max_num, rs);
+            cand_fun_defaults[fn] = def_v;
         } else if (rs->is_bool_sort()) {
             // Smart default for Bool predicates: if all ground samples are true (and none false), default true!
             def_v = (bool_false == 0 && bool_true > 0) ? th_.true_term() : th_.false_term();
+            cand_fun_defaults[fn] = def_v;
         } else if (is_uninterp_sort(rs)) {
-            FunctionSymbol* uf = th_.get_or_create_instantiated_fun(
-                u_elem_names[rs][0], {}, {}, rs, FunctionSymbol::INTERNAL);
-            def_v = th_.term(uf);
+            if (!pts.empty()) {
+                def_v = pts.back().val;
+            } else {
+                FunctionSymbol* uf = th_.get_or_create_instantiated_fun(
+                    u_elem_names[rs][0], {}, {}, rs, FunctionSymbol::INTERNAL);
+                def_v = th_.term(uf);
+            }
         }
         if (!def_v) return false;
         fn_templates[fn] = {std::move(pts), def_v};
@@ -2985,11 +3057,17 @@ bool QuantifierTheory::try_mbqi(bool& out_added_inst) {
         }
 
         Term* closed = substitute_term(th_, inst_body, sm);
-        SMTLIB2Parser parser(checker, opts, std::cerr);
-        Term* parsed = parser.parse_term_from_string(print_term::format_term(closed, false));
-        checker.assert_term(checker.theory().mk_not(parsed));
-
-        LBool res = checker.check_sat();
+        LBool res = LBool::UNKNOWN;
+        try {
+            std::ostringstream dummy_err;
+            SMTLIB2Parser parser(checker, opts, dummy_err);
+            Term* parsed = parser.parse_term_from_string(print_term::format_term(closed, false));
+            if (!parsed) return false;
+            checker.assert_term(checker.theory().mk_not(parsed));
+            res = checker.check_sat();
+        } catch (...) {
+            return false;
+        }
         if (res == LBool::UNSAT) {
             continue;
         }
@@ -3062,6 +3140,9 @@ bool QuantifierTheory::try_mbqi(bool& out_added_inst) {
             }
         }
         return false;
+    }
+    if (all_unsat) {
+        mbqi_fun_defaults_ = std::move(cand_fun_defaults);
     }
     return all_unsat;
 }

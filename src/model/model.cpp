@@ -1167,7 +1167,7 @@ Term* ModelBuilder::get_class_value(CCTerm* rep) {
                     class_vals_[rep] = v;
                     return v;
                 }
-            } else if (linar_.has_var(m->flat_term())) {
+            } else if (linar_.has_var(m->flat_term()) || nl_terms_.count(m->flat_term()) > 0) {
                 Rational r = linar_.get_model_value(m->flat_term());
                 used.insert(r);
                 Term* v = normalize_constant(th_, th_.constant(r, rs));
@@ -1342,7 +1342,7 @@ void ModelBuilder::build() {
                     sync_to_real_members(rep, v);
                     break;
                 }
-            } else if (linar_.has_var(m->flat_term())) {
+            } else if (linar_.has_var(m->flat_term()) || nl_terms_.count(m->flat_term()) > 0) {
                 Term* v = get_class_value(rep);
                 sync_to_real_members(rep, v);
                 break;
@@ -1595,11 +1595,16 @@ void ModelBuilder::build() {
                 fun_defaults_[fn] = get_default_value(fn->return_sort());
             }
         } else {
-            auto it = fun_tables_.find(fn);
-            if (it != fun_tables_.end() && !it->second.empty()) {
-                fun_defaults_[fn] = it->second.back().ret;
+            if (auto oit = fun_default_overrides_.find(fn);
+                oit != fun_default_overrides_.end() && oit->second) {
+                fun_defaults_[fn] = oit->second;
             } else {
-                fun_defaults_[fn] = get_default_value(fn->return_sort());
+                auto it = fun_tables_.find(fn);
+                if (it != fun_tables_.end() && !it->second.empty()) {
+                    fun_defaults_[fn] = it->second.back().ret;
+                } else {
+                    fun_defaults_[fn] = get_default_value(fn->return_sort());
+                }
             }
         }
     }

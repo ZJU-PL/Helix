@@ -178,7 +178,8 @@ std::vector<Poly> sturm_sequence(const Poly& p_sf) {
     seq.push_back(p0);
     if (poly_deg(p0) <= 0) return seq;
     seq.push_back(poly_primitive_pos(poly_deriv(p0)));
-    while (poly_deg(seq.back()) > 0 && seq.size() < 24) {
+    while (poly_deg(seq.back()) > 0) {
+        if (seq.size() >= 24) return {};
         Poly q, rem;
         poly_div_rem(seq[seq.size() - 2], seq.back(), q, rem);
         if (rem.empty()) break;
@@ -1554,7 +1555,7 @@ bool NonlinearSolve::run_candidate_icp(int& budget, Clause*& out_conflict) {
             } else {
                 Rational o, s;
                 LinVar* lv = linar_.find_existing_affine_var(SMTAffineTerm::from_term(st), o, s);
-                if (!lv) return false;
+                if (!lv || lv->is_slack) return false;
                 // st = o + s * lv
                 if (!o.is_zero()) acc = mpoly_add_scaled(acc, sc, mpoly_const(o));
                 if (!s.is_zero()) acc = mpoly_add_scaled(acc, sc.mul(s), mpoly_var(lv->id));
@@ -1699,6 +1700,7 @@ bool NonlinearSolve::run_candidate_icp(int& budget, Clause*& out_conflict) {
                     if (it != tpoly.end()) {
                         vp = mpoly_add_scaled(vp, coeff, it->second);
                         is_interesting = true;
+                        if (vp.size() > 64) { ok = false; break; }
                         continue;
                     }
                 }
@@ -1706,6 +1708,8 @@ bool NonlinearSolve::run_candidate_icp(int& budget, Clause*& out_conflict) {
                 if (vp.size() > 64) { ok = false; break; }
             }
             if (!ok) continue;
+        } else {
+            continue;
         }
         if (!is_interesting && (!v->is_slack || v->def.size() < 2)) continue;
 
@@ -1822,8 +1826,9 @@ bool NonlinearSolve::check_modular_unsat(int& budget, Clause*& out_conflict) {
             } else {
                 Rational o, s;
                 LinVar* lv = linar_.find_existing_affine_var(SMTAffineTerm::from_term(st), o, s);
-                if (!lv) return false;
-                acc = mpoly_add_scaled(acc, sc, mpoly_var(lv->id));
+                if (!lv || lv->is_slack || !lv->is_int) return false;
+                if (!o.is_zero()) acc = mpoly_add_scaled(acc, sc, mpoly_const(o));
+                if (!s.is_zero()) acc = mpoly_add_scaled(acc, sc.mul(s), mpoly_var(lv->id));
             }
         }
         out = std::move(acc);
@@ -1853,7 +1858,7 @@ bool NonlinearSolve::check_modular_unsat(int& budget, Clause*& out_conflict) {
             } else {
                 Rational mo, ms;
                 LinVar* mv = linar_.find_existing_affine_var(SMTAffineTerm::from_term(p.prod), mo, ms);
-                bool is_self = (mv && it->second.size() == 1 &&
+                bool is_self = (mv && mo.is_zero() && ms.is_one() && it->second.size() == 1 &&
                                 it->second.begin()->first.vars.size() == 1 &&
                                 it->second.begin()->first.vars[0].first == mv->id &&
                                 it->second.begin()->first.vars[0].second == 1 &&

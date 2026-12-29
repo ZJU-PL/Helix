@@ -2703,6 +2703,41 @@ bool eval_numeric_constant_term(const Term* t, Rational& out, const ConstVarEnv*
         if (n == smtlib::TO_REAL && a->num_params() == 1) {
             return eval_numeric_constant_term(a->param(0), out, env);
         }
+        if (n == smtlib::ABS && a->num_params() == 1 && !a->function()->is_uninterpreted()) {
+            Rational v;
+            if (!eval_numeric_constant_term(a->param(0), v, env)) return false;
+            out = v.abs();
+            return true;
+        }
+        if (n == smtlib::TO_INT && a->num_params() == 1 && !a->function()->is_uninterpreted()) {
+            Rational v;
+            if (!eval_numeric_constant_term(a->param(0), v, env)) return false;
+            out = v.floor();
+            return true;
+        }
+        if (n == smtlib::DIV && a->num_params() >= 2 && !a->function()->is_uninterpreted()) {
+            Rational acc;
+            if (!eval_numeric_constant_term(a->param(0), acc, env) || !acc.is_integral()) return false;
+            BigInt q = acc.numerator();
+            for (uint32_t i = 1; i < a->num_params(); ++i) {
+                Rational d;
+                if (!eval_numeric_constant_term(a->param(i), d, env) || !d.is_integral() || d.is_zero()) {
+                    return false;
+                }
+                q = BigInt::smt_div(q, d.numerator());
+            }
+            out = Rational::value_of(q, BigInt(1));
+            return true;
+        }
+        if (n == smtlib::MOD && a->num_params() == 2 && !a->function()->is_uninterpreted()) {
+            Rational l, r;
+            if (!eval_numeric_constant_term(a->param(0), l, env) || !l.is_integral() ||
+                !eval_numeric_constant_term(a->param(1), r, env) || !r.is_integral() || r.is_zero()) {
+                return false;
+            }
+            out = Rational::value_of(BigInt::smt_mod(l.numerator(), r.numerator()), BigInt(1));
+            return true;
+        }
     }
     return false;
 }

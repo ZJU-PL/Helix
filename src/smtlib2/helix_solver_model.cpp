@@ -24,6 +24,9 @@ void HelixSolver::ensure_model_built() {
     if (!core_elim_defs_.empty()) {
         model_->set_elim_defs(core_elim_defs_);
     }
+    if (quant_ && quant_->is_mbqi_verified() && !quant_->mbqi_fun_defaults().empty()) {
+        model_->set_fun_default_overrides(quant_->mbqi_fun_defaults());
+    }
     model_->build();
     model_valid_ = true;
 }

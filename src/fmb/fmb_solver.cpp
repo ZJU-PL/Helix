@@ -1373,7 +1373,10 @@ FmbSolver::TupleOutcome FmbSolver::try_domain_tuple(Theory& th,
         std::vector<uint32_t> rep_span(nreps);
         for (size_t i = 0; i < nreps; ++i) rep_span[i] = rep_hi[i] - rep_lo[i];
         const uint64_t ninst = checked_product(rep_span, cfg_.max_ground_clauses);
-        if (ninst > kEagerClauseThresh || emitted + ninst > cfg_.max_ground_clauses) {
+        if (nreps == 0 && emitted > cfg_.max_ground_clauses + 65536ULL) {
+            return TupleOutcome::AbortedOrCapped;
+        }
+        if (nreps > 0 && (ninst > kEagerClauseThresh || emitted + ninst > cfg_.max_ground_clauses)) {
             // Defer heavy clause for CEGAR function-guided lazy grounding!
             DeferredClause dc;
             dc.active_lits = std::move(active_lits);
@@ -1418,6 +1421,7 @@ FmbSolver::TupleOutcome FmbSolver::try_domain_tuple(Theory& th,
                         }
                     }
                 }
+                if (pick == UINT32_MAX) return TupleOutcome::AbortedOrCapped;
                 placed[pick] = 1;
                 rep_depth[pick] = static_cast<uint32_t>(step);
                 dc.dfs_order.push_back(pick);

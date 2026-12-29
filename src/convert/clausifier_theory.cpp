@@ -350,6 +350,12 @@ Term* Clausifier::lift_term_ites_and_aux(Term* t, const SourceAnnotation* source
             if (a->is_constant()) {
                 return th_.constant(a->as_const()->rational().abs(), a->sort());
             }
+            if (!engine_.is_proof_generation_enabled()) {
+                SMTAffineTerm aa = SMTAffineTerm::from_term(a);
+                if (aa.is_constant()) {
+                    return th_.constant(aa.constant().abs(), a->sort());
+                }
+            }
             Term* zero = th_.constant(Rational::zero(), a->sort());
             Sort* s2[2] = {a->sort(), a->sort()};
             Term* ge0 = th_.term(th_.get_function(smtlib::GEQ, s2), a, zero);
@@ -371,6 +377,9 @@ Term* Clausifier::lift_term_ites_and_aux(Term* t, const SourceAnnotation* source
                 return r->as_app()->param(0);
             }
             SMTAffineTerm ra = SMTAffineTerm::from_term(r);
+            if (ra.is_constant()) {
+                return th_.numeral(ra.constant().floor().numerator(), th_.int_sort());
+            }
             if (ra.is_integral()) {
                 bool all_int_vars = true;
                 for (const auto& e : ra.summands()) {

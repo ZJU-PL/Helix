@@ -338,7 +338,9 @@ struct CandidateIcp::Impl {
     void record_conflict(uint32_t node_a, uint32_t node_b, int32_t extra_origin = -1) {
         if (conflict) return;
         conflict = true;
-        collect_origins_from({node_a, node_b}, extra_origin, conflict_origins, cfg.max_conflict_origins);
+        if (!collect_origins_from({node_a, node_b}, extra_origin, conflict_origins, cfg.max_conflict_origins)) {
+            conflict_origins.clear();
+        }
     }
 
     void sync_lp_var_interval(uint32_t vid) {

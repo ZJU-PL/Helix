@@ -2290,6 +2290,40 @@ static void test_qsat_solver() {
         CHECK(nout.find("define-fun g") != std::string::npos);
     }
 
+    // Regression (smtfuzz R7 LIA s1127676): EfSolver::eval_with_map must handle abs/div/mod/to_int/is_int/BV
+    {
+        const std::string ef_abs_lia = R"(
+            (set-logic LIA)
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (declare-const v1 Bool) (declare-const v2 Bool) (declare-const v3 Bool)
+            (declare-const v5 Bool) (declare-const v8 Bool) (declare-const v16 Bool)
+            (declare-const i0 Int) (declare-const i6 Int)
+            (assert v1) (assert v2) (assert v3)
+            (assert (not (forall ((q5 Bool) (q6 Int) (q7 Bool))
+              (=> (xor (< 61 61) v2 v1 v5 v3) (> q6 911)))))
+            (assert (= v5 (= (+ 264 35 3 58) 264) (= 3 221) v16
+              (distinct (+ 51 i0 35 (+ 3 i6 51 35)) (+ 3 (abs 51) (abs 51)))
+              (> i0 58) (distinct (+ 51 58) i6 (+ 3 i6 51 35) 911 51)))
+            (assert (forall ((q9 Int) (q10 Bool) (q11 Bool)) (=> (not v8) (<= q9 3))))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(ef_abs_lia, {{":ef-solver", "on"}})) == "sat");
+
+        const std::string ef_divmod_lia = R"(
+            (set-logic LIA)
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (declare-const x Int)
+            (assert (= (abs (- x 7)) 2))
+            (assert (= (div x 3) 3))
+            (assert (= (mod x 3) 0))
+            (assert (forall ((y Int)) (or (< y 0) (>= (+ x y) 9))))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(ef_divmod_lia, {{":ef-solver", "on"}})) == "sat");
+    }
+
     std::cout << "[PASS] test_qsat_solver\n";
     ++g_passed;
 }

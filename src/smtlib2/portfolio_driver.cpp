@@ -894,7 +894,7 @@ int PortfolioDriver::run_script(const std::string& content, const std::string& f
                     probe_aborted = true;
                     return true;
                 }
-                probe_ms = std::min(probe_ms, (probe_total_ms - elapsed_ms) / 3ULL);
+                probe_ms = std::min<uint64_t>(probe_ms, (probe_total_ms - elapsed_ms) / 3);
                 if (probe_ms < 30ULL) {
                     probe_aborted = true;
                     return true;

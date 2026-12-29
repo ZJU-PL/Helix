@@ -1038,6 +1038,47 @@ static void test_fmb_timeout_prompt_abort() {
     ++g_passed;
 }
 
+static void test_fmb_ground_clause_at_clause_cap_no_crash() {
+    // Regression from smtfuzz (UF s312416 / s315226): when `emitted` reaches `max_ground_clauses`,
+    // a subsequent ground clause (`nreps == 0`) must NOT enter the CEGAR `DeferredClause` path
+    // (where `dc.check_at_depth.resize(0)` caused a null dereference on `dc.check_at_depth[0]`).
+    Theory th;
+    th.set_logic(Logics::value_of("UF"));
+    th.declare_sort("S0", 0);
+    Sort* S0 = th.get_sort("S0");
+    FunctionSymbol* p = th.declare_fun("P", std::array<Sort*, 1>{S0}, th.bool_sort());
+    FunctionSymbol* q = th.declare_fun("Q", std::array<Sort*, 2>{S0, S0}, th.bool_sort());
+    FunctionSymbol* c0 = th.declare_fun("c0", {}, S0);
+    FunctionSymbol* c1 = th.declare_fun("c1", {}, S0);
+    FunctionSymbol* b0 = th.declare_fun("b0", {}, th.bool_sort());
+    FunctionSymbol* b1 = th.declare_fun("b1", {}, th.bool_sort());
+    FunctionSymbol* b2 = th.declare_fun("b2", {}, th.bool_sort());
+    TermVariable* x = th.create_fresh_term_variable("x", S0);
+    TermVariable* y = th.create_fresh_term_variable("y", S0);
+
+    std::vector<Term*> asserts{
+        th.mk_not(th.mk_eq(th.term(c0), th.term(c1))),
+        th.forall(std::array<TermVariable*, 2>{x, y},
+                  th.mk_or(th.term(q, x, y), th.term(p, x))),
+        th.mk_or(th.term(b0), th.term(b1)),
+        th.mk_or(th.mk_not(th.term(b0)), th.term(b2)),
+        th.term(b2),
+    };
+
+    fmb::FmbConfig cfg;
+    cfg.max_ground_clauses = 1; // Force `emitted >= max_ground_clauses` before trailing ground clauses!
+    fmb::FmbSolver solver(cfg);
+    LBool res = solver.solve(th, asserts, nullptr);
+    CHECK(res == LBool::SAT || res == LBool::UNKNOWN);
+    if (res == LBool::SAT) {
+        std::string err;
+        CHECK(solver.check_assertions(th, asserts, err));
+    }
+
+    std::cout << "[PASS] test_fmb_ground_clause_at_clause_cap_no_crash\n";
+    ++g_passed;
+}
+
 int run_fmb_tests() {
     g_passed = 0;
     test_fmb_sort_inference_and_monotonicity();
@@ -1055,6 +1096,7 @@ int run_fmb_tests() {
     test_fmb_small_ufbv_and_ops_model_check();
     test_fmb_function_def_elimination_and_soundness();
     test_fmb_timeout_prompt_abort();
+    test_fmb_ground_clause_at_clause_cap_no_crash();
     std::cout << "All " << g_passed << " fmb unit tests passed!\n";
     return 0;
 }

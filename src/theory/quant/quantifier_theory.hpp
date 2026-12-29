@@ -108,6 +108,9 @@ public:
 
     bool has_active_quantifiers() const noexcept;
     bool is_mbqi_verified() const noexcept { return mbqi_verified_; }
+    const std::unordered_map<FunctionSymbol*, Term*>& mbqi_fun_defaults() const noexcept {
+        return mbqi_fun_defaults_;
+    }
     bool is_verified() const noexcept { return mbqi_verified_ || is_sygus_inst_verified(); }
 
 private:
@@ -266,6 +269,7 @@ private:
     uint64_t mbqi_verified_epoch_ = UINT64_MAX;
     uint32_t mbqi_rounds_ = 0;
     uint32_t mbqi_cegar_total_ = 0;
+    std::unordered_map<FunctionSymbol*, Term*> mbqi_fun_defaults_;
     bool rl_order_ = false;
     bool enum_inst_ = false;
     uint32_t enum_inst_rounds_ = 0;

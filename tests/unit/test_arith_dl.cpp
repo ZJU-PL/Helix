@@ -919,6 +919,37 @@ static void test_let_const_logic_validation_and_deep_define_fun() {
     CHECK(r_rej.find("unknown") != std::string::npos);
     CHECK(r_rej.find("\nsat") == std::string::npos && r_rej != "sat");
 
+    // Regression (smtfuzz UFLIA/LIA): ground constant (abs ...), (div ...), (mod ...), (to_int ...)
+    // inside `*` must be recognized as linear constants in linear logics.
+    const std::string linear_const_abs_mul = R"(
+        (set-logic UFLIA)
+        (declare-fun x () Int)
+        (assert (= (* 2 (abs (- 3)) (div 10 3) (mod 11 4) x) 54))
+        (assert (= x 1))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(linear_const_abs_mul,
+                        {{":produce-models", "true"}, {":model-check-mode", "true"}})) == "sat");
+
+    const std::string linear_const_abs_mul_unsat = R"(
+        (set-logic LIA)
+        (declare-fun x () Int)
+        (assert (= (* 54 (abs 54) (abs (- 1)) x) 5832))
+        (assert (not (= x 2)))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(linear_const_abs_mul_unsat,
+                        {{":produce-proofs", "true"}, {":proof-check-mode", "true"}})) == "unsat");
+
+    const std::string linear_const_to_int_mul = R"(
+        (set-logic AUFLIRA)
+        (declare-fun x () Int)
+        (assert (= (* (to_int 2.9) (abs (+ 1 2)) x) 12))
+        (assert (not (= x 2)))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(linear_const_to_int_mul)) == "unsat");
+
     // Regression (SMT-LIB QF_UFLRA cpachecker-induction-svcomp14):
     // Deep define-fun chains must expand iteratively without stack overflow.
     std::string deep = "(set-logic QF_UFLRA)\n(declare-fun x () Real)\n";
@@ -1137,6 +1168,55 @@ static void test_nl_patching_and_candidate_icp() {
         (check-sat)
         (pop 1)
     )", cdclt_opts)) == "unsat\nsat");
+
+    // 7. Regression (smtfuzz UFNIA s418159): slack variable with >16 nonlinear summands
+    //    must never fall through in run_candidate_icp with empty polynomial (0 <= -1).
+    {
+        auto timed_opts = cdclt_opts;
+        timed_opts.emplace_back(":timeout", "800");
+        const std::string res = trim(run_smt2(R"(
+            (set-logic UFNIA)
+            (declare-const i0 Int) (declare-const i4 Int) (declare-const i5 Int)
+            (declare-const i6 Int) (declare-const i8 Int) (declare-const i9 Int)
+            (declare-const i10 Int)
+            (assert (> (* (* 84 (abs i5))
+                          (* i10 (+ i8 i0 (* i5 5) (* i5 5) (+ i10 94 i6 5 i9)) i4)
+                          i6 (- (+ i10 94 i6 5 i9)) (abs i5)) 40))
+            (assert (>= (* i10 (+ i8 i0 (* i5 5) (* i5 5) (+ i10 94 i6 5 i9)) i4) (* i5 5)))
+            (check-sat)
+        )", timed_opts));
+        CHECK(res != "unsat");
+    }
+    // Same scenario with an explicit pinned witness (must be sat, verified by model check).
+    {
+        const std::string res = trim(run_smt2(R"(
+            (set-logic UFNIA)
+            (declare-const i0 Int) (declare-const i4 Int) (declare-const i5 Int)
+            (declare-const i6 Int) (declare-const i8 Int) (declare-const i9 Int)
+            (declare-const i10 Int)
+            (assert (= i0 86)) (assert (= i4 (- 2))) (assert (= i5 1))
+            (assert (= i6 1)) (assert (= i8 (- 1))) (assert (= i9 0)) (assert (= i10 (- 110)))
+            (assert (> (* (* 84 (abs i5))
+                          (* i10 (+ i8 i0 (* i5 5) (* i5 5) (+ i10 94 i6 5 i9)) i4)
+                          i6 (- (+ i10 94 i6 5 i9)) (abs i5)) 40))
+            (assert (>= (* i10 (+ i8 i0 (* i5 5) (* i5 5) (+ i10 94 i6 5 i9)) i4) (* i5 5)))
+            (check-sat)
+        )", cdclt_opts));
+        CHECK(res == "sat");
+    }
+    // 8. Standalone CandidateIcp: when conflict origins exceed max_conflict_origins,
+    //    conflict_origins() must be cleared rather than truncated to an unsound subset.
+    {
+        using namespace helix::nl_icp;
+        IcpConfig cfg;
+        cfg.max_conflict_origins = 1;
+        CandidateIcp icp(cfg);
+        uint32_t x = icp.add_var(true);
+        CHECK(icp.set_initial_lower(x, Rational::value_of(5, 1), false, 10));
+        CHECK(!icp.set_initial_upper(x, Rational::value_of(2, 1), false, 20));
+        CHECK(icp.has_conflict());
+        CHECK(icp.conflict_origins().empty());
+    }
 
     std::cout << "[PASS] test_nl_patching_and_candidate_icp\n";
     ++g_passed;

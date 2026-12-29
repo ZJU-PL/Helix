@@ -763,11 +763,7 @@ LBool hook_run_fo_unsat_fallback(Theory& th,
     fo::FoConfig fcfg;
     fcfg.max_given_clauses = max_given_clauses;
     fcfg.max_generated_clauses = max_generated_clauses;
-    if constexpr (requires { fcfg.enable_inproc_induct = false; }) {
-        fcfg.enable_inproc_induct = enable_inproc_induct;
-    } else {
-        (void)enable_inproc_induct;
-    }
+    fcfg.enable_inproc_induct = enable_inproc_induct;
     fo::FoSolver fo_solver(fcfg);
     return fo_solver.solve(th, assertions, enable_sine, timeout);
 }

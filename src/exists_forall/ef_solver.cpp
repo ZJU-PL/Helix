@@ -2,6 +2,7 @@
 #include "logic/print_term.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
+#include "model/model.hpp"
 #include "smtlib2/helix_solver.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
 
@@ -40,6 +41,14 @@ bool has_unsupported_construct(Term* root) {
             const FunctionSymbol* fn = app->function();
             if (fn->is_constructor() || fn->is_selector() || fn->is_tester()) return true;
             if (app->num_params() > 0 && fn->is_uninterpreted()) return true;
+            std::string_view fnm = fn->name();
+            if ((fnm == smtlib::DIV || fnm == smtlib::MOD || fnm == smtlib::DIVIDE) &&
+                app->num_params() >= 2) {
+                for (size_t i = 1; i < app->num_params(); ++i) {
+                    SMTAffineTerm da = SMTAffineTerm::from_term(app->param(i));
+                    if (!da.is_constant() || da.constant().is_zero()) return true;
+                }
+            }
             for (Term* p : app->parameters()) stk.push_back(p);
         }
     }
@@ -126,120 +135,215 @@ Term* subst_ground_map(Theory& th,
     return rec(rec, root);
 }
 
-// Lightweight evaluator over ground terms backed by a constant map (for MBP).
-Term* eval_with_map(Theory& th,
-                    Term* raw,
-                    const std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>& val_map) {
+// Lightweight memoized evaluator over ground terms backed by a constant map (for MBP & model check).
+Term* eval_with_map_impl(Theory& th,
+                         Term* raw,
+                         const std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>& val_map,
+                         std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>& memo) {
     Term* t = strip_ann(raw);
     if (!t) return th.false_term();
     if (t == th.true_term() || t == th.false_term()) return t;
     if (t->is_constant()) return t;
     if (auto it = val_map.find(t); it != val_map.end()) return it->second;
-    if (t->is_let()) return eval_with_map(th, formula_unlet(t), val_map);
-    if (t->is_application()) {
+    if (auto mit = memo.find(t); mit != memo.end()) return mit->second;
+
+    auto eval = [&](Term* c) -> Term* { return eval_with_map_impl(th, c, val_map, memo); };
+    Term* res = nullptr;
+
+    if (t->is_let()) {
+        res = eval(formula_unlet(t));
+    } else if (t->is_application()) {
         auto* app = t->as_app();
         std::string_view nm = app->function()->name();
         auto ps = app->parameters();
         if (nm == smtlib::NOT && ps.size() == 1) {
-            return eval_with_map(th, ps[0], val_map) == th.true_term() ? th.false_term() : th.true_term();
-        }
-        if (nm == smtlib::AND) {
-            for (Term* p : ps) if (eval_with_map(th, p, val_map) == th.false_term()) return th.false_term();
-            return th.true_term();
-        }
-        if (nm == smtlib::OR) {
-            for (Term* p : ps) if (eval_with_map(th, p, val_map) == th.true_term()) return th.true_term();
-            return th.false_term();
-        }
-        if (nm == smtlib::IMPLIES && ps.size() >= 2) {
-            for (size_t i = 0; i + 1 < ps.size(); ++i) {
-                if (eval_with_map(th, ps[i], val_map) == th.false_term()) return th.true_term();
+            res = eval(ps[0]) == th.true_term() ? th.false_term() : th.true_term();
+        } else if (nm == smtlib::AND) {
+            res = th.true_term();
+            for (Term* p : ps) {
+                if (eval(p) == th.false_term()) { res = th.false_term(); break; }
             }
-            return eval_with_map(th, ps.back(), val_map);
-        }
-        if (nm == smtlib::XOR) {
+        } else if (nm == smtlib::OR) {
+            res = th.false_term();
+            for (Term* p : ps) {
+                if (eval(p) == th.true_term()) { res = th.true_term(); break; }
+            }
+        } else if (nm == smtlib::IMPLIES && ps.size() >= 2) {
+            bool prem_false = false;
+            for (size_t i = 0; i + 1 < ps.size(); ++i) {
+                if (eval(ps[i]) == th.false_term()) { prem_false = true; break; }
+            }
+            res = prem_false ? static_cast<Term*>(th.true_term()) : eval(ps.back());
+        } else if (nm == smtlib::XOR) {
             bool r = false;
-            for (Term* p : ps) if (eval_with_map(th, p, val_map) == th.true_term()) r = !r;
-            return r ? th.true_term() : th.false_term();
-        }
-        if (nm == smtlib::ITE && ps.size() == 3) {
-            return eval_with_map(th, ps[0], val_map) == th.true_term()
-                ? eval_with_map(th, ps[1], val_map)
-                : eval_with_map(th, ps[2], val_map);
-        }
-        if (t->sort()->is_numeric_sort()) {
+            for (Term* p : ps) if (eval(p) == th.true_term()) r = !r;
+            res = r ? th.true_term() : th.false_term();
+        } else if (nm == smtlib::ITE && ps.size() == 3) {
+            res = eval(ps[0]) == th.true_term() ? eval(ps[1]) : eval(ps[2]);
+        } else if (nm == smtlib::IS_INT && ps.size() == 1) {
+            Term* v = eval(ps[0]);
+            res = (v && v->is_constant() && v->as_const()->rational().is_integral())
+                ? th.true_term() : th.false_term();
+        } else if (t->sort()->is_numeric_sort()) {
             if (nm == smtlib::PLUS) {
                 Rational acc = Rational::zero();
                 for (Term* p : ps) {
-                    Term* v = eval_with_map(th, p, val_map);
-                    if (v->is_constant()) acc = acc.add(v->as_const()->rational());
+                    Term* v = eval(p);
+                    if (v && v->is_constant()) acc = acc.add(v->as_const()->rational());
                 }
-                return th.constant(acc, t->sort());
-            }
-            if (nm == smtlib::MINUS) {
-                if (ps.size() == 1) {
-                    Term* v = eval_with_map(th, ps[0], val_map);
-                    return th.constant(v->as_const()->rational().negate(), t->sort());
+                res = th.constant(acc, t->sort());
+            } else if (nm == smtlib::MINUS && !ps.empty()) {
+                Term* v0 = eval(ps[0]);
+                if (v0 && v0->is_constant()) {
+                    if (ps.size() == 1) {
+                        res = th.constant(v0->as_const()->rational().negate(), t->sort());
+                    } else {
+                        Rational acc = v0->as_const()->rational();
+                        for (size_t i = 1; i < ps.size(); ++i) {
+                            Term* vi = eval(ps[i]);
+                            if (vi && vi->is_constant()) acc = acc.sub(vi->as_const()->rational());
+                        }
+                        res = th.constant(acc, t->sort());
+                    }
                 }
-                Rational acc = eval_with_map(th, ps[0], val_map)->as_const()->rational();
-                for (size_t i = 1; i < ps.size(); ++i) {
-                    acc = acc.sub(eval_with_map(th, ps[i], val_map)->as_const()->rational());
-                }
-                return th.constant(acc, t->sort());
-            }
-            if (nm == smtlib::MUL) {
+            } else if (nm == smtlib::MUL) {
                 Rational acc = Rational::one();
                 for (Term* p : ps) {
-                    Term* v = eval_with_map(th, p, val_map);
-                    if (v->is_constant()) acc = acc.mul(v->as_const()->rational());
+                    Term* v = eval(p);
+                    if (v && v->is_constant()) acc = acc.mul(v->as_const()->rational());
                 }
-                return th.constant(acc, t->sort());
-            }
-            if (nm == smtlib::TO_REAL && ps.size() == 1) {
-                return th.constant(eval_with_map(th, ps[0], val_map)->as_const()->rational(), th.real_sort());
+                res = th.constant(acc, t->sort());
+            } else if (nm == smtlib::ABS && ps.size() == 1) {
+                Term* v = eval(ps[0]);
+                if (v && v->is_constant()) {
+                    res = th.constant(v->as_const()->rational().abs(), t->sort());
+                }
+            } else if (nm == smtlib::TO_REAL && ps.size() == 1) {
+                Term* v = eval(ps[0]);
+                if (v && v->is_constant()) {
+                    res = th.constant(v->as_const()->rational(), th.real_sort());
+                }
+            } else if (nm == smtlib::TO_INT && ps.size() == 1) {
+                Term* v = eval(ps[0]);
+                if (v && v->is_constant()) {
+                    res = th.numeral(v->as_const()->rational().floor().numerator(), th.int_sort());
+                }
+            } else if (nm == smtlib::DIV && ps.size() >= 2) {
+                Term* v0 = eval(ps[0]);
+                if (v0 && v0->is_constant() && v0->as_const()->rational().is_integral()) {
+                    BigInt acc = v0->as_const()->rational().numerator();
+                    bool ok = true;
+                    for (size_t i = 1; i < ps.size(); ++i) {
+                        Term* vi = eval(ps[i]);
+                        if (!vi || !vi->is_constant() || !vi->as_const()->rational().is_integral() ||
+                            vi->as_const()->rational().is_zero()) {
+                            ok = false; break;
+                        }
+                        acc = BigInt::smt_div(acc, vi->as_const()->rational().numerator());
+                    }
+                    if (ok) res = th.numeral(acc, th.int_sort());
+                }
+            } else if (nm == smtlib::MOD && ps.size() == 2) {
+                Term* v0 = eval(ps[0]);
+                Term* v1 = eval(ps[1]);
+                if (v0 && v1 && v0->is_constant() && v1->is_constant() &&
+                    v0->as_const()->rational().is_integral() && v1->as_const()->rational().is_integral() &&
+                    !v1->as_const()->rational().is_zero()) {
+                    BigInt r = BigInt::smt_mod(v0->as_const()->rational().numerator(),
+                                               v1->as_const()->rational().numerator());
+                    res = th.numeral(r, th.int_sort());
+                }
+            } else if (nm == smtlib::DIVIDE && ps.size() >= 2) {
+                Term* v0 = eval(ps[0]);
+                if (v0 && v0->is_constant()) {
+                    Rational acc = v0->as_const()->rational();
+                    bool ok = true;
+                    for (size_t i = 1; i < ps.size(); ++i) {
+                        Term* vi = eval(ps[i]);
+                        if (!vi || !vi->is_constant() || vi->as_const()->rational().is_zero()) {
+                            ok = false; break;
+                        }
+                        acc = acc.div(vi->as_const()->rational());
+                    }
+                    if (ok) res = th.constant(acc, t->sort());
+                }
             }
         }
-        if (nm == smtlib::DIVISIBLE && ps.size() == 1 && !app->function()->indices().empty()) {
+        if (!res && nm == smtlib::DIVISIBLE && ps.size() == 1 && !app->function()->indices().empty()) {
             BigInt d(std::string(app->function()->indices()[0]));
-            Term* v = eval_with_map(th, ps[0], val_map);
-            if (!v->is_constant()) return th.false_term();
-            if (d.is_zero()) return v->as_const()->rational().is_zero() ? th.true_term() : th.false_term();
-            return BigInt::smt_mod(v->as_const()->rational().numerator(), d.abs()).is_zero()
+            Term* v = eval(ps[0]);
+            if (!v || !v->is_constant()) res = th.false_term();
+            else if (d.is_zero()) res = v->as_const()->rational().is_zero() ? th.true_term() : th.false_term();
+            else res = BigInt::smt_mod(v->as_const()->rational().numerator(), d.abs()).is_zero()
                 ? th.true_term() : th.false_term();
         }
-        if ((nm == smtlib::EQUALS || nm == smtlib::DISTINCT) && ps.size() >= 2) {
+        if (!res && (nm == smtlib::EQUALS || nm == smtlib::DISTINCT) && ps.size() >= 2) {
             std::vector<Term*> vs;
-            for (Term* p : ps) vs.push_back(eval_with_map(th, p, val_map));
+            vs.reserve(ps.size());
+            for (Term* p : ps) vs.push_back(eval(p));
             auto same = [](Term* a, Term* b) {
-                if (a->is_constant() && b->is_constant() &&
-                    a->sort()->is_numeric_sort() && b->sort()->is_numeric_sort()) {
-                    return a->as_const()->rational() == b->as_const()->rational();
+                if (a == b) return true;
+                if (a && b && a->is_constant() && b->is_constant()) {
+                    if (a->sort()->is_numeric_sort() && b->sort()->is_numeric_sort()) {
+                        return a->as_const()->rational() == b->as_const()->rational();
+                    }
+                    if (a->sort()->is_bitvec_sort() && b->sort()->is_bitvec_sort()) {
+                        return a->sort()->bitvec_width() == b->sort()->bitvec_width() &&
+                               a->as_const()->as_bigint() == b->as_const()->as_bigint();
+                    }
                 }
-                return a == b;
+                return false;
             };
             if (nm == smtlib::EQUALS) {
-                for (size_t i = 1; i < vs.size(); ++i) if (!same(vs[0], vs[i])) return th.false_term();
-                return th.true_term();
+                res = th.true_term();
+                for (size_t i = 1; i < vs.size(); ++i) {
+                    if (!same(vs[0], vs[i])) { res = th.false_term(); break; }
+                }
+            } else {
+                res = th.true_term();
+                for (size_t i = 0; i < vs.size() && res == th.true_term(); ++i) {
+                    for (size_t j = i + 1; j < vs.size(); ++j) {
+                        if (same(vs[i], vs[j])) { res = th.false_term(); break; }
+                    }
+                }
             }
-            for (size_t i = 0; i < vs.size(); ++i) {
-                for (size_t j = i + 1; j < vs.size(); ++j) if (same(vs[i], vs[j])) return th.false_term();
-            }
-            return th.true_term();
         }
-        if ((nm == smtlib::LEQ || nm == smtlib::LT || nm == smtlib::GEQ || nm == smtlib::GT) && ps.size() >= 2) {
+        if (!res && (nm == smtlib::LEQ || nm == smtlib::LT || nm == smtlib::GEQ || nm == smtlib::GT) &&
+            ps.size() >= 2) {
+            res = th.true_term();
             for (size_t i = 0; i + 1 < ps.size(); ++i) {
-                Rational ra = eval_with_map(th, ps[i], val_map)->as_const()->rational();
-                Rational rb = eval_with_map(th, ps[i + 1], val_map)->as_const()->rational();
+                Term* va = eval(ps[i]);
+                Term* vb = eval(ps[i + 1]);
+                if (!va || !vb || !va->is_constant() || !vb->is_constant()) {
+                    res = th.false_term(); break;
+                }
+                Rational ra = va->as_const()->rational();
+                Rational rb = vb->as_const()->rational();
                 bool ok = (nm == smtlib::LEQ) ? (ra <= rb)
                         : (nm == smtlib::LT)  ? (ra < rb)
                         : (nm == smtlib::GEQ) ? (ra >= rb)
                                               : (ra > rb);
-                if (!ok) return th.false_term();
+                if (!ok) { res = th.false_term(); break; }
             }
-            return th.true_term();
+        }
+        if (!res) {
+            res = ModelBuilder::eval_bv_app(th, app, eval);
         }
     }
-    return t->sort()->is_bool_sort() ? static_cast<Term*>(th.false_term()) : static_cast<Term*>(th.constant(Rational::zero(), t->sort()));
+    if (!res) {
+        if (t->sort()->is_bool_sort()) res = th.false_term();
+        else if (t->sort()->is_bitvec_sort()) res = th.bitvec_const(BigInt::zero(), t->sort()->bitvec_width());
+        else res = th.constant(Rational::zero(), t->sort());
+    }
+    memo[t] = res;
+    return res;
+}
+
+Term* eval_with_map(Theory& th,
+                    Term* raw,
+                    const std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>& val_map) {
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> memo;
+    return eval_with_map_impl(th, raw, val_map, memo);
 }
 
 Sort* map_sort_to(Sort* s, Theory& dst) {
@@ -314,9 +418,9 @@ void populate_sub_solver(const Theory& src_th,
 }
 
 Term* parse_term_into(HelixSolver& dst, OptionMap& opts, Term* src_term) {
-    SilentLogger log;
     std::string txt = print_term::format_term(src_term, false);
-    SMTLIB2Parser parser(dst, opts, std::cerr);
+    std::ostringstream dummy_err;
+    SMTLIB2Parser parser(dst, opts, dummy_err);
     return parser.parse_term_from_string(txt);
 }
 
@@ -378,7 +482,8 @@ Term* parse_str_into(Theory& th, OptionMap& opts, const std::string& txt) {
             if (ds) tmp.declare_fun(fn->name(), {}, ds);
         }
     }
-    SMTLIB2Parser parser(tmp, opts, std::cerr);
+    std::ostringstream dummy_err;
+    SMTLIB2Parser parser(tmp, opts, dummy_err);
     Term* parsed = parser.parse_term_from_string(txt);
     return eval_parsed_const_into(parsed, tmp.theory(), th);
 }

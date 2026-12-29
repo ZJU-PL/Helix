@@ -31,6 +31,16 @@ public:
     void set_elim_defs(const std::vector<std::pair<Term*, Term*>>& defs) { elim_defs_ = defs; }
     void set_unc_model_steps(const std::vector<UnconstrainedModelStep>& steps) { unc_model_steps_ = steps; }
     void set_string_theory(strings::StringTheory* st) noexcept { strings_ = st; }
+    void set_fun_default_overrides(const std::unordered_map<FunctionSymbol*, Term*>& overrides) {
+        fun_default_overrides_ = overrides;
+    }
+
+    // Look up the concrete value assigned to a CC equivalence class during build() (nullptr if absent).
+    Term* class_value_of(CCTerm* term) const noexcept {
+        if (!term) return nullptr;
+        auto it = class_vals_.find(term->rep());
+        return it == class_vals_.end() ? nullptr : it->second;
+    }
 
     // Evaluate an arbitrary ground SMT-LIB term in the built model.
     Term* evaluate(Term* term);
@@ -153,6 +163,7 @@ private:
     // Function table: fun_sym -> vector of (arg_vals, ret_val)
     std::unordered_map<FunctionSymbol*, std::vector<FunEntry>> fun_tables_;
     std::unordered_map<FunctionSymbol*, Term*> fun_defaults_;
+    std::unordered_map<FunctionSymbol*, Term*> fun_default_overrides_;
     std::vector<std::pair<Term*, Term*>> elim_defs_;
     std::vector<UnconstrainedModelStep> unc_model_steps_;
     std::unordered_map<Term*, Term*> elim_map_;
