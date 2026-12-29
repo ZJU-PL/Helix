@@ -46,6 +46,7 @@ private:
     Clause* check_testers();
     Clause* check_exhaustiveness();
     Clause* check_acyclicity();
+    Clause* check_bv_bridge();
     CCEquality* get_or_create_eq(CCTerm* a, CCTerm* b);
     CCTerm* get_or_create_tester_term(CCTerm* dt_term, std::string_view ctor_name);
 
@@ -64,6 +65,7 @@ private:
     std::unordered_set<uint64_t> inj_seen_;
     std::unordered_set<uint64_t> dist_seen_;
     std::unordered_set<uint32_t> exhaust_seen_;
+    std::unordered_set<uint64_t> bv_inj_seen_;
 
     std::vector<size_t> dt_marks_;
     std::vector<size_t> ctor_marks_;

@@ -1167,6 +1167,75 @@ static void test_yinyang_opfuzz_array_regressions() {
         CHECK(out == "sat\nsat\nunsat\nunsat" || out == "sat\nsat\nunknown\nunsat");
     }
 
+    // R2: Datatypes with BitVec fields (bv_to_int lowering) must enforce finite BV domains
+    //     for narrow widths and ubv_to_int/sbv_to_int injectivity + Int bridging for all widths.
+    {
+        const std::string dt_bv1_sat = R"(
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (declare-datatypes ((R 0)) (((mk (b (_ BitVec 1))))))
+            (declare-fun x () R)
+            (assert (not (= x (mk #b0))))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(dt_bv1_sat, {{":mcsat", "off"}})) == "sat");
+        CHECK(trim(run_smt2(dt_bv1_sat, {{":mcsat", "on"}})) == "sat");
+
+        const std::string dt_bv1_unsat = R"(
+            (declare-datatypes ((R 0)) (((mk (b (_ BitVec 1))))))
+            (declare-fun x () R)
+            (assert (not (= x (mk #b0))))
+            (assert (not (= x (mk #b1))))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(dt_bv1_unsat, {{":mcsat", "off"}, {":produce-proofs", "true"}, {":proof-check-mode", "true"}})) == "unsat");
+
+        const std::string dt_bv32_sat = R"(
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (declare-datatypes ((R 0)) (((mk (b (_ BitVec 32))))))
+            (declare-fun x () R)
+            (assert (not (= x (mk #x00000000))))
+            (assert (not (= x (mk #x00000001))))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(dt_bv32_sat, {{":mcsat", "off"}})) == "sat");
+
+        const std::string dt_bv32_inj_unsat = R"(
+            (declare-datatypes ((R 0)) (((mk (b (_ BitVec 32))))))
+            (declare-fun x () R)
+            (assert (= (b x) #x00000000))
+            (assert (not (= x (mk #x00000000))))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(dt_bv32_inj_unsat, {{":mcsat", "off"}, {":produce-proofs", "true"}, {":proof-check-mode", "true"}})) == "unsat");
+
+        const std::string dt_bv32_sbv_unsat = R"(
+            (declare-datatypes ((R 0)) (((mk (b (_ BitVec 32))))))
+            (declare-fun x () R)
+            (assert (= (sbv_to_int (b x)) 0))
+            (assert (not (= x (mk #x00000000))))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(dt_bv32_sbv_unsat, {{":mcsat", "off"}})) == "unsat");
+
+        const std::string dt_bv1_inc = R"(
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (declare-datatypes ((R 0)) (((mk (b (_ BitVec 1))))))
+            (declare-fun x () R)
+            (push 1)
+            (assert (not (= x (mk #b0))))
+            (check-sat)
+            (assert (not (= x (mk #b1))))
+            (check-sat)
+            (pop 1)
+            (assert (= x (mk #b0)))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(dt_bv1_inc, {{":mcsat", "off"}})) == "sat\nunsat\nsat");
+    }
+
     std::cout << "[PASS] test_yinyang_opfuzz_array_regressions\n";
     ++g_passed;
 }

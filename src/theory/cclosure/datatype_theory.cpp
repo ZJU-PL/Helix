@@ -289,6 +289,56 @@ Clause* DataTypeTheory::check_exhaustiveness() {
                                 engine_.own_annotation<TautologyAnnotation>("excludedMiddle"));
                         }
                     }
+                    if (ss->is_bitvec_sort()) {
+                        uint32_t w = ss->bitvec_width();
+                        if (w > 0 && w <= 4) {
+                            std::vector<Literal> dom_lits;
+                            const uint64_t nvals = 1ULL << w;
+                            dom_lits.reserve(nvals);
+                            for (uint64_t v = 0; v < nvals; ++v) {
+                                Term* bt = th_.bitvec_const(BigInt(v), w);
+                                CCTerm* bcc = cc_.get_cc_term(bt);
+                                if (!bcc) bcc = cc_.create_base_term(bt);
+                                CCEquality* eq_v = cc_.create_equality(sapp, bcc);
+                                if (eq_v) dom_lits.push_back(eq_v->get_pos_lit());
+                            }
+                            if (!dom_lits.empty()) {
+                                engine_.add_formula_clause(std::move(dom_lits),
+                                    engine_.own_annotation<TautologyAnnotation>("bvFiniteDomain"));
+                            }
+                        }
+                        if (w > 0 && cc_.linar()) {
+                            Sort* p1_bv[1] = {ss};
+                            if (FunctionSymbol* u2i = th_.get_function(smtlib::UBV_TO_INT, p1_bv)) {
+                                Term* ut = th_.term(u2i, st);
+                                if (!cc_.get_cc_term(ut)) {
+                                    CCAppTerm* uapp = cc_.create_app_term(ut, u2i, {sapp});
+                                    cc_.linar()->add_shared_term(uapp, SMTAffineTerm(ut));
+                                    if (th_.int_sort()) {
+                                        BigInt hi = BigInt::pow2(w) - BigInt(1);
+                                        Sort* i2[2] = {th_.int_sort(), th_.int_sort()};
+                                        FunctionSymbol* leq_f = th_.get_function(smtlib::LEQ, i2);
+                                        SMTAffineTerm low_aff;
+                                        low_aff.add(Rational::mone(), ut);
+                                        Term* lb_t = th_.term(leq_f, th_.numeral(0, th_.int_sort()), ut);
+                                        Literal lb = cc_.linar()->create_bound_lit(low_aff, false, true, lb_t);
+                                        if (!lb.is_null()) {
+                                            engine_.add_formula_clause({lb},
+                                                engine_.own_annotation<TautologyAnnotation>("bvRange"));
+                                        }
+                                        SMTAffineTerm hi_aff(ut);
+                                        hi_aff.add(Rational::value_of(hi, BigInt(1)).negate());
+                                        Term* ub_t = th_.term(leq_f, ut, th_.numeral(hi, th_.int_sort()));
+                                        Literal ub = cc_.linar()->create_bound_lit(hi_aff, false, true, ub_t);
+                                        if (!ub.is_null()) {
+                                            engine_.add_formula_clause({ub},
+                                                engine_.own_annotation<TautologyAnnotation>("bvRange"));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     scc = sapp;
                 } else if (is_fin && ss->is_datatype_sort()) {
                     register_dt_term(scc);
@@ -394,10 +444,61 @@ Clause* DataTypeTheory::check_acyclicity() {
     return nullptr;
 }
 
+Clause* DataTypeTheory::check_bv_bridge() {
+    // ubv_to_int / bv2nat / sbv_to_int are injective on each fixed BitVec sort (_ BitVec w):
+    //   f(a) = f(b) => a = b.
+    // Enforce this in CC whenever DatatypeTheory is active (BV lowered via bv_to_int).
+    std::vector<CCAppTerm*> u_apps;
+    std::vector<CCAppTerm*> s_apps;
+    for (CCTerm* t : cc_.all_terms()) {
+        if (!t || !t->is_app()) continue;
+        CCAppTerm* app = t->as_app();
+        if (app->num_args() != 1) continue;
+        if (!app->arg(0)->sort()->real_sort()->is_bitvec_sort()) continue;
+        std::string_view nm = app->func()->name();
+        if (nm == smtlib::UBV_TO_INT || nm == smtlib::BV2NAT) {
+            u_apps.push_back(app);
+        } else if (nm == smtlib::SBV_TO_INT) {
+            s_apps.push_back(app);
+        }
+    }
+    auto enforce_inj = [&](const std::vector<CCAppTerm*>& apps, const char* rule) -> Clause* {
+        const size_t n = apps.size();
+        for (size_t i = 0; i < n; ++i) {
+            CCAppTerm* a1 = apps[i];
+            CCTerm* x1 = a1->arg(0);
+            for (size_t j = i + 1; j < n; ++j) {
+                CCAppTerm* a2 = apps[j];
+                CCTerm* x2 = a2->arg(0);
+                if (!x1->sort()->equals_sort(x2->sort())) continue;
+                if (a1->rep() != a2->rep()) continue;
+                if (x1->rep() == x2->rep()) continue;
+                uint64_t key = unordered_pair_key(a1->id(), a2->id());
+                if (!bv_inj_seen_.insert(key).second) continue;
+                std::vector<Literal> lits;
+                CCEquality* feq = get_or_create_eq(a1, a2);
+                if (feq) lits.push_back(feq->get_neg_lit());
+                CCEquality* xeq = get_or_create_eq(x1, x2);
+                if (xeq) lits.push_back(xeq->get_pos_lit());
+                auto* ann = engine_.own_annotation<CCAnnotation>(
+                    CCAnnotation::Kind::DataType, rule,
+                    std::vector<Term*>{a1->flat_term(), a2->flat_term()});
+                Clause* cls = engine_.add_formula_clause(std::move(lits), ann);
+                if (cls && (cls->empty() || engine_.has_conflict())) return cls;
+            }
+        }
+        return nullptr;
+    };
+    if (Clause* c = enforce_inj(u_apps, "ubv2intInj")) return c;
+    if (Clause* c = enforce_inj(s_apps, "sbv2intInj")) return c;
+    return nullptr;
+}
+
 Clause* DataTypeTheory::checkpoint() {
     if (ctors_.empty()) return nullptr;
     if (Clause* c = check_constructors()) return c;
     if (Clause* c = check_selectors()) return c;
+    if (Clause* c = check_bv_bridge()) return c;
     if (Clause* c = check_testers()) return c;
     if (Clause* c = check_acyclicity()) return c;
     return cc_.drain_merges();
@@ -407,6 +508,7 @@ Clause* DataTypeTheory::final_check() {
     if (dt_terms_.empty()) return nullptr;
     if (Clause* c = check_constructors()) return c;
     if (Clause* c = check_selectors()) return c;
+    if (Clause* c = check_bv_bridge()) return c;
     if (Clause* c = check_testers()) return c;
     if (Clause* c = check_exhaustiveness()) return c;
     if (Clause* c = check_acyclicity()) return c;
@@ -436,6 +538,7 @@ void DataTypeTheory::pop() {
     inj_seen_.clear();
     dist_seen_.clear();
     exhaust_seen_.clear();
+    bv_inj_seen_.clear();
 }
 
 } // namespace helix
