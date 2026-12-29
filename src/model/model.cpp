@@ -349,7 +349,24 @@ Term* ModelBuilder::pick_distinct_value(Sort* sort, Term* avoid) {
     if (rs->is_array_sort()) {
         std::unordered_set<Term*> forb;
         if (avoid) forb.insert(avoid);
-        return pick_fresh_value(rs, forb);
+        if (Term* fresh = pick_fresh_value(rs, forb)) return fresh;
+        // All values of finite array sort `rs` may already appear in `used_arr_vals_by_sort_[rs]`.
+        // `pick_distinct_value` only requires a value distinct from `avoid`, not globally unused.
+        Term* def_arr = get_default_value(rs);
+        if (!avoid || !model_values_equal(def_arr, avoid)) return def_arr;
+        Sort* ks = rs->args()[0]->real_sort();
+        Sort* vs = rs->args()[1]->real_sort();
+        Term* fk = get_default_value(ks);
+        Term* alt = pick_distinct_value(vs, get_default_value(vs));
+        if (fk && alt) {
+            Term* cand = canonical_store(def_arr, fk, alt);
+            if (!model_values_equal(cand, avoid)) return cand;
+            if (Term* fk2 = pick_distinct_value(ks, fk)) {
+                cand = canonical_store(def_arr, fk2, alt);
+                if (!model_values_equal(cand, avoid)) return cand;
+            }
+        }
+        return nullptr;
     }
     if (rs->is_datatype_sort()) {
         const auto& ctors = rs->symbol()->dt_constructors();
@@ -1124,6 +1141,16 @@ void ModelBuilder::build_arrays_bottom_up() {
                             if (!nv) break;
                             v_forb.insert(nv);
                             push_alt(nv);
+                        }
+                        if (vs->is_array_sort() && cand_alts.size() < 8) {
+                            // Range values of a finite array sort may be reused even when all
+                            // elements already exist in `used_arr_vals_by_sort_[vs]`.
+                            if (auto uit = used_arr_vals_by_sort_.find(vs); uit != used_arr_vals_by_sort_.end()) {
+                                for (Term* uv : uit->second) {
+                                    push_alt(uv);
+                                    if (cand_alts.size() >= 8) break;
+                                }
+                            }
                         }
                     }
                     bool resolved = false;
