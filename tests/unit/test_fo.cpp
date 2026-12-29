@@ -1863,6 +1863,518 @@ static void test_fo_tstp_proof_trace_validation() {
     ++g_passed;
 }
 
+static void test_fo_preclausify_sine_and_dt_exhaustiveness() {
+    // 1. Pre-Clausification Formula-Level SInE + exact 0-based UNSAT core remapping
+    //    with >150 assertions, global Bool activation flag, and giant `(distinct ...)`.
+    {
+        std::string smt = "(set-logic UFLIA)\n"
+                          "(declare-sort U 0)\n"
+                          "(declare-fun flag () Bool)\n"
+                          "(declare-fun target_f (U) U)\n"
+                          "(declare-fun guard_p (U) Bool)\n"
+                          "(declare-const seed U)\n";
+        for (int i = 0; i < 40; ++i) {
+            smt += "(declare-const d_" + std::to_string(i) + " U)\n";
+        }
+        for (int i = 0; i < 160; ++i) {
+            smt += "(declare-fun noise_" + std::to_string(i) + " (U) U)\n";
+        }
+        // Assertion 0: giant distinct over 40 constants (excluded from SInE BFS, safe O(N) encoding)
+        smt += "(assert (distinct";
+        for (int i = 0; i < 40; ++i) smt += " d_" + std::to_string(i);
+        smt += "))\n";
+        // Assertions 1..159: irrelevant quantified noise
+        for (int i = 0; i < 159; ++i) {
+            smt += "(assert (forall ((x U)) (= (noise_" + std::to_string(i) + " x) "
+                   "(noise_" + std::to_string(i + 1) + " (noise_" + std::to_string(i) + " x)))))\n";
+        }
+        // Assertion 160: Bool activation flag
+        smt += "(assert flag)\n";
+        // Assertion 161: flag-guarded axiom on target_f
+        smt += "(assert (=> flag (forall ((x U)) (= (target_f (target_f x)) x))))\n";
+        // Assertion 162: negated conjecture
+        smt += "(assert (not (= (target_f (target_f seed)) seed)))\n";
+
+        helix_test::SilentLogger log;
+        OptionMap opts(log, false);
+        opts.set(":print-success", false);
+        opts.set(":produce-assertions", true);
+        HelixSolver hs(opts);
+        std::ostringstream out;
+        SMTLIB2Parser parser(hs, opts, out);
+        parser.parse_string(smt);
+        auto asserts = hs.get_assertions();
+        CHECK(asserts.size() == 163);
+
+        // Direct API check for select_formula_sine_indices
+        auto fs = fo::select_formula_sine_indices(hs.theory(), asserts, 1.35, 4u, /*strong_seeds_only=*/true);
+        CHECK(fs.filtered);
+        CHECK(fs.selected_indices.size() < 20);
+        for (size_t i = 1; i < fs.selected_indices.size(); ++i) {
+            CHECK(fs.selected_indices[i - 1] < fs.selected_indices[i]);
+        }
+        CHECK(std::find(fs.selected_indices.begin(), fs.selected_indices.end(), 160u) != fs.selected_indices.end());
+        CHECK(std::find(fs.selected_indices.begin(), fs.selected_indices.end(), 161u) != fs.selected_indices.end());
+        CHECK(std::find(fs.selected_indices.begin(), fs.selected_indices.end(), 162u) != fs.selected_indices.end());
+
+        // Full solve with enable_sine = true + verify exact 0-based UNSAT core remapping!
+        fo::FoSolver fo;
+        TimeoutHandler to;
+        to.set_timeout_ms(2000);
+        CHECK(fo.solve(hs.theory(), asserts, /*enable_sine=*/true, &to) == LBool::UNSAT);
+        const auto& core = fo.used_assertion_indices();
+        CHECK(!core.empty());
+        CHECK(core.size() <= 4);
+        for (uint32_t idx : core) {
+            CHECK(idx < asserts.size());
+            CHECK(idx >= 160u); // Zero noise assertions or unused giant distinct!
+        }
+        // Independently verify extracted core subset is genuinely UNSAT
+        std::vector<Term*> subset;
+        for (uint32_t idx : core) subset.push_back(asserts[idx]);
+        fo::FoSolver vfo;
+        TimeoutHandler to2;
+        to2.set_timeout_ms(2000);
+        CHECK(vfo.solve(hs.theory(), subset, /*enable_sine=*/false, &to2) == LBool::UNSAT);
+    }
+
+    // 2. Singleton 0-ary DT exhaustiveness (`declare-datatype Unit ((unit))` -> `∀x. x = unit`)
+    {
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFDT)
+            (declare-datatype Unit ((unit)))
+            (declare-const a Unit)
+            (declare-const b Unit)
+            (assert (not (= a b)))
+        )", fo::FoConfig{}, fo) == LBool::UNSAT);
+    }
+
+    // 3. 1-ctor record DT exhaustiveness (`∀p. p = mk(fst(p), snd(p))`)
+    {
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFDT)
+            (declare-sort U 0)
+            (declare-datatype Pair ((mk (fst U) (snd U))))
+            (declare-const p Pair)
+            (declare-const q Pair)
+            (assert (= (fst p) (fst q)))
+            (assert (= (snd p) (snd q)))
+            (assert (not (= p q)))
+        )", fo::FoConfig{}, fo) == LBool::UNSAT);
+    }
+
+    // 4. Multi-ctor indexed `(_ is ...)` tester exhaustiveness
+    {
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFDT)
+            (declare-sort E 0)
+            (declare-datatype List ((nil) (cons (hd E) (tl List))))
+            (declare-const xs List)
+            (assert (not ((_ is nil) xs)))
+            (assert (not ((_ is cons) xs)))
+        )", fo::FoConfig{}, fo) == LBool::UNSAT);
+    }
+
+    std::cout << "[PASS] test_fo_preclausify_sine_and_dt_exhaustiveness\n";
+    ++g_passed;
+}
+
+static void test_fo_sound_pure_fo_complete_saturation_sat() {
+    // 1. Default config MUST have `allow_sat_on_complete_saturation == false` and return UNKNOWN!
+    {
+        fo::FoConfig def_cfg;
+        CHECK(!def_cfg.allow_sat_on_complete_saturation);
+        fo::FoSolver fo(def_cfg);
+        CHECK(solve_fo_direct(R"(
+            (set-logic UF)
+            (declare-sort U 0)
+            (declare-fun P (U) Bool)
+            (declare-fun Q (U) Bool)
+            (declare-const a U)
+            (assert (forall ((x U)) (=> (P x) (Q x))))
+            (assert (P a))
+        )", def_cfg, fo, nullptr, nullptr, 1000) == LBool::UNKNOWN);
+        CHECK(!fo.stats().sat_proved);
+    }
+
+    fo::FoConfig sat_cfg;
+    sat_cfg.allow_sat_on_complete_saturation = true;
+
+    // 2. Pure-FO satisfiable CNF -> returns LBool::SAT when enabled!
+    {
+        fo::FoSolver fo(sat_cfg);
+        CHECK(solve_fo_direct(R"(
+            (set-logic UF)
+            (declare-sort U 0)
+            (declare-fun P (U) Bool)
+            (declare-fun Q (U) Bool)
+            (declare-fun f (U) U)
+            (declare-const a U)
+            (declare-const b U)
+            (assert (forall ((x U)) (= (f (f x)) x)))
+            (assert (forall ((x U)) (=> (P x) (Q (f x)))))
+            (assert (P a))
+            (assert (not (P b)))
+        )", sat_cfg, fo, nullptr, nullptr, 1000) == LBool::SAT);
+        CHECK(fo.stats().sat_proved);
+    }
+
+    // 3. Disjunctive pure-FO SAT with AVATAR split -> split-free verification confirms LBool::SAT!
+    {
+        fo::FoSolver fo(sat_cfg);
+        CHECK(solve_fo_direct(R"(
+            (set-logic UF)
+            (declare-sort U 0)
+            (declare-fun P (U) Bool)
+            (declare-fun Q (U) Bool)
+            (declare-const a U)
+            (assert (or (forall ((x U)) (P x)) (forall ((y U)) (Q y))))
+            (assert (not (P a)))
+        )", sat_cfg, fo, nullptr, nullptr, 1000) == LBool::SAT);
+        CHECK(fo.stats().sat_proved);
+    }
+
+    // 4. Pure-FO UNSAT MUST STILL return UNSAT (NEVER false SAT!) when flag is true!
+    {
+        fo::FoSolver fo(sat_cfg);
+        CHECK(solve_fo_direct(R"(
+            (set-logic UF)
+            (declare-sort G 0)
+            (declare-fun mul (G G) G)
+            (declare-const e G)
+            (declare-const a G)
+            (declare-const b G)
+            (assert (forall ((x G)) (= (mul e x) x)))
+            (assert (forall ((x G)) (= (mul x e) x)))
+            (assert (forall ((x G) (y G) (z G)) (= (mul (mul x y) z) (mul x (mul y z)))))
+            (assert (forall ((x G)) (= (mul x x) e)))
+            (assert (not (= (mul a b) (mul b a))))
+        )", sat_cfg, fo, nullptr, nullptr, 2000) == LBool::UNSAT);
+        CHECK(!fo.stats().sat_proved);
+    }
+
+    // 5. Theory present (UFLIA) -> MUST return UNKNOWN (NEVER SAT!) even with flag true!
+    {
+        fo::FoSolver fo(sat_cfg);
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFLIA)
+            (declare-fun P (Int) Bool)
+            (declare-const a Int)
+            (assert (P a))
+            (assert (< a 10))
+        )", sat_cfg, fo, nullptr, nullptr, 500) == LBool::UNKNOWN);
+        CHECK(!fo.stats().sat_proved);
+    }
+
+    // 6. Datatype present (UFDT) -> MUST return UNKNOWN (NEVER SAT!) even with flag true!
+    {
+        fo::FoSolver fo(sat_cfg);
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFDT)
+            (declare-datatype Color ((red) (blue)))
+            (declare-const c Color)
+            (assert (= c red))
+        )", sat_cfg, fo, nullptr, nullptr, 500) == LBool::UNKNOWN);
+        CHECK(!fo.stats().sat_proved);
+    }
+
+    // 7. Bool-arg proxy present -> MUST return UNKNOWN (NEVER SAT!) even with flag true!
+    {
+        fo::FoSolver fo(sat_cfg);
+        CHECK(solve_fo_direct(R"(
+            (set-logic UF)
+            (declare-sort U 0)
+            (declare-fun f (Bool U) U)
+            (declare-const a U)
+            (assert (= (f true a) a))
+        )", sat_cfg, fo, nullptr, nullptr, 500) == LBool::UNKNOWN);
+        CHECK(!fo.stats().sat_proved);
+    }
+
+    // 8. Incomplete saturation due to tight max_clause_lits dropping a derived clause -> MUST return UNKNOWN!
+    {
+        fo::FoConfig tight = sat_cfg;
+        tight.max_clause_lits = 2;
+        tight.enable_avatar = false;
+        fo::FoSolver fo(tight);
+        CHECK(solve_fo_direct(R"(
+            (set-logic UF)
+            (declare-sort U 0)
+            (declare-fun f (U) U)
+            (declare-fun P (U) Bool)
+            (declare-fun Q (U) Bool)
+            (declare-fun R (U) Bool)
+            (declare-fun S (U) Bool)
+            (declare-fun T (U) Bool)
+            (declare-const a U)
+            (declare-const b U)
+            (assert (forall ((x U)) (or (P (f (f (f x)))) (Q (f x)) (R (f x)))))
+            (assert (forall ((x U)) (or (not (P (f (f (f x))))) (S (f x)) (T (f x)))))
+            (assert (or (not (Q a)) (not (R b))))
+            (assert (or (not (S a)) (not (T b))))
+        )", tight, fo, nullptr, nullptr, 600) == LBool::UNKNOWN);
+        CHECK(!fo.stats().sat_proved);
+    }
+
+    std::cout << "[PASS] test_fo_sound_pure_fo_complete_saturation_sat\n";
+    ++g_passed;
+}
+
+static void test_fo_epr_cnf_unsat_and_multislice() {
+    // 1. Large ground-goal EPR disjunction (45 literals > default max_clause_lits=28):
+    //    must NOT bail out prematurely; AVATAR splits cleanly and refutes!
+    {
+        std::string smt = "(set-logic UF)\n(declare-sort U 0)\n(declare-fun P (U) Bool)\n";
+        for (int i = 0; i < 45; ++i) smt += "(declare-const c" + std::to_string(i) + " U)\n";
+        smt += "(assert (or";
+        for (int i = 0; i < 45; ++i) smt += " (P c" + std::to_string(i) + ")";
+        smt += "))\n";
+        smt += "(assert (forall ((x U)) (not (P x))))\n";
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(smt, fo::FoConfig{}, fo, nullptr, nullptr, 2000) == LBool::UNSAT);
+    }
+
+    // 2. High-arity non-Horn EPR CNF (12-ary predicate + 32-literal clause, high weight):
+    //    EPR detector raises limits and refutes instead of bailing out!
+    {
+        std::string smt = "(set-logic UF)\n(declare-sort U 0)\n(declare-const a U)\n(declare-const b U)\n";
+        smt += "(declare-fun Big (U U U U U U U U U U U U) Bool)\n";
+        smt += "(declare-fun Tag (U) Bool)\n";
+        for (int i = 0; i < 30; ++i) {
+            smt += "(declare-fun Q" + std::to_string(i) + " (U) Bool)\n";
+            smt += "(assert (forall ((x U)) (not (Q" + std::to_string(i) + " x))))\n";
+        }
+        smt += "(assert (forall ((x U)) (or (Big x x x x x x x x x x x x)";
+        for (int i = 0; i < 30; ++i) smt += " (Q" + std::to_string(i) + " x)";
+        smt += ")))\n";
+        smt += "(assert (forall ((x U) (y U)) (or (not (Big x y x y x y x y x y x y)) (Tag x))))\n";
+        smt += "(assert (not (Tag a)))\n";
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(smt, fo::FoConfig{}, fo, nullptr, nullptr, 2000) == LBool::UNSAT);
+    }
+
+    // 3. Pure-FO EPR SAT problem saturates to SAT when `allow_sat_on_complete_saturation = true`
+    {
+        fo::FoConfig cfg;
+        cfg.allow_sat_on_complete_saturation = true;
+        fo::FoSolver fo(cfg);
+        CHECK(solve_fo_direct(R"(
+            (set-logic UF)
+            (declare-sort U 0)
+            (declare-fun R (U U) Bool)
+            (declare-const a U)
+            (declare-const b U)
+            (assert (forall ((x U) (y U)) (or (not (R x y)) (R y x))))
+            (assert (R a b))
+            (assert (not (R a a)))
+        )", cfg, fo, nullptr, nullptr, 1000) == LBool::SAT);
+        CHECK(fo.stats().sat_proved);
+    }
+
+    std::cout << "[PASS] test_fo_epr_cnf_unsat_and_multislice\n";
+    ++g_passed;
+}
+
+static void test_fo_ine_int_real_boundary_and_soundness() {
+    // 0. Default config has `enable_ine == true`
+    CHECK(fo::FoConfig{}.enable_ine);
+
+    // 1. Single-sided unbounded variable drop on Int and Real
+    for (const std::string& smt : std::vector<std::string>{
+             "(set-logic UFLIA)\n(declare-const a Int)\n(declare-fun P () Bool)\n"
+             "(assert (forall ((x Int)) (or (< x a) P)))\n(assert (not P))\n",
+             "(set-logic UFLIA)\n(declare-const a Int)\n(declare-fun P () Bool)\n"
+             "(assert (forall ((x Int)) (or (<= a x) P)))\n(assert (not P))\n",
+             "(set-logic UFLRA)\n(declare-const a Real)\n(declare-fun P () Bool)\n"
+             "(assert (forall ((x Real)) (or (< x a) P)))\n(assert (not P))\n",
+             "(set-logic UFLRA)\n(declare-const a Real)\n(declare-fun P () Bool)\n"
+             "(assert (forall ((x Real)) (or (<= a x) P)))\n(assert (not P))\n",
+         }) {
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(smt, fo::FoConfig{}, fo, nullptr, nullptr, 1000) == LBool::UNSAT);
+        CHECK(fo.stats().ine_eliminations > 0);
+    }
+
+    // 2. Exhaustive boundary checks for ALL 4 strict/non-strict combinations on Int AND Real
+    //    across s in {-1, 0, 1, 2}, t = 0:
+    //    Case A: `s < X ∨ X < t`  -> Real: `s < t`; Int: `s < t`
+    //    Case B: `s <= X ∨ X < t` -> Real: `s <= t`; Int: `s <= t`
+    //    Case C: `s < X ∨ X <= t` -> Real: `s <= t`; Int: `s <= t`
+    //    Case D: `s <= X ∨ X <= t`-> Real: `s <= t`; Int: `s <= t + 1` (CRITICAL!)
+    auto check_case = [](bool is_int, const char* op1, const char* op2, int s, int t, bool expect_unsat) {
+        std::string sort = is_int ? "Int" : "Real";
+        std::string logic = is_int ? "UFLIA" : "UFLRA";
+        auto fmt = [&](int v) -> std::string {
+            if (is_int) return v < 0 ? ("(- " + std::to_string(-v) + ")") : std::to_string(v);
+            return v < 0 ? ("(- " + std::to_string(-v) + ".0)") : (std::to_string(v) + ".0");
+        };
+        std::string smt = "(set-logic " + logic + ")\n"
+                          "(assert (forall ((x " + sort + ")) (or (" + op1 + " " + fmt(s) + " x) (" +
+                          op2 + " x " + fmt(t) + "))))\n";
+        fo::FoSolver fo;
+        LBool r = solve_fo_direct(smt, fo::FoConfig{}, fo, nullptr, nullptr, 400);
+        if (expect_unsat) {
+            CHECK(r == LBool::UNSAT);
+            CHECK(fo.stats().ine_eliminations > 0);
+        } else {
+            CHECK(r == LBool::UNKNOWN);
+        }
+    };
+
+    // Case A: `s < x ∨ x < 0`
+    check_case(true,  "<",  "<",  -1, 0, false); // -1 < 0 TRUE (SAT)
+    check_case(true,  "<",  "<",   0, 0, true);  // x=0 counterexample -> UNSAT
+    check_case(true,  "<",  "<",   1, 0, true);  // x=0 counterexample -> UNSAT
+    check_case(false, "<",  "<",  -1, 0, false);
+    check_case(false, "<",  "<",   0, 0, true);
+    check_case(false, "<",  "<",   1, 0, true);
+
+    // Case B: `s <= x ∨ x < 0`
+    check_case(true,  "<=", "<",  -1, 0, false);
+    check_case(true,  "<=", "<",   0, 0, false); // 0 <= x ∨ x < 0 tautology -> SAT
+    check_case(true,  "<=", "<",   1, 0, true);  // x=0 counterexample -> UNSAT
+    check_case(false, "<=", "<",  -1, 0, false);
+    check_case(false, "<=", "<",   0, 0, false);
+    check_case(false, "<=", "<",   1, 0, true);
+
+    // Case C: `s < x ∨ x <= 0`
+    check_case(true,  "<",  "<=", -1, 0, false);
+    check_case(true,  "<",  "<=",  0, 0, false); // 0 < x ∨ x <= 0 tautology -> SAT
+    check_case(true,  "<",  "<=",  1, 0, true);  // x=1 counterexample -> UNSAT
+    check_case(false, "<",  "<=", -1, 0, false);
+    check_case(false, "<",  "<=",  0, 0, false);
+    check_case(false, "<",  "<=",  1, 0, true);
+
+    // Case D: `s <= x ∨ x <= 0` — THE CRITICAL INT vs REAL DISTINCTION!
+    check_case(true,  "<=", "<=", -1, 0, false);
+    check_case(true,  "<=", "<=",  0, 0, false);
+    check_case(true,  "<=", "<=",  1, 0, false); // INT: 1 <= x ∨ x <= 0 is TRUE for EVERY integer!
+    check_case(true,  "<=", "<=",  2, 0, true);  // INT: 2 <= x ∨ x <= 0 fails at x=1 -> UNSAT!
+    check_case(false, "<=", "<=", -1, 0, false);
+    check_case(false, "<=", "<=",  0, 0, false);
+    check_case(false, "<=", "<=",  1, 0, true);  // REAL: 1.0 <= x ∨ x <= 0.0 fails at x=0.5 -> UNSAT!
+
+    // 3. Real arbitrary nonzero coefficient (`2.0*x <= 1.0 ∨ 3.0 <= 2.0*x` fails at x=1.0 -> UNSAT)
+    {
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFLRA)
+            (assert (forall ((x Real)) (or (<= (* 2.0 x) 1.0) (<= 3.0 (* 2.0 x)))))
+        )", fo::FoConfig{}, fo, nullptr, nullptr, 1000) == LBool::UNSAT);
+        CHECK(fo.stats().ine_eliminations > 0);
+    }
+
+    // 4. Int non-unit coefficient soundness: `∀x:Int. 2*x < 1 ∨ 1 < 2*x` is TRUE for EVERY integer!
+    {
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFLIA)
+            (assert (forall ((x Int)) (or (< (* 2 x) 1) (< 1 (* 2 x)))))
+        )", fo::FoConfig{}, fo, nullptr, nullptr, 400) == LBool::UNKNOWN);
+    }
+
+    // 5. Occurs-check guard: `∀x:Int. x < f(x)` is SAT (`f(x) = x + 1`) -> MUST STAY UNKNOWN!
+    {
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFLIA)
+            (declare-fun f (Int) Int)
+            (assert (forall ((x Int)) (< x (f x))))
+        )", fo::FoConfig{}, fo, nullptr, nullptr, 400) == LBool::UNKNOWN);
+    }
+
+    // 6. Symbolic INE with UNSAT core provenance + TSTP proof trace `"ine"` + `enable_ine = false`!
+    {
+        helix_test::SilentLogger log;
+        OptionMap opts(log, false);
+        opts.set(":print-success", false);
+        opts.set(":produce-assertions", true);
+        HelixSolver hs(opts);
+        std::ostringstream out;
+        SMTLIB2Parser parser(hs, opts, out);
+        parser.parse_string(R"(
+            (set-logic UFLIA)
+            (declare-const a Int)
+            (declare-const b Int)
+            (declare-const z Int)
+            (declare-fun Noise (Int) Bool)
+            (assert (Noise z))                                               ; 0: noise
+            (assert (forall ((x Int)) (or (< a x) (< x b))))                 ; 1: needed -> `a < b`
+            (assert (>= a b))                                                ; 2: needed
+            (assert (Noise a))                                               ; 3: noise
+        )");
+        auto asserts = hs.get_assertions();
+        fo::FoConfig pcfg;
+        pcfg.enable_proof_trace = true;
+        pcfg.enable_ine = true;
+        fo::FoSolver fo(pcfg);
+        TimeoutHandler to;
+        to.set_timeout_ms(1500);
+        CHECK(fo.solve(hs.theory(), asserts, false, &to) == LBool::UNSAT);
+        CHECK(fo.stats().ine_eliminations > 0);
+        const auto& core = fo.used_assertion_indices();
+        CHECK(std::find(core.begin(), core.end(), 0u) == core.end());
+        CHECK(std::find(core.begin(), core.end(), 3u) == core.end());
+        CHECK(std::find(core.begin(), core.end(), 1u) != core.end());
+        CHECK(std::find(core.begin(), core.end(), 2u) != core.end());
+        CHECK(fo.has_proof_trace());
+        std::string tstp = fo.format_tstp_proof("ine_proof");
+        validate_tstp_proof_dag(tstp);
+        CHECK(tstp.find("inference(ine,") != std::string::npos);
+
+        // With enable_ine = false, zero INE eliminations occur
+        fo::FoConfig off_cfg;
+        off_cfg.enable_ine = false;
+        fo::FoSolver fo_off(off_cfg);
+        TimeoutHandler to2;
+        to2.set_timeout_ms(200);
+        (void)fo_off.solve(hs.theory(), asserts, false, &to2);
+        CHECK(fo_off.stats().ine_eliminations == 0);
+    }
+
+    std::cout << "[PASS] test_fo_ine_int_real_boundary_and_soundness\n";
+    ++g_passed;
+}
+
+static void test_fo_memory_watermark_and_compaction() {
+    // Low soft retained clause watermark forces passive eviction + queue compaction on a
+    // diverging pure-FO SAT problem; MUST NOT crash and MUST NOT falsely claim SAT after eviction!
+    fo::FoConfig cfg;
+    cfg.soft_retained_clause_watermark = 48;
+    cfg.allow_sat_on_complete_saturation = true;
+    cfg.enable_lrs = false;
+    cfg.max_given_clauses = 350;
+    fo::FoSolver fo(cfg);
+    LBool r = solve_fo_direct(R"(
+        (set-logic UF)
+        (declare-sort U 0)
+        (declare-fun f (U U) U)
+        (declare-fun g (U) U)
+        (declare-fun P (U) Bool)
+        (declare-fun Q (U) Bool)
+        (declare-const a U)
+        (declare-const b U)
+        (declare-const c U)
+        (assert (forall ((x U) (y U)) (= (f x y) (f y x))))
+        (assert (forall ((x U) (y U) (z U)) (= (f (f x y) z) (f x (f y z)))))
+        (assert (forall ((x U)) (or (P (f x (g x))) (Q (g x)))))
+        (assert (forall ((x U) (y U)) (or (not (P (f x y))) (P (g (f x y))) (Q x))))
+        (assert (P a))
+        (assert (P b))
+        (assert (not (Q c)))
+    )", cfg, fo, nullptr, nullptr, 5000);
+    CHECK(r == LBool::UNKNOWN);
+    CHECK(!fo.stats().sat_proved);
+    CHECK(fo.stats().watermark_compactions > 0);
+    CHECK(fo.stats().lrs_pruned > 0);
+
+    std::cout << "[PASS] test_fo_memory_watermark_and_compaction\n";
+    ++g_passed;
+}
+
 int run_fo_tests() {
     g_passed = 0;
     test_fo_kbo_and_unification();
@@ -1887,6 +2399,11 @@ int run_fo_tests() {
     test_fo_subterm_abstraction_mixed_uflia();
     test_fo_inproc_induction_hidden_goal_core_and_soundness();
     test_fo_tstp_proof_trace_validation();
+    test_fo_preclausify_sine_and_dt_exhaustiveness();
+    test_fo_sound_pure_fo_complete_saturation_sat();
+    test_fo_epr_cnf_unsat_and_multislice();
+    test_fo_ine_int_real_boundary_and_soundness();
+    test_fo_memory_watermark_and_compaction();
     test_fo_sat_formulas_never_unsat();
     std::cout << "All " << g_passed << " fo unit tests passed!\n";
     return 0;

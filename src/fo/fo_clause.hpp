@@ -78,6 +78,14 @@ bool normalize_clause_lits(FoTermArena& arena,
                            const FoArithContext* arith = nullptr,
                            bool shield_abstraction = false);
 
+// Literal selection strategy for superposition/resolution (all 100% refutationally complete).
+enum class FoLitSelection : uint8_t {
+    SmartKBO = 0,         // KBO-aware negative selection (avoids KBO-dominated neg eq / all-var neg pred)
+    ClassicNeg = 1,       // Classic negative selection (prefers negative predicates)
+    HeavyNegAll = 2,      // Heaviest negative literal regardless of eq vs pred (no +100 pred bias)
+    PureMaximal = 3,      // Select no negative literal; use all KBO/LPO-maximal literals
+};
+
 // Compute clause weight, unit-eq orientation, and eligible inference literals (literal selection + KBO maximal).
 // When `smart_selection` is true, avoids selecting strictly KBO-dominated non-ground negative equalities
 // and all-variable negative predicates (Vampire SelectMaxLComplexG-style); when false, uses classic
@@ -86,7 +94,8 @@ void finalize_clause_meta(const FoTermArena& arena,
                           FoClause& cl,
                           bool smart_selection = true,
                           const FoArithContext* arith = nullptr,
-                          bool shield_abstraction = false);
+                          bool shield_abstraction = false,
+                          FoLitSelection sel_override = FoLitSelection::SmartKBO);
 
 // Compare two literals under KBO multiset extension (exposed for inference maximality checks).
 KboOrd lit_kbo_compare(const FoTermArena& arena, const FoLit& a, const FoLit& b);

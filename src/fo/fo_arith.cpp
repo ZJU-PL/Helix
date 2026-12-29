@@ -981,6 +981,302 @@ ArithSimpResult FoArithContext::apply_gve(FoTermArena& arena,
     return any_eliminated ? ArithSimpResult::Modified : ArithSimpResult::Unchanged;
 }
 
+ArithSimpResult FoArithContext::apply_ine(FoTermArena& arena,
+                                          std::vector<FoLit>& lits,
+                                          uint32_t max_pairs,
+                                          uint64_t* out_elims) {
+    if (!has_arith() || lits.empty()) return ArithSimpResult::Unchanged;
+
+    struct BoundRec {
+        bool strict = true; // true: `<`, false: `<=`
+        AffineExpr expr;    // bound expression `s` (for lower `s < X`/`s <= X`) or `t` (for upper `X < t`/`X <= t`)
+    };
+
+    bool any_eliminated = false;
+    std::vector<FoTermId> cand_vars;
+
+    for (uint32_t iter = 0; iter < 16 && !lits.empty(); ++iter) {
+        // Gather distinct arithmetic-sort FO variables appearing in `lits`.
+        cand_vars.clear();
+        for (const FoLit& l : lits) {
+            arena.collect_vars(l.lhs, cand_vars);
+            if (l.is_eq) arena.collect_vars(l.rhs, cand_vars);
+        }
+
+        bool found_best = false;
+        FoTermId best_var = kNullTerm;
+        SortOps* best_ops = nullptr;
+        uint32_t best_pairs = UINT32_MAX;
+        size_t best_dropped_lits = 0;
+        std::vector<uint8_t> best_in_var;
+        std::vector<BoundRec> best_lower;
+        std::vector<BoundRec> best_upper;
+
+        for (FoTermId v : cand_vars) {
+            if (!is_var(v)) continue;
+            SortOps* ops = ops_for_sort(var_sort(v));
+            if (!ops) continue;
+
+            bool ok = true;
+            std::vector<uint8_t> in_var(lits.size(), 0);
+            std::vector<BoundRec> lower;
+            std::vector<BoundRec> upper;
+            size_t dropped_count = 0;
+
+            for (size_t i = 0; i < lits.size(); ++i) {
+                const FoLit& l = lits[i];
+                const bool occ = arena.occurs_var(v, l.lhs) ||
+                                 (l.is_eq && arena.occurs_var(v, l.rhs));
+                if (!occ) continue;
+
+                // Variable must occur ONLY in linear order comparison literals `<`/`<=`/`>`/`>=`
+                // of matching sort — NEVER in equalities, disequalities, or UF predicates!
+                if (l.is_eq) { ok = false; break; }
+                int cmp_kind = -1;
+                const SortOps* cops = ops_for_cmp_sym(arena.sym_of(l.lhs), cmp_kind);
+                if (cops != ops || arena.arity_of(l.lhs) != 2) { ok = false; break; }
+
+                const uint32_t off = arena.node(l.lhs).args_offset;
+                FoTermId lt_a = arena.arg_at(off, 0);
+                FoTermId lt_b = arena.arg_at(off, 1);
+                bool eff_pos = l.positive;
+                if (cmp_kind == 1) { std::swap(lt_a, lt_b); eff_pos = !eff_pos; }      // <=
+                else if (cmp_kind == 2) { std::swap(lt_a, lt_b); }                     // >
+                else if (cmp_kind == 3) { eff_pos = !eff_pos; }                        // >=
+
+                AffineExpr diff;
+                diff.sort_id = ops->sort_id;
+                diff.is_real = ops->is_real;
+                if (!extract_affine(arena, lt_a, *ops, Rational::one(), diff, 0) ||
+                    !extract_affine(arena, lt_b, *ops, Rational::mone(), diff, 0)) {
+                    ok = false;
+                    break;
+                }
+                diff.terms.erase(
+                    std::remove_if(diff.terms.begin(), diff.terms.end(),
+                                   [](const auto& kv) { return kv.second.is_zero(); }),
+                    diff.terms.end());
+
+                if (diff.terms.empty()) {
+                    // Variable cancelled out syntactically; let simplify_clause_arith handle it.
+                    ok = false;
+                    break;
+                }
+
+                // Exact Int GCD floor reduction (`g * K + c_0 < 0  <=>  K + floor(c_0 / g) < 0`)
+                // so e.g. `2*X < 2*a` reduces to `X < a` (`|c_X| == 1`).
+                if (!ops->is_real) {
+                    Rational g = diff.terms[0].second.abs();
+                    for (size_t k = 1; k < diff.terms.size(); ++k) {
+                        g = g.gcd(diff.terms[k].second.abs());
+                    }
+                    if (g > Rational::one()) {
+                        diff.constant = diff.constant.div(g).floor();
+                        for (auto& kv : diff.terms) kv.second = kv.second.div(g);
+                    }
+                }
+
+                // Find `v` as a top-level linear monomial and verify strict occurs-check
+                // against ALL other monomials in `diff`!
+                size_t v_pos = diff.terms.size();
+                for (size_t k = 0; k < diff.terms.size(); ++k) {
+                    if (diff.terms[k].first == v) {
+                        v_pos = k;
+                    } else if (arena.occurs_var(v, diff.terms[k].first)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok || v_pos == diff.terms.size()) { ok = false; break; }
+
+                const Rational c_v = diff.terms[v_pos].second;
+                if (c_v.is_zero()) { ok = false; break; }
+                // Strict Int unit-coefficient requirement: `|c_v| == 1` over Int; any nonzero over Real!
+                if (!ops->is_real && !c_v.is_one() && !c_v.is_mone()) { ok = false; break; }
+
+                // Isolate `X` relative to `b = -R / c_v`:
+                //   eff_pos && c_v > 0:  X <  b   (strict upper bound)
+                //   eff_pos && c_v < 0:  b <  X   (strict lower bound)
+                //  !eff_pos && c_v > 0:  b <= X   (non-strict lower bound)
+                //  !eff_pos && c_v < 0:  X <= b   (non-strict upper bound)
+                const Rational neg_inv = c_v.negate().inverse();
+                AffineExpr bound;
+                bound.sort_id = ops->sort_id;
+                bound.is_real = ops->is_real;
+                bound.constant = diff.constant.mul(neg_inv);
+                bound.terms.reserve(diff.terms.size() - 1);
+                for (size_t k = 0; k < diff.terms.size(); ++k) {
+                    if (k == v_pos) continue;
+                    bound.terms.emplace_back(diff.terms[k].first, diff.terms[k].second.mul(neg_inv));
+                }
+
+                const bool is_upper = (eff_pos == !c_v.is_negative());
+                const bool is_strict = eff_pos;
+                if (is_upper) {
+                    upper.push_back(BoundRec{is_strict, std::move(bound)});
+                } else {
+                    lower.push_back(BoundRec{is_strict, std::move(bound)});
+                }
+                in_var[i] = 1;
+                ++dropped_count;
+            }
+
+            if (!ok || dropped_count == 0) continue;
+
+            const uint64_t pairs64 = static_cast<uint64_t>(lower.size()) * static_cast<uint64_t>(upper.size());
+            if (pairs64 > max_pairs) continue;
+            const uint32_t pairs = static_cast<uint32_t>(pairs64);
+
+            // Prevent clause length blowup.
+            const size_t new_len = (lits.size() - dropped_count) + pairs;
+            if (new_len > std::max<size_t>(lits.size() + 2, 12)) continue;
+
+            // Prefer single-sided drops (pairs == 0), then smallest pair count, then more dropped lits.
+            if (!found_best ||
+                pairs < best_pairs ||
+                (pairs == best_pairs && dropped_count > best_dropped_lits) ||
+                (pairs == best_pairs && dropped_count == best_dropped_lits && v < best_var)) {
+                found_best = true;
+                best_var = v;
+                best_ops = ops;
+                best_pairs = pairs;
+                best_dropped_lits = dropped_count;
+                best_in_var = std::move(in_var);
+                best_lower = std::move(lower);
+                best_upper = std::move(upper);
+            }
+        }
+
+        if (!found_best || !best_ops) break;
+
+        // Build replacement clause for eliminating `best_var`!
+        std::vector<FoLit> next_lits;
+        next_lits.reserve((lits.size() - best_dropped_lits) + best_pairs);
+        for (size_t i = 0; i < lits.size(); ++i) {
+            if (!best_in_var[i]) next_lits.push_back(lits[i]);
+        }
+
+        bool rebuild_ok = true;
+        bool became_taut = false;
+        FoSymId lt_sym = (best_pairs > 0) ? ensure_lt_pred(arena, *best_ops) : kNoSym;
+        if (best_pairs > 0 && lt_sym == kNoSym) rebuild_ok = false;
+
+        // Exact pairwise Fourier-Motzkin elimination over universal clause `∀X. (L(X) ∨ U(X) ∨ C)`:
+        //   1. `s < X  ∨ X < t`:   Real & Int -> `s < t`        (eff_pos = true,  D = s - t < 0)
+        //   2. `s <= X ∨ X < t`:   Real & Int -> `s <= t`       (eff_pos = false, D = t - s < 0)
+        //   3. `s < X  ∨ X <= t`:  Real & Int -> `s <= t`       (eff_pos = false, D = t - s < 0)
+        //   4. `s <= X ∨ X <= t`:  Real -> `s <= t`             (eff_pos = false, D = t - s < 0)
+        //                          Int  -> `s <= t + 1`         (eff_pos = false, D = (t + 1) - s < 0)
+        for (const BoundRec& lb : best_lower) {
+            if (!rebuild_ok || became_taut) break;
+            for (const BoundRec& ub : best_upper) {
+                AffineExpr diff;
+                diff.sort_id = best_ops->sort_id;
+                diff.is_real = best_ops->is_real;
+                bool eff_pos = false;
+
+                if (lb.strict && ub.strict) {
+                    // `s < t`  <=>  `+(s - t < 0)` (both Real and Int!)
+                    eff_pos = true;
+                    diff.add_affine(lb.expr, Rational::one());
+                    diff.add_affine(ub.expr, Rational::mone());
+                } else {
+                    // `s <= t`  <=>  `¬(t - s < 0)` (Real, or Int when at least one bound is strict)
+                    // `s <= t + 1` <=> `¬((t + 1) - s < 0)` (Int when BOTH bounds are non-strict!)
+                    eff_pos = false;
+                    diff.add_affine(ub.expr, Rational::one());
+                    diff.add_affine(lb.expr, Rational::mone());
+                    if (!best_ops->is_real && !lb.strict && !ub.strict) {
+                        diff.constant = diff.constant.add(Rational::one());
+                    }
+                }
+
+                diff.terms.erase(
+                    std::remove_if(diff.terms.begin(), diff.terms.end(),
+                                   [](const auto& kv) { return kv.second.is_zero(); }),
+                    diff.terms.end());
+
+                if (diff.terms.size() > kMaxAffineTerms) {
+                    rebuild_ok = false;
+                    break;
+                }
+
+                // Pure constant comparison after cancellation!
+                if (diff.terms.empty()) {
+                    const bool lt_true = diff.constant.is_negative();
+                    const bool holds = eff_pos ? lt_true : !lt_true;
+                    if (holds) {
+                        became_taut = true;
+                        break;
+                    }
+                    // Literal is identically FALSE -> omit from disjunction!
+                    continue;
+                }
+
+                // Normalize GCD before rebuilding so terms stay compact and canonical.
+                Rational g = diff.terms[0].second.abs();
+                for (size_t k = 1; k < diff.terms.size(); ++k) {
+                    g = g.gcd(diff.terms[k].second.abs());
+                }
+                if (!best_ops->is_real) {
+                    if (g > Rational::one()) {
+                        diff.constant = diff.constant.div(g).floor();
+                        for (auto& kv : diff.terms) kv.second = kv.second.div(g);
+                    }
+                } else {
+                    Rational gall = diff.constant.is_zero() ? g : g.gcd(diff.constant.abs());
+                    if (!gall.is_zero() && !gall.is_one()) {
+                        diff.scale(gall.inverse());
+                    }
+                }
+
+                AffineExpr lhs_aff, rhs_aff;
+                lhs_aff.sort_id = rhs_aff.sort_id = best_ops->sort_id;
+                lhs_aff.is_real = rhs_aff.is_real = best_ops->is_real;
+                for (const auto& [m, c] : diff.terms) {
+                    if (!c.is_negative()) lhs_aff.terms.emplace_back(m, c);
+                    else rhs_aff.terms.emplace_back(m, c.negate());
+                }
+                if (!lhs_aff.terms.empty() && !rhs_aff.terms.empty()) {
+                    if (diff.constant.is_negative()) rhs_aff.constant = diff.constant.negate();
+                    else lhs_aff.constant = diff.constant;
+                } else if (!lhs_aff.terms.empty()) {
+                    rhs_aff.constant = diff.constant.negate();
+                } else {
+                    lhs_aff.constant = diff.constant;
+                }
+
+                FoTermId nl = kNullTerm, nr = kNullTerm;
+                if (!rebuild_affine(arena, *best_ops, lhs_aff, nl) ||
+                    !rebuild_affine(arena, *best_ops, rhs_aff, nr)) {
+                    rebuild_ok = false;
+                    break;
+                }
+                FoTermId atom = arena.mk_app(lt_sym, std::array<FoTermId, 2>{nl, nr});
+                next_lits.push_back(FoLit{eff_pos, false, atom, kNullTerm});
+            }
+        }
+
+        if (!rebuild_ok) break;
+        if (became_taut) {
+            if (out_elims) ++(*out_elims);
+            return ArithSimpResult::Tautology;
+        }
+
+        lits = std::move(next_lits);
+        any_eliminated = true;
+        if (out_elims) ++(*out_elims);
+
+        // Re-simplify arithmetic after eliminating `best_var`.
+        ArithSimpResult sr = simplify_clause_arith(arena, lits);
+        if (sr == ArithSimpResult::Tautology) {
+            return ArithSimpResult::Tautology;
+        }
+    }
+
+    return any_eliminated ? ArithSimpResult::Modified : ArithSimpResult::Unchanged;
+}
+
 bool FoArithContext::abstract_clause_subterms(FoTermArena& arena,
                                               std::vector<FoLit>& lits,
                                               uint32_t max_abs_per_clause,

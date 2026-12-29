@@ -318,7 +318,8 @@ void finalize_clause_meta(const FoTermArena& arena,
                           FoClause& cl,
                           bool smart_selection,
                           const FoArithContext* arith,
-                          bool shield_abstraction) {
+                          bool shield_abstraction,
+                          FoLitSelection sel_override) {
     uint32_t w = 0;
     for (const FoLit& l : cl.lits) {
         w += arena.weight_of(l.lhs);
@@ -335,14 +336,18 @@ void finalize_clause_meta(const FoTermArena& arena,
         }
     }
 
-    // Literal selection (Vampire SelectMaxLComplexG-inspired, 100% refutationally complete):
-    //   - Always select a ground negative literal if one exists.
-    //   - For non-ground negative literals, avoid selecting a strictly KBO-dominated negative
-    //     equality `f(X) != f(Y)` or pure-variable predicate `¬P(X, Y)` (which causes blind
-    //     generative explosion instead of matching the heavier defining head literal!).
-    //   - If no good negative literal is selected, fall back to ALL KBO-maximal literals!
+    // Literal selection (all 4 modes are 100% refutationally complete):
+    //   - SmartKBO: Vampire SelectMaxLComplexG-inspired (avoids KBO-dominated neg eq / all-var neg pred)
+    //   - ClassicNeg: Classic negative selection (prefers negative predicates)
+    //   - HeavyNegAll: Heaviest negative literal without +100 pred bias over neg equalities
+    //   - PureMaximal: No negative selection; select all KBO/LPO-maximal literals
     cl.eligible_lits.clear();
     if (cl.lits.empty()) return;
+
+    const FoLitSelection eff_sel =
+        (sel_override == FoLitSelection::SmartKBO && !smart_selection)
+            ? FoLitSelection::ClassicNeg
+            : sel_override;
 
     auto is_all_var_args = [&](FoTermId atom) noexcept {
         if (is_var(atom)) return true;
@@ -352,38 +357,43 @@ void finalize_clause_meta(const FoTermArena& arena,
         return true;
     };
 
-    int best_neg = -1;
-    uint32_t best_neg_score = 0;
-    for (size_t i = 0; i < cl.lits.size(); ++i) {
-        const FoLit& l = cl.lits[i];
-        if (!l.positive) {
-            if (arith && shield_abstraction && arith->is_shielded_abstraction_lit(arena, cl.lits, i)) {
-                continue;
-            }
-            const bool ground = arena.is_ground(l.lhs) && (!l.is_eq || arena.is_ground(l.rhs));
-            if (smart_selection && !ground && (l.is_eq || is_all_var_args(l.lhs))) {
-                bool dominated_by_pos = false;
-                for (size_t j = 0; j < cl.lits.size(); ++j) {
-                    if (j != i && cl.lits[j].positive &&
-                        lit_kbo_compare(arena, cl.lits[j], l) == KboOrd::GT) {
-                        dominated_by_pos = true;
-                        break;
-                    }
+    if (eff_sel != FoLitSelection::PureMaximal) {
+        int best_neg = -1;
+        uint32_t best_neg_score = 0;
+        for (size_t i = 0; i < cl.lits.size(); ++i) {
+            const FoLit& l = cl.lits[i];
+            if (!l.positive) {
+                if (arith && shield_abstraction && arith->is_shielded_abstraction_lit(arena, cl.lits, i)) {
+                    continue;
                 }
-                if (dominated_by_pos) continue;
-            }
-            uint32_t sc = arena.weight_of(l.lhs) + (l.is_eq ? arena.weight_of(l.rhs) : 0u);
-            if (!l.is_eq) sc += 100u;
-            if (ground) sc += 1000u;
-            if (best_neg < 0 || sc > best_neg_score) {
-                best_neg = static_cast<int>(i);
-                best_neg_score = sc;
+                const bool ground = arena.is_ground(l.lhs) && (!l.is_eq || arena.is_ground(l.rhs));
+                const bool check_dom =
+                    (eff_sel == FoLitSelection::SmartKBO && !ground) ||
+                    (eff_sel == FoLitSelection::HeavyNegAll && !ground && !l.is_eq && is_all_var_args(l.lhs));
+                if (check_dom) {
+                    bool dominated_by_pos = false;
+                    for (size_t j = 0; j < cl.lits.size(); ++j) {
+                        if (j != i && cl.lits[j].positive &&
+                            lit_kbo_compare(arena, cl.lits[j], l) == KboOrd::GT) {
+                            dominated_by_pos = true;
+                            break;
+                        }
+                    }
+                    if (dominated_by_pos) continue;
+                }
+                uint32_t sc = arena.weight_of(l.lhs) + (l.is_eq ? arena.weight_of(l.rhs) : 0u);
+                if (!l.is_eq && eff_sel != FoLitSelection::HeavyNegAll) sc += 100u;
+                if (ground) sc += 1000u;
+                if (best_neg < 0 || sc > best_neg_score) {
+                    best_neg = static_cast<int>(i);
+                    best_neg_score = sc;
+                }
             }
         }
-    }
-    if (best_neg >= 0) {
-        cl.eligible_lits.push_back(static_cast<uint32_t>(best_neg));
-        return;
+        if (best_neg >= 0) {
+            cl.eligible_lits.push_back(static_cast<uint32_t>(best_neg));
+            return;
+        }
     }
 
     // No negative literal selected: select all KBO-maximal literals (positive or negative).
@@ -433,11 +443,43 @@ bool splits_subset(const std::vector<uint32_t>& sub, const std::vector<uint32_t>
     return i == sub.size();
 }
 
-bool is_extensionality_clause(const FoTermArena& /*arena*/, const FoClause& cl, uint32_t& out_eq_idx) noexcept {
+bool is_extensionality_clause(const FoTermArena& arena, const FoClause& cl, uint32_t& out_eq_idx) noexcept {
     if (cl.lits.size() < 2 || cl.lits.size() > 4) return false;
+    auto check_term_vars = [&](auto& self, FoTermId t, FoTermId vx, FoTermId vy,
+                               bool& seen_x, bool& seen_y) noexcept -> bool {
+        if (is_var(t)) {
+            if (t == vx) { seen_x = true; return true; }
+            if (t == vy) { seen_y = true; return true; }
+            return false;
+        }
+        if (arena.is_ground(t)) return true;
+        const uint32_t off = arena.node(t).args_offset;
+        const uint16_t ar = arena.arity_of(t);
+        for (uint16_t i = 0; i < ar; ++i) {
+            if (!self(self, arena.arg_at(off, i), vx, vy, seen_x, seen_y)) return false;
+        }
+        return true;
+    };
     for (size_t i = 0; i < cl.lits.size(); ++i) {
         const FoLit& l = cl.lits[i];
-        if (l.is_eq && l.positive && is_var(l.lhs) && is_var(l.rhs) && l.lhs != l.rhs) {
+        if (!l.is_eq || !l.positive || !is_var(l.lhs) || !is_var(l.rhs) || l.lhs == l.rhs) continue;
+        // True extensionality (`X = Y ∨ C(X, Y)`): no extra free variables outside `{X, Y}`,
+        // both `X` and `Y` occur in `C`, and `C` contains no positive equality (avoids firing
+        // on array read-over-write `I = J ∨ select(store(A,I,E),J) = select(A,J)`!).
+        bool seen_x = false;
+        bool seen_y = false;
+        bool ok = true;
+        for (size_t j = 0; j < cl.lits.size(); ++j) {
+            if (j == i) continue;
+            const FoLit& ol = cl.lits[j];
+            if (ol.is_eq && ol.positive) { ok = false; break; }
+            if (!check_term_vars(check_term_vars, ol.lhs, l.lhs, l.rhs, seen_x, seen_y) ||
+                (ol.is_eq && !check_term_vars(check_term_vars, ol.rhs, l.lhs, l.rhs, seen_x, seen_y))) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok && seen_x && seen_y) {
             out_eq_idx = static_cast<uint32_t>(i);
             return true;
         }

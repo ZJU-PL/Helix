@@ -167,14 +167,16 @@ struct VecU32Hash {
 };
 
 // Compact Discrimination Tree supporting BOTH generalization queries (Demodulation)
-// AND full unification queries (Superposition & Binary Resolution) with dead-entry compaction!
-// Uses tiny flat child vectors instead of per-node hash maps for low memory and cache locality.
+// AND full unification queries (Superposition & Binary Resolution) with dead-entry compaction
+// and O(1) root-symbol dispatch / fast-reject before term serialization!
 template <typename EntryT>
 class FoDiscTree {
 public:
     static constexpr uint32_t kWildToken = 0xFFFFFFFFu;
 
     FoDiscTree() { nodes_.emplace_back(); }
+
+    bool has_entries() const noexcept { return has_any_entries_; }
 
     void insert(const FoTermArena& arena, FoTermId key_term, EntryT entry) {
         scratch_ins_.clear();
@@ -186,43 +188,67 @@ public:
                 next_id = static_cast<uint32_t>(nodes_.size());
                 nodes_.emplace_back();
                 nodes_[cur].children.push_back(ChildEdge{tok, ar, next_id});
+                if (cur == 0) {
+                    if (tok == kWildToken) {
+                        root_wild_child_ = next_id;
+                    } else {
+                        if (tok >= root_sym_child_.size()) {
+                            root_sym_child_.resize(static_cast<size_t>(tok) + 1, kNoNode);
+                        }
+                        root_sym_child_[tok] = next_id;
+                    }
+                }
             }
             cur = next_id;
         }
         nodes_[cur].entries.push_back(std::move(entry));
+        has_any_entries_ = true;
     }
 
     void query_generalizations(const FoTermArena& arena,
                                FoTermId target,
                                std::vector<EntryT>& out) const {
-        if (nodes_.empty() || is_var(target)) return;
+        if (!has_any_entries_ || nodes_.empty() || is_var(target)) return;
+        const FoSymId rsym = arena.sym_of(target);
+        const uint32_t sc = (rsym < root_sym_child_.size()) ? root_sym_child_[rsym] : kNoNode;
+        if (root_wild_child_ == kNoNode && sc == kNoNode) return;
         scratch_tokens_.clear();
         scratch_skip_.clear();
         serialize_with_skips(arena, target, scratch_tokens_, scratch_skip_);
         query_gen_rec(0, 0, scratch_tokens_, scratch_skip_, out);
     }
 
-    void query_unifiable(const FoTermArena& arena,
+    // Returns true iff `max_out` truncation cap was reached.
+    bool query_unifiable(const FoTermArena& arena,
                          FoTermId query_term,
                          std::vector<EntryT>& out,
                          size_t max_out = 4096) const {
-        if (nodes_.empty()) return;
+        if (!has_any_entries_ || nodes_.empty()) return false;
+        if (!is_var(query_term)) {
+            const FoSymId rsym = arena.sym_of(query_term);
+            const uint32_t sc = (rsym < root_sym_child_.size()) ? root_sym_child_[rsym] : kNoNode;
+            if (root_wild_child_ == kNoNode && sc == kNoNode) return false;
+        }
         scratch_tokens_.clear();
         scratch_skip_.clear();
         serialize_with_skips(arena, query_term, scratch_tokens_, scratch_skip_);
         query_unif_rec(0, 0, scratch_tokens_, scratch_skip_, out, max_out);
+        return out.size() >= max_out;
     }
 
     template <typename Pred>
     void compact(Pred&& is_live_entry) {
+        bool any = false;
         for (Node& nd : nodes_) {
             if (!nd.entries.empty()) {
                 nd.entries.erase(
                     std::remove_if(nd.entries.begin(), nd.entries.end(),
                                    [&](const EntryT& e) { return !is_live_entry(e); }),
                     nd.entries.end());
+                if (!nd.entries.empty()) any = true;
             }
         }
+        has_any_entries_ = any;
     }
 
 private:
@@ -240,6 +266,10 @@ private:
     };
 
     uint32_t find_child(uint32_t node_id, uint32_t tok) const noexcept {
+        if (node_id == 0) {
+            if (tok == kWildToken) return root_wild_child_;
+            return (tok < root_sym_child_.size()) ? root_sym_child_[tok] : kNoNode;
+        }
         for (const ChildEdge& ch : nodes_[node_id].children) {
             if (ch.tok == tok) return ch.child;
         }
@@ -338,6 +368,9 @@ private:
     }
 
     std::vector<Node> nodes_;
+    std::vector<uint32_t> root_sym_child_;
+    uint32_t root_wild_child_ = kNoNode;
+    bool has_any_entries_ = false;
     mutable std::vector<std::pair<uint32_t, uint16_t>> scratch_ins_;
     mutable std::vector<uint32_t> scratch_tokens_;
     mutable std::vector<uint32_t> scratch_skip_;
@@ -991,9 +1024,11 @@ public:
                      InprocInductState* induct_state,
                      FoProofRecorder* proof,
                      const std::unordered_map<uint32_t, uint32_t>* orig_assert_to_pid,
-                     TimeoutHandler* timeout, TimeoutHandler* parent_timeout = nullptr)
+                     TimeoutHandler* timeout, TimeoutHandler* parent_timeout = nullptr,
+                     std::span<const uint32_t> origin_map = {})
         : arena_(arena), cfg_(cfg), stats_(stats), tctx_(tctx),
           arith_ctx_(arith_ctx), orig_assertions_(orig_assertions),
+          origin_map_(origin_map),
           induct_state_(induct_state), proof_(proof),
           orig_assert_to_pid_(orig_assert_to_pid),
           timeout_(timeout), parent_timeout_(parent_timeout),
@@ -1075,7 +1110,8 @@ public:
             std::vector<uint32_t> orig = (i < init_origins.size()) ? init_origins[i] : std::vector<uint32_t>{};
             uint32_t pid = (init_proof_ids && i < init_proof_ids->size()) ? (*init_proof_ids)[i] : kNoProofStep;
             uint8_t gdist = seed_set.count(static_cast<uint32_t>(i)) ? 0u : 255u;
-            if (ingest_clause(std::move(copy), {}, std::move(orig), true, gdist, pid, nullptr, nullptr, /*allow_abs=*/false)) {
+            if (ingest_clause(std::move(copy), {}, std::move(orig), true, gdist, pid, nullptr, nullptr,
+                              /*allow_abs=*/false, /*is_input=*/true)) {
                 if (has_th) avatar_.set_defer_theory_check(false);
                 stats_.unsat_proved = true;
                 return true;
@@ -1106,21 +1142,40 @@ public:
     }
 
     bool saturated() const noexcept {
-        return saturated_ && !lrs_dropped_any_ && !limit_dropped_any_;
+        return saturated_ && !lrs_dropped_any_ && !limit_dropped_any_ &&
+               !inference_truncated_ && !hit_step_cap_;
     }
+
+    // Strict soundness predicate for claiming pure-FO `LBool::SAT` on complete saturation:
+    // requires empty passive queue, ZERO drops/pruning/truncations/caps, ZERO AVATAR splits,
+    // ZERO subterm abstractions, and clean Discount mode.
+    bool saturated_for_sat() const noexcept {
+        return saturated() &&
+               avatar_.num_splits() == 0 &&
+               !cfg_.otter_passive_units &&
+               stats_.subterm_abstractions == 0 &&
+               !is_expired();
+    }
+
+    uint64_t avatar_splits_count() const noexcept { return avatar_.num_splits(); }
 
     const std::vector<uint32_t>& unsat_origins() const noexcept { return unsat_origins_; }
 
     LBool run(uint64_t given_limit) {
         saturated_ = false;
+        hit_step_cap_ = false;
         uint64_t picks = 0;
         const uint64_t start_given = stats_.given_clauses;
         const uint64_t start_gen = stats_.generated_clauses;
         while (true) {
-            if (is_expired()) return LBool::UNKNOWN;
+            if (is_expired()) {
+                hit_step_cap_ = true;
+                return LBool::UNKNOWN;
+            }
             const uint64_t given_in_run = stats_.given_clauses - start_given;
             if (given_in_run >= given_limit ||
                 stats_.generated_clauses - start_gen >= cfg_.max_generated_clauses) {
+                hit_step_cap_ = true;
                 return LBool::UNKNOWN;
             }
 
@@ -1160,11 +1215,12 @@ public:
             simp.splits = g->splits;
             simp.origins = g->origins;
             simp.proof_id = g->proof_id;
+            simp.fv = g->fv;
             bool became_taut = false;
             bool became_subsumed = false;
             bool modified = forward_simplify(simp, became_taut, became_subsumed);
             if (became_taut || became_subsumed) {
-                g->is_dead = true;
+                mark_dead(gid);
                 continue;
             }
             if (simp.lits.empty()) {
@@ -1172,12 +1228,12 @@ public:
                     stats_.unsat_proved = true;
                     return LBool::UNSAT;
                 }
-                g->is_dead = true;
+                mark_dead(gid);
                 continue;
             }
             if (modified) {
                 uint8_t gd = g->goal_dist;
-                g->is_dead = true;
+                mark_dead(gid);
                 if (ingest_clause(std::move(simp.lits), std::move(simp.splits),
                                   std::move(simp.origins), true, gd, simp.proof_id)) {
                     stats_.unsat_proved = true;
@@ -1199,21 +1255,29 @@ public:
                 }
             }
 
-            if ((stats_.given_clauses & 511u) == 0) {
-                compact_dead_indices();
+            if ((stats_.given_clauses & 511u) == 0 ||
+                (live_passive_count_ > cfg_.soft_retained_clause_watermark &&
+                 (stats_.given_clauses & 63u) == 0)) {
+                compact_dead_indices(gid);
             }
 
             // Backward simplification of Active by `g` (only when `g.splits ⊆ target.splits`).
-            std::vector<GenClause> bwd_requeue;
-            backward_simplify(*g, bwd_requeue);
-            if (is_expired()) return LBool::UNKNOWN;
+            bwd_requeue_.clear();
+            backward_simplify(*g, bwd_requeue_);
+            if (is_expired()) {
+                hit_step_cap_ = true;
+                return LBool::UNKNOWN;
+            }
 
             // Add `g` to Active and indices.
             activate_clause(gid);
 
             // Re-ingest clauses rewritten by backward demodulation / unit resolution.
-            for (GenClause& gc : bwd_requeue) {
-                if (is_expired()) return LBool::UNKNOWN;
+            for (GenClause& gc : bwd_requeue_) {
+                if (is_expired()) {
+                    hit_step_cap_ = true;
+                    return LBool::UNKNOWN;
+                }
                 uint8_t ngd = (g->goal_dist < 4) ? static_cast<uint8_t>(g->goal_dist + 1) : 255u;
                 if (ingest_clause(std::move(gc.lits), std::move(gc.splits),
                                   std::move(gc.origins), true, ngd, kNoProofStep,
@@ -1226,12 +1290,13 @@ public:
             if (g->is_dead || g->is_frozen || !g->is_active) continue;
 
             // Generating inferences between `g` and Active!
-            std::vector<GenClause> generated;
-            generate_inferences(*g, generated);
+            generated_.clear();
+            generate_inferences(*g, generated_);
             const uint8_t child_gd = (g->goal_dist < 5) ? static_cast<uint8_t>(g->goal_dist + 1) : 255u;
 
-            for (GenClause& gc : generated) {
+            for (GenClause& gc : generated_) {
                 if (is_expired() || stats_.generated_clauses >= cfg_.max_generated_clauses) {
+                    hit_step_cap_ = true;
                     return LBool::UNKNOWN;
                 }
                 if (ingest_clause(std::move(gc.lits), std::move(gc.splits),
@@ -1343,6 +1408,16 @@ private:
         goal_syms_.resize(nsyms, 0u);
     }
 
+    void mark_dead(uint32_t cid) noexcept {
+        FoClause* c = clauses_[cid].get();
+        if (!c || c->is_dead) return;
+        if (!c->is_active && !c->is_frozen && !c->is_backup && live_passive_count_ > 0) {
+            --live_passive_count_;
+        }
+        c->is_dead = true;
+        c->is_active = false;
+    }
+
     uint32_t alloc_clause(std::vector<FoLit> lits,
                           std::vector<uint32_t> splits,
                           std::vector<uint32_t> origins,
@@ -1361,7 +1436,7 @@ private:
         cl->is_backup = is_backup;
         cl->goal_dist = goal_dist;
         if (!is_backup) {
-            finalize_clause_meta(arena_, *cl, cfg_.smart_selection, arith_ctx_, shield_abs());
+            finalize_clause_meta(arena_, *cl, cfg_.smart_selection, arith_ctx_, shield_abs(), cfg_.lit_selection);
             ++stats_.generated_clauses;
         }
         clauses_.push_back(std::move(cl));
@@ -1452,6 +1527,7 @@ private:
         if (!c || c->is_dead || c->is_active || c->is_frozen || c->is_backup) return;
         age_q_.push_back(cid);
         weight_q_.push(WeightItem{clause_priority_score(*c), cid});
+        ++live_passive_count_;
     }
 
     uint32_t pop_next_passive(uint64_t pick_idx) {
@@ -1482,6 +1558,7 @@ private:
     void freeze_clause(uint32_t cid) {
         FoClause* c = clauses_[cid].get();
         if (!c || c->is_dead || c->is_frozen || c->is_backup) return;
+        if (!c->is_active && live_passive_count_ > 0) --live_passive_count_;
         c->is_frozen = true;
         c->is_active = false;
         for (uint32_t comp : c->splits) {
@@ -1512,7 +1589,8 @@ private:
         for (uint32_t rcomp : so.removed_comps) {
             if (auto it = clauses_by_comp_.find(rcomp); it != clauses_by_comp_.end()) {
                 for (uint32_t cid : it->second) {
-                    if (!clauses_[cid]->is_dead && !clauses_[cid]->is_frozen && !clauses_[cid]->is_backup) {
+                    FoClause* rc = clauses_[cid].get();
+                    if (rc && !rc->is_dead && !rc->is_frozen && !rc->is_backup) {
                         freeze_clause(cid);
                     }
                 }
@@ -1572,7 +1650,7 @@ private:
             c->is_dead = false;
             c->is_active = false;
             c->is_frozen = false;
-            finalize_clause_meta(arena_, *c, cfg_.smart_selection, arith_ctx_, shield_abs());
+            finalize_clause_meta(arena_, *c, cfg_.smart_selection, arith_ctx_, shield_abs(), cfg_.lit_selection);
             for (uint32_t s : c->splits) {
                 clauses_by_comp_[s].push_back(cid);
             }
@@ -1632,7 +1710,8 @@ private:
                        uint32_t incoming_pid = kNoProofStep,
                        const char* rule_name = nullptr,
                        const std::vector<uint32_t>* parent_pids = nullptr,
-                       bool allow_abs = true) {
+                       bool allow_abs = true,
+                       bool is_input = false) {
         uint32_t cur_pid = incoming_pid;
         const bool shield = shield_abs();
 
@@ -1646,7 +1725,7 @@ private:
             return handle_empty_clause_event(splits, origins, cur_pid);
         }
 
-        // Non-ground Linear Arithmetic constant folding, cancellation & GVE during saturation!
+        // Non-ground Linear Arithmetic constant folding, cancellation, GVE & INE during saturation!
         if (arith_ctx_ && arith_ctx_->has_arith()) {
             ArithSimpResult asr = arith_ctx_->simplify_clause_arith(
                 arena_, lits, &stats_.arith_simplifications);
@@ -1668,6 +1747,17 @@ private:
                     if (lits.empty()) return handle_empty_clause_event(splits, origins, cur_pid);
                 }
             }
+            if (cfg_.enable_ine) {
+                ArithSimpResult ir = arith_ctx_->apply_ine(
+                    arena_, lits, /*max_pairs=*/4, &stats_.ine_eliminations);
+                sync_sym_tables();
+                if (ir == ArithSimpResult::Tautology) return false;
+                if (ir == ArithSimpResult::Modified) {
+                    if (normalize_clause_lits(arena_, lits, arith_ctx_, shield)) return false;
+                    if (proof_) cur_pid = proof_->record_step("ine", {cur_pid}, lits);
+                    if (lits.empty()) return handle_empty_clause_event(splits, origins, cur_pid);
+                }
+            }
             // Bounded subterm abstraction on small derived mixed UF + Arith clauses.
             if (allow_abs && shield && derived_abs_count_ < 64 && lits.size() <= 3) {
                 if (arith_ctx_->abstract_clause_subterms(
@@ -1680,7 +1770,37 @@ private:
             }
         }
 
-        if (lits.size() > cfg_.max_clause_lits) {
+        // Try AVATAR splitting BEFORE dropping long/heavy clauses so e.g. 201-literal ground
+        // EPR goal disjunctions split cleanly into 201 unit components instead of being dropped!
+        if (cfg_.enable_avatar && allow_split && lits.size() >= 2 &&
+            (is_input || lits.size() > cfg_.max_clause_lits)) {
+            uint32_t split_pid = proof_ ? proof_->record_step("avatar_split", {cur_pid}, lits) : kNoProofStep;
+            auto so = avatar_.try_split(arena_, lits, splits, origins, split_pid);
+            if (so.sat_unsat) {
+                stats_.avatar_splits = avatar_.num_splits();
+                stats_.avatar_conflicts = avatar_.num_sat_conflicts();
+                stats_.avatar_theory_conflicts = avatar_.num_theory_conflicts();
+                unsat_origins_ = std::move(so.unsat_origins);
+                if (proof_) {
+                    std::vector<uint32_t> pp = so.unsat_proof_ids;
+                    if (pp.empty() && split_pid != kNoProofStep) pp.push_back(split_pid);
+                    uint32_t rpid = proof_->record_step(
+                        so.theory_involved ? "avatar_theory_refutation" : "avatar_refutation",
+                        std::move(pp), {});
+                    proof_->set_refutation(rpid);
+                }
+                return true;
+            }
+            if (so.did_split) {
+                return apply_avatar_diff(so);
+            }
+        }
+
+        if (!is_input && lits.size() > cfg_.max_clause_lits) {
+            limit_dropped_any_ = true;
+            return false;
+        }
+        if (is_input && lits.size() > 4096) {
             limit_dropped_any_ = true;
             return false;
         }
@@ -1696,8 +1816,8 @@ private:
         tmp.splits = std::move(splits);
         tmp.origins = std::move(origins);
         tmp.proof_id = cur_pid;
-        finalize_clause_meta(arena_, tmp, cfg_.smart_selection, arith_ctx_, shield);
-        if (tmp.lits.size() > 1) {
+        finalize_clause_meta(arena_, tmp, cfg_.smart_selection, arith_ctx_, shield, cfg_.lit_selection);
+        if (!is_input && tmp.lits.size() > 1) {
             if (tmp.weight > cfg_.max_clause_weight) {
                 limit_dropped_any_ = true;
                 return false;
@@ -1726,8 +1846,8 @@ private:
 
         // Ground Global Subsumption: strengthen/prune ground literals using accumulated ground SAT clauses!
         {
-            std::vector<uint32_t> gs_pids;
-            int gs_rc = global_sub_.simplify(arena_, tmp.lits, tmp.origins, proof_ ? &gs_pids : nullptr);
+            gs_pids_.clear();
+            int gs_rc = global_sub_.simplify(arena_, tmp.lits, tmp.origins, proof_ ? &gs_pids_ : nullptr);
             if (gs_rc == 3) {
                 unsat_origins_ = global_sub_.unsat_origins();
                 if (proof_) {
@@ -1744,19 +1864,19 @@ private:
             if (gs_rc == 1) {
                 if (normalize_clause_lits(arena_, tmp.lits, arith_ctx_, shield)) return false;
                 if (proof_) {
-                    gs_pids.push_back(tmp.proof_id);
-                    tmp.proof_id = proof_->record_step("global_subsumption", std::move(gs_pids), tmp.lits);
+                    gs_pids_.push_back(tmp.proof_id);
+                    tmp.proof_id = proof_->record_step("global_subsumption", gs_pids_, tmp.lits);
                 }
                 if (tmp.lits.empty()) return handle_empty_clause_event(tmp.splits, tmp.origins, tmp.proof_id);
                 if (is_duplicate_clause(tmp.lits, tmp.splits)) {
                     ++stats_.duplicates_dropped;
                     return false;
                 }
-                finalize_clause_meta(arena_, tmp, cfg_.smart_selection, arith_ctx_, shield);
+                finalize_clause_meta(arena_, tmp, cfg_.smart_selection, arith_ctx_, shield, cfg_.lit_selection);
             }
         }
 
-        if (cfg_.enable_avatar && allow_split && tmp.lits.size() >= 2) {
+        if (cfg_.enable_avatar && allow_split && tmp.lits.size() >= 2 && !is_input) {
             uint32_t split_pid = proof_ ? proof_->record_step("avatar_split", {tmp.proof_id}, tmp.lits) : kNoProofStep;
             auto so = avatar_.try_split(arena_, tmp.lits, tmp.splits, tmp.origins, split_pid);
             if (so.sat_unsat) {
@@ -2030,66 +2150,83 @@ private:
         out_subsumed = false;
         bool any_changed = false;
         const bool shield = shield_abs();
-        std::vector<uint32_t> orig_splits = cl.splits;
-        std::vector<uint32_t> orig_origins = cl.origins;
-        std::vector<FoLit> orig_lits = cl.lits;
-        const uint32_t orig_pid = cl.proof_id;
 
-        // 1. Forward Demodulation
-        uint32_t steps = 128;
-        std::vector<uint32_t> demod_splits = cl.splits;
-        std::vector<uint32_t> demod_origins = cl.origins;
-        std::vector<uint32_t> demod_pids;
-        if (proof_ && cl.proof_id != kNoProofStep) demod_pids.push_back(cl.proof_id);
-        bool demod_changed = false;
-        for (FoLit& l : cl.lits) {
-            l.lhs = demodulate_term(l.lhs, cl.id, demod_splits, demod_origins,
-                                    proof_ ? &demod_pids : nullptr, demod_changed, steps);
-            if (l.is_eq) {
-                l.rhs = demodulate_term(l.rhs, cl.id, demod_splits, demod_origins,
-                                        proof_ ? &demod_pids : nullptr, demod_changed, steps);
+        // 1. Forward Demodulation (skip completely when no demodulators exist; avoid per-clause allocs!)
+        if (demod_tree_.has_entries()) {
+            const bool need_avatar_backup = cfg_.enable_avatar && avatar_.num_splits() > 0;
+            if (need_avatar_backup) {
+                fs_orig_splits_ = cl.splits;
+                fs_orig_origins_ = cl.origins;
+                fs_orig_lits_ = cl.lits;
             }
-        }
-        if (demod_changed) {
-            any_changed = true;
-            if (cfg_.enable_avatar && !splits_subset(demod_splits, orig_splits)) {
-                uint32_t backup_id = alloc_clause(
-                    orig_lits, orig_splits, orig_origins, /*is_backup=*/true, 255, orig_pid);
-                clauses_[backup_id]->is_dead = true;
-                for (uint32_t s : demod_splits) {
-                    if (!std::binary_search(orig_splits.begin(), orig_splits.end(), s)) {
-                        restore_on_deact_[s].push_back(backup_id);
+            const uint32_t orig_pid = cl.proof_id;
+
+            uint32_t steps = 128;
+            fs_demod_splits_ = cl.splits;
+            fs_demod_origins_ = cl.origins;
+            fs_demod_pids_.clear();
+            if (proof_ && cl.proof_id != kNoProofStep) fs_demod_pids_.push_back(cl.proof_id);
+            bool demod_changed = false;
+            for (FoLit& l : cl.lits) {
+                l.lhs = demodulate_term(l.lhs, cl.id, fs_demod_splits_, fs_demod_origins_,
+                                        proof_ ? &fs_demod_pids_ : nullptr, demod_changed, steps);
+                if (l.is_eq) {
+                    l.rhs = demodulate_term(l.rhs, cl.id, fs_demod_splits_, fs_demod_origins_,
+                                            proof_ ? &fs_demod_pids_ : nullptr, demod_changed, steps);
+                }
+            }
+            if (demod_changed) {
+                any_changed = true;
+                if (need_avatar_backup && !splits_subset(fs_demod_splits_, fs_orig_splits_)) {
+                    uint32_t backup_id = alloc_clause(
+                        fs_orig_lits_, fs_orig_splits_, fs_orig_origins_, /*is_backup=*/true, 255, orig_pid);
+                    clauses_[backup_id]->is_dead = true;
+                    for (uint32_t s : fs_demod_splits_) {
+                        if (!std::binary_search(fs_orig_splits_.begin(), fs_orig_splits_.end(), s)) {
+                            restore_on_deact_[s].push_back(backup_id);
+                        }
                     }
                 }
-            }
-            cl.splits = std::move(demod_splits);
-            cl.origins = std::move(demod_origins);
-            if (normalize_clause_lits(arena_, cl.lits, arith_ctx_, shield)) {
-                out_taut = true;
-                return true;
-            }
-            if (proof_) cl.proof_id = proof_->record_step("demodulation", demod_pids, cl.lits);
-            if (cl.lits.empty()) return true;
-            // Re-run arithmetic folding & GVE after demodulation exposes numeric terms!
-            if (arith_ctx_ && arith_ctx_->has_arith()) {
-                ArithSimpResult asr = arith_ctx_->simplify_clause_arith(
-                    arena_, cl.lits, &stats_.arith_simplifications);
-                sync_sym_tables();
-                if (asr == ArithSimpResult::Tautology) { out_taut = true; return true; }
-                if (asr == ArithSimpResult::Modified) {
-                    if (normalize_clause_lits(arena_, cl.lits, arith_ctx_, shield)) { out_taut = true; return true; }
-                    if (proof_) cl.proof_id = proof_->record_step("arith_simplify", {cl.proof_id}, cl.lits);
-                    if (cl.lits.empty()) return true;
+                cl.splits = fs_demod_splits_;
+                cl.origins = fs_demod_origins_;
+                if (normalize_clause_lits(arena_, cl.lits, arith_ctx_, shield)) {
+                    out_taut = true;
+                    return true;
                 }
-                if (cfg_.enable_gve) {
-                    ArithSimpResult gr = arith_ctx_->apply_gve(
-                        arena_, cl.lits, shield, &stats_.gve_eliminations);
+                if (proof_) cl.proof_id = proof_->record_step("demodulation", fs_demod_pids_, cl.lits);
+                if (cl.lits.empty()) return true;
+                // Re-run arithmetic folding, GVE & INE after demodulation exposes numeric terms!
+                if (arith_ctx_ && arith_ctx_->has_arith()) {
+                    ArithSimpResult asr = arith_ctx_->simplify_clause_arith(
+                        arena_, cl.lits, &stats_.arith_simplifications);
                     sync_sym_tables();
-                    if (gr == ArithSimpResult::Tautology) { out_taut = true; return true; }
-                    if (gr == ArithSimpResult::Modified) {
+                    if (asr == ArithSimpResult::Tautology) { out_taut = true; return true; }
+                    if (asr == ArithSimpResult::Modified) {
                         if (normalize_clause_lits(arena_, cl.lits, arith_ctx_, shield)) { out_taut = true; return true; }
-                        if (proof_) cl.proof_id = proof_->record_step("gve", {cl.proof_id}, cl.lits);
+                        if (proof_) cl.proof_id = proof_->record_step("arith_simplify", {cl.proof_id}, cl.lits);
                         if (cl.lits.empty()) return true;
+                    }
+                    if (cfg_.enable_gve) {
+                        ArithSimpResult gr = arith_ctx_->apply_gve(
+                            arena_, cl.lits, shield, &stats_.gve_eliminations);
+                        sync_sym_tables();
+                        if (gr == ArithSimpResult::Tautology) { out_taut = true; return true; }
+                        if (gr == ArithSimpResult::Modified) {
+                            if (normalize_clause_lits(arena_, cl.lits, arith_ctx_, shield)) { out_taut = true; return true; }
+                            if (proof_) cl.proof_id = proof_->record_step("gve", {cl.proof_id}, cl.lits);
+                            if (cl.lits.empty()) return true;
+                        }
+                    }
+                    if (cfg_.enable_ine) {
+                        ArithSimpResult ir = arith_ctx_->apply_ine(
+                            arena_, cl.lits, /*max_pairs=*/4, &stats_.ine_eliminations);
+                        sync_sym_tables();
+                        if (ir == ArithSimpResult::Tautology) { out_taut = true; return true; }
+                        if (ir == ArithSimpResult::Modified) {
+                            if (normalize_clause_lits(arena_, cl.lits, arith_ctx_, shield)) { out_taut = true; return true; }
+                            if (proof_) cl.proof_id = proof_->record_step("ine", {cl.proof_id}, cl.lits);
+                            if (cl.lits.empty()) return true;
+                        }
                     }
                 }
             }
@@ -2099,14 +2236,14 @@ private:
         if (cl.lits.size() >= 2 && has_sub_demod_rules_) {
             uint32_t sd_steps = 16;
             bool sd_changed = false;
-            std::vector<uint32_t> sd_pids;
-            if (proof_ && cl.proof_id != kNoProofStep) sd_pids.push_back(cl.proof_id);
+            fs_sd_pids_.clear();
+            if (proof_ && cl.proof_id != kNoProofStep) fs_sd_pids_.push_back(cl.proof_id);
             for (size_t li = 0; li < cl.lits.size() && sd_steps > 0; ++li) {
                 cl.lits[li].lhs = sub_demod_term(cl.lits[li].lhs, cl, li, cl.origins,
-                                                 proof_ ? &sd_pids : nullptr, sd_changed, sd_steps);
+                                                 proof_ ? &fs_sd_pids_ : nullptr, sd_changed, sd_steps);
                 if (cl.lits[li].is_eq && sd_steps > 0) {
                     cl.lits[li].rhs = sub_demod_term(cl.lits[li].rhs, cl, li, cl.origins,
-                                                     proof_ ? &sd_pids : nullptr, sd_changed, sd_steps);
+                                                     proof_ ? &fs_sd_pids_ : nullptr, sd_changed, sd_steps);
                 }
             }
             if (sd_changed) {
@@ -2115,7 +2252,7 @@ private:
                     out_taut = true;
                     return true;
                 }
-                if (proof_) cl.proof_id = proof_->record_step("subsumption_demodulation", sd_pids, cl.lits);
+                if (proof_) cl.proof_id = proof_->record_step("subsumption_demodulation", fs_sd_pids_, cl.lits);
                 if (cl.lits.empty()) return true;
             }
         }
@@ -2142,9 +2279,9 @@ private:
             return 0;
         };
 
-        std::vector<uint32_t> ur_pids;
+        fs_ur_pids_.clear();
         bool unit_res_changed = false;
-        if (proof_ && cl.proof_id != kNoProofStep) ur_pids.push_back(cl.proof_id);
+        if (proof_ && cl.proof_id != kNoProofStep) fs_ur_pids_.push_back(cl.proof_id);
         for (size_t i = 0; i < cl.lits.size(); ) {
             const FoLit& tl = cl.lits[i];
             const FoClause* hit_unit = nullptr;
@@ -2172,12 +2309,12 @@ private:
                 cl.lits.erase(cl.lits.begin() + static_cast<std::ptrdiff_t>(i));
                 if (hit_unit) {
                     cl.origins = merge_origins(cl.origins, hit_unit->origins);
-                    if (proof_ && hit_unit->proof_id != kNoProofStep) ur_pids.push_back(hit_unit->proof_id);
+                    if (proof_ && hit_unit->proof_id != kNoProofStep) fs_ur_pids_.push_back(hit_unit->proof_id);
                 }
                 any_changed = true;
                 unit_res_changed = true;
                 if (cl.lits.empty()) {
-                    if (proof_) cl.proof_id = proof_->record_step("unit_resolution", ur_pids, {});
+                    if (proof_) cl.proof_id = proof_->record_step("unit_resolution", fs_ur_pids_, {});
                     return true;
                 }
                 continue;
@@ -2185,13 +2322,16 @@ private:
             ++i;
         }
         if (unit_res_changed && proof_) {
-            cl.proof_id = proof_->record_step("unit_resolution", ur_pids, cl.lits);
+            cl.proof_id = proof_->record_step("unit_resolution", fs_ur_pids_, cl.lits);
         }
 
         // 3. Feature-Vector & Rarest-Symbol Indexed Multi-Literal Forward Subsumption (lengths 2..6).
         if (cl.lits.size() >= 2 && cl.lits.size() <= 6 &&
             (has_active_multi_ || !active_multi_nosym_.empty())) {
-            const ClauseFV target_fv = compute_clause_fv(arena_, cl.lits);
+            const ClauseFV target_fv =
+                (!any_changed && cl.fv.num_lits == cl.lits.size())
+                    ? cl.fv
+                    : compute_clause_fv(arena_, cl.lits);
             size_t sub_checks = 0;
             constexpr size_t kMaxSubChecks = 24;
             auto scan_bucket = [&](const std::vector<uint32_t>& bucket) -> bool {
@@ -2253,7 +2393,8 @@ private:
         return any_changed;
     }
 
-    FoTermId rewrite_term_with_rule(FoTermId t, FoTermId g_lhs, FoTermId g_rhs, bool& rewritten) {
+    FoTermId rewrite_term_with_rule(FoTermId t, FoTermId g_lhs, FoSymId g_lhs_sym,
+                                    FoTermId g_rhs, bool& rewritten) {
         if (is_var(t)) return t;
         const FoSymId sym = arena_.sym_of(t);
         const uint32_t off = arena_.node(t).args_offset;
@@ -2271,7 +2412,7 @@ private:
             bool ch = false;
             for (uint16_t i = 0; i < ar; ++i) {
                 FoTermId a = arena_.arg_at(off, i);
-                FoTermId na = rewrite_term_with_rule(a, g_lhs, g_rhs, rewritten);
+                FoTermId na = rewrite_term_with_rule(a, g_lhs, g_lhs_sym, g_rhs, rewritten);
                 if (na != a) ch = true;
                 dst[i] = na;
             }
@@ -2279,6 +2420,7 @@ private:
                 t = arena_.mk_app(sym, std::span<const FoTermId>(dst, ar));
             }
         }
+        if (sym != g_lhs_sym) return t;
         FoSubst sub;
         if (fo_match(arena_, g_lhs, t, sub)) {
             FoTermId ri = fo_apply_match_subst(arena_, g_rhs, sub);
@@ -2289,6 +2431,10 @@ private:
             }
         }
         return t;
+    }
+
+    static inline uint64_t sym_bloom_bit(FoSymId sym) noexcept {
+        return 1ULL << (((sym * 0x9e3779b9u) >> 26) & 63u);
     }
 
     void backward_simplify(const FoClause& given, std::vector<GenClause>& requeue) {
@@ -2302,8 +2448,14 @@ private:
             kbo_compare(arena_, given.lits[0].lhs, given.lits[0].rhs) == KboOrd::INCOMP;
         if (!can_bwd_sub && !can_bwd_demod_l && !can_bwd_demod_r) return;
 
-        FoTermId g_lhs = (can_bwd_demod_l || can_bwd_demod_r) ? given.lits[0].lhs : kNullTerm;
-        FoTermId g_rhs = (can_bwd_demod_l || can_bwd_demod_r) ? given.lits[0].rhs : kNullTerm;
+        const FoTermId g_lhs = (can_bwd_demod_l || can_bwd_demod_r) ? given.lits[0].lhs : kNullTerm;
+        const FoTermId g_rhs = (can_bwd_demod_l || can_bwd_demod_r) ? given.lits[0].rhs : kNullTerm;
+        const FoSymId g_lhs_sym = can_bwd_demod_l ? arena_.sym_of(g_lhs) : 0u;
+        const FoSymId g_rhs_sym = can_bwd_demod_r ? arena_.sym_of(g_rhs) : 0u;
+        const uint64_t demod_l_bit = can_bwd_demod_l ? sym_bloom_bit(g_lhs_sym) : 0ULL;
+        const uint64_t demod_r_bit = can_bwd_demod_r ? sym_bloom_bit(g_rhs_sym) : 0ULL;
+        const bool unit_pos = is_unit ? given.lits[0].positive : false;
+        const bool unit_eq = is_unit ? given.lits[0].is_eq : false;
 
         auto process_candidate = [&](uint32_t aid) {
             FoClause* ac = clauses_[aid].get();
@@ -2318,63 +2470,78 @@ private:
                 return;
             }
             if (is_unit && ac->lits.size() >= 2) {
-                bool resolved_any = false;
-                std::vector<FoLit> kept;
-                kept.reserve(ac->lits.size());
-                for (const FoLit& tl : ac->lits) {
-                    if (match_unit_against_lit(given, tl) == -1) {
-                        resolved_any = true;
-                    } else {
-                        kept.push_back(tl);
+                // Fast FV pre-filter before scanning literals for backward unit resolution!
+                const bool opp_pol_present = unit_pos ? (ac->fv.num_neg > 0) : (ac->fv.num_pos > 0);
+                const bool kind_present = unit_eq ? (ac->fv.num_eq > 0) : (ac->fv.num_pred > 0);
+                if (opp_pol_present && kind_present &&
+                    (given.fv.sym_bloom & ~ac->fv.sym_bloom) == 0ULL) {
+                    bool resolved_any = false;
+                    bwd_kept_.clear();
+                    for (size_t li = 0; li < ac->lits.size(); ++li) {
+                        const FoLit& tl = ac->lits[li];
+                        if (tl.is_eq == unit_eq && tl.positive != unit_pos &&
+                            match_unit_against_lit(given, tl) == -1) {
+                            if (!resolved_any) {
+                                resolved_any = true;
+                                bwd_kept_.insert(bwd_kept_.end(), ac->lits.begin(),
+                                                 ac->lits.begin() + static_cast<std::ptrdiff_t>(li));
+                            }
+                        } else if (resolved_any) {
+                            bwd_kept_.push_back(tl);
+                        }
                     }
-                }
-                if (resolved_any) {
-                    ++stats_.subsumptions;
-                    ac->is_dead = true;
-                    ac->is_active = false;
-                    std::vector<uint32_t> pp;
-                    if (proof_) pp = {ac->proof_id, given.proof_id};
-                    requeue.push_back(GenClause{
-                        std::move(kept), ac->splits, merge_origins(ac->origins, given.origins),
-                        "unit_resolution", std::move(pp)});
-                    return;
+                    if (resolved_any) {
+                        ++stats_.subsumptions;
+                        ac->is_dead = true;
+                        ac->is_active = false;
+                        std::vector<uint32_t> pp;
+                        if (proof_) pp = {ac->proof_id, given.proof_id};
+                        requeue.push_back(GenClause{
+                            std::vector<FoLit>(bwd_kept_.begin(), bwd_kept_.end()),
+                            ac->splits, merge_origins(ac->origins, given.origins),
+                            "unit_resolution", std::move(pp)});
+                        return;
+                    }
                 }
             }
             if (can_bwd_demod_l || can_bwd_demod_r) {
-                bool rewritten = false;
-                std::vector<FoLit> nlits = ac->lits;
-                for (FoLit& l : nlits) {
-                    if (can_bwd_demod_l) {
-                        l.lhs = rewrite_term_with_rule(l.lhs, g_lhs, g_rhs, rewritten);
-                        if (l.is_eq) l.rhs = rewrite_term_with_rule(l.rhs, g_lhs, g_rhs, rewritten);
+                const bool try_l = can_bwd_demod_l && ((ac->fv.sym_bloom & demod_l_bit) != 0ULL);
+                const bool try_r = can_bwd_demod_r && ((ac->fv.sym_bloom & demod_r_bit) != 0ULL);
+                if (try_l || try_r) {
+                    bool rewritten = false;
+                    bwd_nlits_ = ac->lits;
+                    for (FoLit& l : bwd_nlits_) {
+                        if (try_l) {
+                            l.lhs = rewrite_term_with_rule(l.lhs, g_lhs, g_lhs_sym, g_rhs, rewritten);
+                            if (l.is_eq) l.rhs = rewrite_term_with_rule(l.rhs, g_lhs, g_lhs_sym, g_rhs, rewritten);
+                        }
+                        if (try_r) {
+                            l.lhs = rewrite_term_with_rule(l.lhs, g_rhs, g_rhs_sym, g_lhs, rewritten);
+                            if (l.is_eq) l.rhs = rewrite_term_with_rule(l.rhs, g_rhs, g_rhs_sym, g_lhs, rewritten);
+                        }
                     }
-                    if (can_bwd_demod_r) {
-                        l.lhs = rewrite_term_with_rule(l.lhs, g_rhs, g_lhs, rewritten);
-                        if (l.is_eq) l.rhs = rewrite_term_with_rule(l.rhs, g_rhs, g_lhs, rewritten);
+                    if (rewritten) {
+                        ac->is_dead = true;
+                        ac->is_active = false;
+                        std::vector<uint32_t> pp;
+                        if (proof_) pp = {ac->proof_id, given.proof_id};
+                        requeue.push_back(GenClause{
+                            std::vector<FoLit>(bwd_nlits_.begin(), bwd_nlits_.end()),
+                            ac->splits, merge_origins(ac->origins, given.origins),
+                            "demodulation", std::move(pp)});
                     }
-                }
-                if (rewritten) {
-                    ac->is_dead = true;
-                    ac->is_active = false;
-                    std::vector<uint32_t> pp;
-                    if (proof_) pp = {ac->proof_id, given.proof_id};
-                    requeue.push_back(GenClause{
-                        std::move(nlits), ac->splits, merge_origins(ac->origins, given.origins),
-                        "demodulation", std::move(pp)});
                 }
             }
         };
 
         size_t scanned = 0;
         if (can_bwd_demod_l && can_bwd_demod_r) {
-            FoSymId sl = arena_.sym_of(g_lhs);
-            FoSymId sr = arena_.sym_of(g_rhs);
-            for (uint32_t aid : active_by_sym_[sl]) {
+            for (uint32_t aid : active_by_sym_[g_lhs_sym]) {
                 if ((++scanned & 255u) == 0 && is_expired()) return;
                 process_candidate(aid);
             }
-            if (sr != sl) {
-                for (uint32_t aid : active_by_sym_[sr]) {
+            if (g_rhs_sym != g_lhs_sym) {
+                for (uint32_t aid : active_by_sym_[g_rhs_sym]) {
                     if ((++scanned & 255u) == 0 && is_expired()) return;
                     process_candidate(aid);
                 }
@@ -2382,14 +2549,14 @@ private:
             return;
         }
 
-        std::vector<FoSymId> gsyms;
+        bwd_gsyms_.clear();
         for (const FoLit& l : given.lits) {
-            arena_.collect_syms(l.lhs, gsyms);
-            if (l.is_eq && !can_bwd_demod_l) arena_.collect_syms(l.rhs, gsyms);
+            arena_.collect_syms(l.lhs, bwd_gsyms_);
+            if (l.is_eq && !can_bwd_demod_l) arena_.collect_syms(l.rhs, bwd_gsyms_);
         }
-        if (!gsyms.empty()) {
+        if (!bwd_gsyms_.empty()) {
             const std::vector<uint32_t>* best_bucket = nullptr;
-            for (FoSymId s : gsyms) {
+            for (FoSymId s : bwd_gsyms_) {
                 const auto& b = active_by_sym_[s];
                 if (b.empty()) return;
                 if (!best_bucket || b.size() < best_bucket->size()) {
@@ -2413,7 +2580,17 @@ private:
         }
     }
 
-    void compact_dead_indices() {
+    uint64_t estimate_memory_bytes() const noexcept {
+        uint64_t bytes = static_cast<uint64_t>(arena_.num_nodes()) * 40ULL +
+                         static_cast<uint64_t>(live_passive_count_ + active_clauses_.size()) * 256ULL +
+                         static_cast<uint64_t>(weight_q_.size()) * 16ULL +
+                         static_cast<uint64_t>(age_q_.size()) * 4ULL +
+                         static_cast<uint64_t>(subterm_pool_.size()) * sizeof(SubtermPos) +
+                         static_cast<uint64_t>(path_pool_.size()) * sizeof(uint16_t);
+        return bytes;
+    }
+
+    void compact_dead_indices(uint32_t protected_gid = kNoClause) {
         auto is_live = [&](uint32_t cid) noexcept {
             const FoClause* c = clauses_[cid].get();
             return c && !c->is_dead && c->is_active && !c->is_frozen;
@@ -2466,6 +2643,119 @@ private:
                         v.end());
             }
         }
+
+        // Sweep dead entries from `seen_clauses_` and AVATAR maps, and release dead FoClause memory!
+        for (auto it = seen_clauses_.begin(); it != seen_clauses_.end(); ) {
+            auto& bucket = it->second;
+            bucket.erase(std::remove_if(bucket.begin(), bucket.end(), [&](uint32_t id) {
+                const FoClause* c = clauses_[id].get();
+                return !c || c->is_dead || c->is_backup;
+            }), bucket.end());
+            if (bucket.empty()) it = seen_clauses_.erase(it);
+            else ++it;
+        }
+        for (auto& [_, vec] : clauses_by_comp_) {
+            vec.erase(std::remove_if(vec.begin(), vec.end(), [&](uint32_t id) {
+                const FoClause* c = clauses_[id].get();
+                return !c || c->is_dead;
+            }), vec.end());
+        }
+        for (auto& [_, vec] : frozen_by_comp_) {
+            vec.erase(std::remove_if(vec.begin(), vec.end(), [&](uint32_t id) {
+                const FoClause* c = clauses_[id].get();
+                return !c || c->is_dead || !c->is_frozen;
+            }), vec.end());
+        }
+
+        // Free dead FoClause heap buffers (preserving slot indices as nullptr) and recount live passives.
+        uint64_t actual_live_passive = 0;
+        for (size_t i = 0; i < clauses_.size(); ++i) {
+            if (i == protected_gid) continue;
+            FoClause* c = clauses_[i].get();
+            if (!c) continue;
+            if (c->is_dead && !c->is_backup) {
+                clauses_[i].reset();
+            } else if (!c->is_dead && !c->is_active && !c->is_frozen && !c->is_backup) {
+                ++actual_live_passive;
+            }
+        }
+        live_passive_count_ = actual_live_passive;
+
+        // Compact `age_q_` when head drift grows large.
+        if (age_head_ >= 4096 && age_head_ * 2 >= age_q_.size()) {
+            std::vector<uint32_t> live_age;
+            live_age.reserve(age_q_.size() - age_head_);
+            for (size_t i = age_head_; i < age_q_.size(); ++i) {
+                uint32_t id = age_q_[i];
+                const FoClause* c = clauses_[id].get();
+                if (c && !c->is_dead && !c->is_active && !c->is_frozen && !c->is_backup) {
+                    live_age.push_back(id);
+                }
+            }
+            age_q_ = std::move(live_age);
+            age_head_ = 0;
+        }
+
+        // Soft memory watermark: tighten LRS frontier and evict heaviest non-seed passive clauses
+        // so long-running (60s–1200s) saturation stays strictly memory-bounded!
+        const bool over_clause_wm = (live_passive_count_ > cfg_.soft_retained_clause_watermark);
+        const bool over_mem_wm = (estimate_memory_bytes() > cfg_.soft_memory_watermark_bytes);
+        if (over_clause_wm || over_mem_wm ||
+            (weight_q_.size() > 16384 && weight_q_.size() > (live_passive_count_ + 1024) * 3)) {
+            ++stats_.watermark_compactions;
+
+            std::vector<WeightItem> live_items;
+            live_items.reserve(static_cast<size_t>(live_passive_count_) + 16);
+            while (!weight_q_.empty()) {
+                WeightItem wi = weight_q_.top();
+                weight_q_.pop();
+                const FoClause* c = clauses_[wi.id].get();
+                if (c && !c->is_dead && !c->is_active && !c->is_frozen && !c->is_backup) {
+                    live_items.push_back(wi);
+                }
+            }
+
+            const size_t min_evict = std::min<size_t>(1024u, static_cast<size_t>(cfg_.soft_retained_clause_watermark));
+            if ((over_clause_wm || over_mem_wm) && live_items.size() > min_evict) {
+                // Tighten LRS frontier aggressively and prune heaviest non-unit, non-seed passive clauses!
+                uint32_t tightened = std::max<uint32_t>(
+                    20u, std::min<uint32_t>(lrs_weight_limit_ - std::max<uint32_t>(1u, lrs_weight_limit_ / 5u),
+                                            recent_given_weight_ + 10u));
+                if (tightened < lrs_weight_limit_) lrs_weight_limit_ = tightened;
+
+                const size_t target_keep = std::max<size_t>(
+                    32u, static_cast<size_t>((cfg_.soft_retained_clause_watermark * 3u) / 4u));
+                std::sort(live_items.begin(), live_items.end(), [](const WeightItem& a, const WeightItem& b) {
+                    if (a.score != b.score) return a.score < b.score;
+                    return a.id < b.id;
+                });
+
+                std::vector<WeightItem> kept_items;
+                kept_items.reserve(std::min(live_items.size(), target_keep + 256));
+                for (size_t k = 0; k < live_items.size(); ++k) {
+                    const WeightItem& wi = live_items[k];
+                    FoClause* c = clauses_[wi.id].get();
+                    if (!c) continue;
+                    const bool protect = (wi.id == protected_gid) || (c->lits.size() == 1) || (c->goal_dist == 0);
+                    const bool over_frontier = (!protect) &&
+                                               (kept_items.size() >= target_keep || c->weight > lrs_weight_limit_);
+                    if (over_frontier) {
+                        c->is_dead = true;
+                        clauses_[wi.id].reset();
+                        lrs_dropped_any_ = true;
+                        ++stats_.lrs_pruned;
+                    } else {
+                        kept_items.push_back(wi);
+                    }
+                }
+                live_items = std::move(kept_items);
+                live_passive_count_ = live_items.size();
+            }
+
+            for (const WeightItem& wi : live_items) {
+                weight_q_.push(wi);
+            }
+        }
     }
 
     void index_subterms_of(uint32_t cid, uint32_t lit_idx, bool in_rhs,
@@ -2502,15 +2792,19 @@ private:
 
     void activate_clause(uint32_t cid) {
         FoClause* c = clauses_[cid].get();
+        if (!c || c->is_dead) return;
+        if (!c->is_active && !c->is_frozen && !c->is_backup && live_passive_count_ > 0) {
+            --live_passive_count_;
+        }
         c->is_active = true;
         active_clauses_.push_back(cid);
 
-        std::vector<FoSymId> csyms;
+        act_csyms_.clear();
         for (const FoLit& l : c->lits) {
-            arena_.collect_syms(l.lhs, csyms);
-            if (l.is_eq) arena_.collect_syms(l.rhs, csyms);
+            arena_.collect_syms(l.lhs, act_csyms_);
+            if (l.is_eq) arena_.collect_syms(l.rhs, act_csyms_);
         }
-        for (FoSymId s : csyms) active_by_sym_[s].push_back(cid);
+        for (FoSymId s : act_csyms_) active_by_sym_[s].push_back(cid);
 
         if (c->lits.size() == 1) {
             if (!cfg_.otter_passive_units) {
@@ -2518,16 +2812,16 @@ private:
             }
         } else {
             if (c->lits.size() <= 8) {
-                if (csyms.empty()) {
+                if (act_csyms_.empty()) {
                     active_multi_nosym_.push_back(cid);
                 } else {
-                    FoSymId rarest = csyms[0];
+                    FoSymId rarest = act_csyms_[0];
                     uint32_t min_f = arena_.sym_info(rarest).freq;
-                    for (size_t si = 1; si < csyms.size(); ++si) {
-                        uint32_t f = arena_.sym_info(csyms[si]).freq;
+                    for (size_t si = 1; si < act_csyms_.size(); ++si) {
+                        uint32_t f = arena_.sym_info(act_csyms_[si]).freq;
                         if (f < min_f) {
                             min_f = f;
-                            rarest = csyms[si];
+                            rarest = act_csyms_[si];
                         }
                     }
                     active_multi_by_sym_[rarest].push_back(cid);
@@ -2800,7 +3094,9 @@ private:
         size_t missing = 0;
         for (size_t i = 0; i < k; ++i) {
             if (static_cast<int>(i) == pinned_lit) continue;
-            if (!has_potential_unit_for(c.lits[i])) {
+            // Never UR-resolve away a positive equality literal `s = t` against ground disequalities
+            // (avoids O(N^2) instantiation of array read-over-write guards `I = J | ...` against `i_a != i_b`!).
+            if ((c.lits[i].is_eq && c.lits[i].positive) || !has_potential_unit_for(c.lits[i])) {
                 if (++missing > 1) return;
             }
         }
@@ -2810,6 +3106,10 @@ private:
         size_t empty_cnt = 0;
         for (size_t i = 0; i < k; ++i) {
             if (static_cast<int>(i) == pinned_lit) continue;
+            if (c.lits[i].is_eq && c.lits[i].positive) {
+                if (++empty_cnt > 1) return;
+                continue;
+            }
             can_er[i] = (c.lits[i].is_eq && !c.lits[i].positive);
             gather_complementary_units(c.lits[i], cands[i]);
             if (cands[i].empty() && !can_er[i]) {
@@ -2958,6 +3258,7 @@ private:
                 for (size_t li = 0; li < ac->lits.size() && out.size() < max_out; ++li) {
                     const FoLit& al = ac->lits[li];
                     if (al.is_eq != ul.is_eq || al.positive == ul.positive) continue;
+                    if (al.is_eq && al.positive) continue;
                     if (!al.is_eq && arena_.sym_of(al.lhs) != key_sym) continue;
                     run_ur_on_clause(*ac, static_cast<int>(li), &g, out, max_out);
                 }
@@ -3109,7 +3410,9 @@ private:
             if (l.is_eq) continue;
             const auto& opp_tree = l.positive ? neg_pred_tree_ : pos_pred_tree_;
             pred_cands_.clear();
-            opp_tree.query_unifiable(arena_, l.lhs, pred_cands_, kMaxOutFrom);
+            if (opp_tree.query_unifiable(arena_, l.lhs, pred_cands_, kMaxOutFrom)) {
+                inference_truncated_ = true;
+            }
             if (pred_cands_.empty()) continue;
             FoTermId gl_s = arena_.shift_vars(l.lhs, kBank1);
             size_t step = 0;
@@ -3141,7 +3444,10 @@ private:
                                         merge_splits(g.splits, pc->splits),
                                         merge_origins(g.origins, pc->origins),
                                         "resolution", std::move(pp)});
-                if (out.size() >= kMaxOutFrom) break;
+                if (out.size() >= kMaxOutFrom) {
+                    inference_truncated_ = true;
+                    break;
+                }
             }
         }
         if (is_expired()) return;
@@ -3165,25 +3471,37 @@ private:
                             const SubtermPos& pos = subterm_pool_[pid];
                             std::span<const uint16_t> pspan(path_pool_.data() + pos.path_offset, pos.path_len);
                             superpose_one(g, li, fl, fr, f_sig, pos, pspan, out);
-                            if (out.size() >= kMaxOutFrom) return;
+                            if (out.size() >= kMaxOutFrom) {
+                                inference_truncated_ = true;
+                                return;
+                            }
                         }
                     }
                 } else {
                     into_cands_.clear();
-                    sup_into_tree_.query_unifiable(arena_, fl, into_cands_, kMaxOutFrom);
+                    if (sup_into_tree_.query_unifiable(arena_, fl, into_cands_, kMaxOutFrom)) {
+                        inference_truncated_ = true;
+                    }
                     for (uint32_t pid : into_cands_) {
                         if ((++step & 255u) == 0 && is_expired()) return;
                         const SubtermPos& pos = subterm_pool_[pid];
                         std::span<const uint16_t> pspan(path_pool_.data() + pos.path_offset, pos.path_len);
                         superpose_one(g, li, fl, fr, f_sig, pos, pspan, out);
-                        if (out.size() >= kMaxOutFrom) return;
+                        if (out.size() >= kMaxOutFrom) {
+                            inference_truncated_ = true;
+                            return;
+                        }
                     }
                 }
             };
             if (ord != KboOrd::LT) do_from(l.lhs, l.rhs);
             if (ord != KboOrd::GT && l.lhs != l.rhs) do_from(l.rhs, l.lhs);
         }
-        if (is_expired() || out.size() >= kMaxOutTotal) return;
+        if (is_expired()) return;
+        if (out.size() >= kMaxOutTotal) {
+            inference_truncated_ = true;
+            return;
+        }
 
         // 4B. Superposition FROM Active INTO `g` (reusing flat `g_positions_` & `g_path_pool_`!)
         g_positions_.clear();
@@ -3204,26 +3522,26 @@ private:
                 path.pop_back();
             }
         };
-        std::vector<uint16_t> path;
+        act_path_.clear();
         for (uint32_t li : g.eligible_lits) {
             const FoLit& l = g.lits[li];
             if (!l.is_eq) {
                 const uint32_t aoff = arena_.node(l.lhs).args_offset;
                 const uint16_t ar = arena_.arity_of(l.lhs);
                 for (uint16_t i = 0; i < ar; ++i) {
-                    path.clear();
-                    path.push_back(i);
-                    collect_g_pos(collect_g_pos, li, false, arena_.arg_at(aoff, i), path);
+                    act_path_.clear();
+                    act_path_.push_back(i);
+                    collect_g_pos(collect_g_pos, li, false, arena_.arg_at(aoff, i), act_path_);
                 }
             } else {
                 KboOrd ord = kbo_compare(arena_, l.lhs, l.rhs);
                 if (ord != KboOrd::LT) {
-                    path.clear();
-                    collect_g_pos(collect_g_pos, li, false, l.lhs, path);
+                    act_path_.clear();
+                    collect_g_pos(collect_g_pos, li, false, l.lhs, act_path_);
                 }
                 if (ord != KboOrd::GT && l.lhs != l.rhs) {
-                    path.clear();
-                    collect_g_pos(collect_g_pos, li, true, l.rhs, path);
+                    act_path_.clear();
+                    collect_g_pos(collect_g_pos, li, true, l.rhs, act_path_);
                 }
             }
         }
@@ -3231,14 +3549,19 @@ private:
         for (const SubtermPos& pos : g_positions_) {
             std::span<const uint16_t> pspan(g_path_pool_.data() + pos.path_offset, pos.path_len);
             from_cands_.clear();
-            sup_from_tree_.query_unifiable(arena_, pos.subterm, from_cands_, kMaxOutTotal);
+            if (sup_from_tree_.query_unifiable(arena_, pos.subterm, from_cands_, kMaxOutTotal)) {
+                inference_truncated_ = true;
+            }
             for (const SupFromEntry& fe : from_cands_) {
                 if ((++step & 255u) == 0 && is_expired()) return;
                 if (fe.cid == g.id) continue;
                 const FoClause* fc = clauses_[fe.cid].get();
                 if (!fc || fc->is_dead || !fc->is_active || fc->is_frozen) continue;
                 superpose_one(*fc, fe.lit_idx, fe.from_lhs, fe.from_rhs, fe.sig, pos, pspan, out);
-                if (out.size() >= kMaxOutTotal) return;
+                if (out.size() >= kMaxOutTotal) {
+                    inference_truncated_ = true;
+                    return;
+                }
             }
             FoSortId psort = arena_.sort_of(pos.subterm);
             for (const SupFromEntry& fe : sup_from_var_) {
@@ -3248,7 +3571,10 @@ private:
                 const FoClause* fc = clauses_[fe.cid].get();
                 if (!fc || fc->is_dead || !fc->is_active || fc->is_frozen) continue;
                 superpose_one(*fc, fe.lit_idx, fe.from_lhs, fe.from_rhs, fe.sig, pos, pspan, out);
-                if (out.size() >= kMaxOutTotal) return;
+                if (out.size() >= kMaxOutTotal) {
+                    inference_truncated_ = true;
+                    return;
+                }
             }
         }
     }
@@ -3703,20 +4029,24 @@ private:
                 const bool is_q = term_contains_quantifier(ua);
                 Term* cloned = cloner.clone_term(ua);
                 if (!cloned || cloned == goal_term) continue;
+                const uint32_t orig_ai =
+                    (!origin_map_.empty() && i < origin_map_.size())
+                        ? origin_map_[i]
+                        : static_cast<uint32_t>(i);
                 if (is_q) {
                     ind_asserts.push_back(cloned);
-                    ind_to_orig.push_back(static_cast<uint32_t>(i));
+                    ind_to_orig.push_back(orig_ai);
                 } else if (is_int_order_guard(cloned) && mentions_goal_const(cloned)) {
                     // Pull in Int lower/upper bound hints on goal constants (e.g. `(>= k 0)`),
                     // without polluting ADT goals with uninterpreted predicates like `(Tag a)` or `(= a b)`!
                     ind_asserts.push_back(cloned);
-                    ind_to_orig.push_back(static_cast<uint32_t>(i));
+                    ind_to_orig.push_back(orig_ai);
                 } else if (!mentions_goal_const(cloned) &&
                            cloned->is_application() &&
                            cloned->as_app()->function()->name() == smtlib::EQUALS) {
                     // Pull in ground recursive base-case equations like `(= (sum 0) 0)`!
                     ind_asserts.push_back(cloned);
-                    ind_to_orig.push_back(static_cast<uint32_t>(i));
+                    ind_to_orig.push_back(orig_ai);
                 }
             }
             if (ind_asserts.empty()) return false;
@@ -3874,6 +4204,7 @@ private:
     const FoTheoryContext* tctx_;
     FoArithContext* arith_ctx_ = nullptr;
     std::span<Term* const> orig_assertions_;
+    std::span<const uint32_t> origin_map_;
     InprocInductState* induct_state_ = nullptr;
     FoProofRecorder* proof_ = nullptr;
     const std::unordered_map<uint32_t, uint32_t>* orig_assert_to_pid_ = nullptr;
@@ -3888,6 +4219,7 @@ private:
     std::vector<uint32_t> age_q_;
     size_t age_head_ = 0;
     std::priority_queue<WeightItem, std::vector<WeightItem>, std::greater<WeightItem>> weight_q_;
+    uint64_t live_passive_count_ = 0;
 
     std::vector<uint32_t> active_clauses_;
     std::vector<uint32_t> active_multi_nosym_;
@@ -3898,13 +4230,29 @@ private:
     FoGroundCC ground_cc_;
     FoGlobalSubsumption global_sub_;
 
-    // Reusable scratch buffers (zero per-given heap churn).
+    // Reusable scratch buffers (zero per-clause / per-given heap churn).
     std::vector<DemodEntry> demod_cands_;
     std::vector<PredLitEntry> pred_cands_;
     std::vector<uint32_t> into_cands_;
     std::vector<SupFromEntry> from_cands_;
     std::vector<SubtermPos> g_positions_;
     std::vector<uint16_t> g_path_pool_;
+    std::vector<GenClause> bwd_requeue_;
+    std::vector<GenClause> generated_;
+    std::vector<uint32_t> gs_pids_;
+    std::vector<uint32_t> fs_orig_splits_;
+    std::vector<uint32_t> fs_orig_origins_;
+    std::vector<FoLit> fs_orig_lits_;
+    std::vector<uint32_t> fs_demod_splits_;
+    std::vector<uint32_t> fs_demod_origins_;
+    std::vector<uint32_t> fs_demod_pids_;
+    std::vector<uint32_t> fs_sd_pids_;
+    std::vector<uint32_t> fs_ur_pids_;
+    std::vector<FoLit> bwd_kept_;
+    std::vector<FoLit> bwd_nlits_;
+    std::vector<FoSymId> bwd_gsyms_;
+    std::vector<FoSymId> act_csyms_;
+    std::vector<uint16_t> act_path_;
 
     // LRS & saturation completeness tracking.
     std::chrono::steady_clock::time_point slice_start_{};
@@ -3913,6 +4261,8 @@ private:
     uint32_t recent_given_weight_ = 12;
     bool lrs_dropped_any_ = false;
     bool limit_dropped_any_ = false;
+    bool inference_truncated_ = false;
+    bool hit_step_cap_ = false;
 
     // Flat O(1) FoSymId-indexed tables (arena_.num_syms() is constant throughout saturation!).
     std::vector<std::vector<uint32_t>> active_multi_by_sym_;
@@ -3965,32 +4315,240 @@ LBool FoSolver::solve(Theory& th,
     proof_trace_.clear();
     if (assertions.empty()) return LBool::UNKNOWN;
 
+    FoConfig eff_cfg = cfg_;
+    if (enable_sine) eff_cfg.enable_sine = true;
+
+    InprocInductState induct_state;
+
+    auto finalize_unsat_origins = [&](std::vector<uint32_t> orig) {
+        used_assertion_indices_ = std::move(orig);
+        std::sort(used_assertion_indices_.begin(), used_assertion_indices_.end());
+        used_assertion_indices_.erase(
+            std::unique(used_assertion_indices_.begin(), used_assertion_indices_.end()),
+            used_assertion_indices_.end());
+    };
+
+    // Helper: run Formula-Level Pre-Clausification SInE on raw `assertions` BEFORE full clausification!
+    // Preserves 100% exact 0-based original assertion indices via `origin_map` (and NEVER claims SAT!).
+    auto run_formula_sine_stage = [&](double tol,
+                                      uint32_t depth,
+                                      bool strong_only,
+                                      uint64_t given_cap,
+                                      int64_t stage_ms,
+                                      size_t& prev_selected_count) -> LBool {
+        if (timeout && timeout->is_termination_requested()) return LBool::UNKNOWN;
+        FoFormulaSineResult fs = select_formula_sine_indices(th, assertions, tol, depth, strong_only);
+        if (!fs.filtered || fs.selected_indices.size() == prev_selected_count) {
+            return LBool::UNKNOWN;
+        }
+        prev_selected_count = fs.selected_indices.size();
+
+        std::vector<Term*> sub_asserts;
+        sub_asserts.reserve(fs.selected_indices.size());
+        for (uint32_t idx : fs.selected_indices) sub_asserts.push_back(assertions[idx]);
+
+        TimeoutHandler stage_to;
+        if (stage_ms > 0) {
+            int64_t eff_ms = stage_ms;
+            if (timeout && timeout->has_timeout()) {
+                eff_ms = std::min<int64_t>(eff_ms, timeout->remaining_ms());
+            }
+            if (eff_ms <= 10) return LBool::UNKNOWN;
+            stage_to.set_timeout_ms(eff_ms);
+        }
+        TimeoutHandler* use_to = (stage_ms > 0) ? &stage_to : timeout;
+        TimeoutHandler* parent_to = (stage_ms > 0) ? timeout : nullptr;
+
+        FoTermArena sub_arena;
+        std::unique_ptr<FoProofRecorder> sub_proof;
+        if (eff_cfg.enable_proof_trace) {
+            sub_proof = std::make_unique<FoProofRecorder>();
+        }
+
+        FoClausifyOptions scopts;
+        scopts.enable_gve = eff_cfg.enable_gve;
+        scopts.enable_ine = eff_cfg.enable_ine;
+        scopts.enable_subterm_abstraction = eff_cfg.enable_subterm_abstraction;
+        scopts.origin_map = fs.selected_indices;
+        scopts.is_sine_filtered = true;
+
+        FoClausifyResult scr = clausify_for_fo(th, sub_asserts, sub_arena, use_to, scopts, sub_proof.get());
+        if (!scr.eligible) return LBool::UNKNOWN;
+
+        stats_.arith_simplifications += scr.arith_simplifications;
+        stats_.gve_eliminations += scr.gve_eliminations;
+        stats_.ine_eliminations += scr.ine_eliminations;
+        stats_.subterm_abstractions += scr.subterm_abstractions;
+
+        const FoTheoryContext* stctx = (scr.has_theory || scr.has_inductive_sort) ? &scr.theory_ctx : nullptr;
+        if (scr.trivially_unsat) {
+            stats_.unsat_proved = true;
+            finalize_unsat_origins(std::move(scr.unsat_origins));
+            if (sub_proof) {
+                if (scr.unsat_proof_id != kNoProofStep) {
+                    sub_proof->set_refutation(scr.unsat_proof_id);
+                } else {
+                    uint32_t rpid = sub_proof->record_step("clausify", {}, {});
+                    sub_proof->set_refutation(rpid);
+                }
+                proof_trace_ = sub_proof->finalize_reachable(sub_arena, stctx);
+            }
+            return LBool::UNSAT;
+        }
+        if (scr.clauses.empty()) return LBool::UNKNOWN;
+
+        FoArithContext sub_arith;
+        FoArithContext* sub_arith_ptr = nullptr;
+        if (scr.has_theory) {
+            sub_arith.init(th, sub_arena, scr.theory_ctx);
+            if (sub_arith.has_arith()) sub_arith_ptr = &sub_arith;
+        }
+
+        std::unordered_map<uint32_t, uint32_t> sub_orig_to_pid;
+        if (sub_proof) {
+            for (size_t i = 0; i < scr.clause_origins.size() && i < scr.clause_proof_ids.size(); ++i) {
+                if (scr.clause_origins[i].size() == 1 && scr.clause_proof_ids[i] != kNoProofStep) {
+                    sub_orig_to_pid.emplace(scr.clause_origins[i][0], scr.clause_proof_ids[i]);
+                }
+            }
+        }
+        const size_t sub_ckpt = sub_proof ? sub_proof->checkpoint() : 0;
+        std::unordered_set<uint32_t> sub_seeds(scr.seed_clauses.begin(), scr.seed_clauses.end());
+
+        // Split the stage budget across two complementary strategies on the SInE subset:
+        // (a) Clean Discount ClassicNeg + InvFreq KBO (fastest on Boogie/Why3/Dafny UFDTLIA VCs!)
+        // (b) Otter + Conjecture-relative weight + SmartKBO (crushes goal-directed FOF/CNF!)
+        const int64_t pass0_ms = (stage_ms > 0) ? std::max<int64_t>(35, (stage_ms * 55) / 100) : 0;
+        for (int pass = 0; pass < 2; ++pass) {
+            if (use_to && use_to->is_termination_requested()) break;
+            if (parent_to && parent_to->is_termination_requested()) break;
+            FoConfig pcfg = eff_cfg;
+            pcfg.allow_sat_on_complete_saturation = false; // SInE subset NEVER claims SAT!
+            if (pass == 0) {
+                pcfg.smart_selection = false;
+                pcfg.lit_selection = FoLitSelection::ClassicNeg;
+                pcfg.goal_symbol_boost = false;
+                pcfg.otter_passive_units = false;
+                pcfg.age_weight_ratio = 5;
+            } else {
+                pcfg.smart_selection = true;
+                pcfg.lit_selection = FoLitSelection::SmartKBO;
+                pcfg.goal_symbol_boost = true;
+                pcfg.otter_passive_units = true;
+                pcfg.age_weight_ratio = 3;
+            }
+            sub_arena.set_ordering(TermOrdering::KBO);
+            sub_arena.assign_kbo_precedences(PrecOrder::InvFreq);
+            if (sub_proof) sub_proof->truncate(sub_ckpt);
+
+            TimeoutHandler pass_to;
+            TimeoutHandler* p_use = use_to;
+            TimeoutHandler* p_par = parent_to;
+            if (pass == 0 && pass0_ms > 0) {
+                pass_to.set_timeout_ms(pass0_ms);
+                p_use = &pass_to;
+                p_par = use_to;
+            }
+            SaturationEngine eng(sub_arena, pcfg, stats_, stctx, sub_arith_ptr,
+                                 sub_asserts, &induct_state, sub_proof.get(),
+                                 sub_proof ? &sub_orig_to_pid : nullptr,
+                                 p_use, p_par, fs.selected_indices);
+            if (eng.init(scr.clauses, scr.clause_origins, sub_seeds,
+                         sub_proof ? &scr.clause_proof_ids : nullptr) ||
+                eng.run(given_cap) == LBool::UNSAT) {
+                finalize_unsat_origins(eng.unsat_origins());
+                if (sub_proof && sub_proof->refutation_id() != kNoProofStep) {
+                    proof_trace_ = sub_proof->finalize_reachable(sub_arena, stctx);
+                }
+                return LBool::UNSAT;
+            }
+            if (eng.saturated() && !scr.has_theory && !scr.has_inductive_sort) {
+                break; // Pure-FO SInE subset saturated without refutation; don't waste Pass 1!
+            }
+        }
+        return LBool::UNKNOWN;
+    };
+
+    // 1. Formula-Level Pre-Clausification SInE:
+    //    - When `enable_sine == true` and `assertions.size() > 80`: run tight + medium formula SInE FIRST
+    //      with bounded budget (~30% total) so full clausification still has ~70% budget if needed!
+    //    - When `enable_sine == false`, `!allow_sat_on_complete_saturation`, and `assertions.size() > 1500`:
+    //      run one fast tight Pre-Clausification SInE probe FIRST before full clausification.
+    bool ran_formula_sine = false;
+    size_t prev_formula_sine_n = 0;
+    if (eff_cfg.enable_sine && assertions.size() > 80) {
+        ran_formula_sine = true;
+        int64_t rem0 = (timeout && timeout->has_timeout()) ? timeout->remaining_ms() : 2000;
+        int64_t ms_s1 = std::min<int64_t>(240, std::max<int64_t>(60, (rem0 * 14) / 100));
+        if (run_formula_sine_stage(1.35, 4u, /*strong_only=*/true,
+                                   std::min<uint64_t>(4000, eff_cfg.max_given_clauses / 5),
+                                   ms_s1, prev_formula_sine_n) == LBool::UNSAT) {
+            return LBool::UNSAT;
+        }
+        if (timeout && timeout->is_termination_requested()) return LBool::UNKNOWN;
+        int64_t rem1 = (timeout && timeout->has_timeout()) ? timeout->remaining_ms() : 2000;
+        int64_t ms_s2 = std::min<int64_t>(280, std::max<int64_t>(60, (rem1 * 18) / 100));
+        if (run_formula_sine_stage(eff_cfg.sine_tolerance, eff_cfg.sine_depth, /*strong_only=*/false,
+                                   eff_cfg.max_given_clauses / 3,
+                                   ms_s2, prev_formula_sine_n) == LBool::UNSAT) {
+            return LBool::UNSAT;
+        }
+        if (timeout && timeout->is_termination_requested()) return LBool::UNKNOWN;
+    } else if (!eff_cfg.enable_sine && !eff_cfg.allow_sat_on_complete_saturation && assertions.size() > 1500) {
+        int64_t rem0 = (timeout && timeout->has_timeout()) ? timeout->remaining_ms() : 2000;
+        if (rem0 >= 200) {
+            ran_formula_sine = true;
+            int64_t ms_fast = std::min<int64_t>(180, std::max<int64_t>(60, (rem0 * 10) / 100));
+            if (run_formula_sine_stage(1.35, 4u, /*strong_only=*/true,
+                                       std::min<uint64_t>(4000, eff_cfg.max_given_clauses / 5),
+                                       ms_fast, prev_formula_sine_n) == LBool::UNSAT) {
+                return LBool::UNSAT;
+            }
+            if (timeout && timeout->is_termination_requested()) return LBool::UNKNOWN;
+        }
+    }
+
+    // 2. Full Clausification (with automatic Pre-Clausification SInE fallback on clause-limit hit!).
     FoTermArena arena;
     std::unique_ptr<FoProofRecorder> proof_rec;
-    if (cfg_.enable_proof_trace) {
+    if (eff_cfg.enable_proof_trace) {
         proof_rec = std::make_unique<FoProofRecorder>();
     }
 
     FoClausifyOptions copts;
-    copts.enable_gve = cfg_.enable_gve;
-    copts.enable_subterm_abstraction = cfg_.enable_subterm_abstraction;
+    copts.enable_gve = eff_cfg.enable_gve;
+    copts.enable_ine = eff_cfg.enable_ine;
+    copts.enable_subterm_abstraction = eff_cfg.enable_subterm_abstraction;
 
     FoClausifyResult cr = clausify_for_fo(th, assertions, arena, timeout, copts, proof_rec.get());
-    if (!cr.eligible) return LBool::UNKNOWN;
+    if (!cr.eligible) {
+        if (cr.clause_limit_hit && assertions.size() > 80 &&
+            !(timeout && timeout->is_termination_requested())) {
+            int64_t rem = (timeout && timeout->has_timeout()) ? timeout->remaining_ms() : 2000;
+            if (run_formula_sine_stage(1.25, 4u, /*strong_only=*/true,
+                                       eff_cfg.max_given_clauses / 3,
+                                       std::max<int64_t>(80, rem / 2), prev_formula_sine_n) == LBool::UNSAT) {
+                return LBool::UNSAT;
+            }
+            if (run_formula_sine_stage(eff_cfg.sine_tolerance, eff_cfg.sine_depth, /*strong_only=*/false,
+                                       eff_cfg.max_given_clauses / 2,
+                                       0, prev_formula_sine_n) == LBool::UNSAT) {
+                return LBool::UNSAT;
+            }
+        }
+        return LBool::UNKNOWN;
+    }
 
     stats_.arith_simplifications += cr.arith_simplifications;
     stats_.gve_eliminations += cr.gve_eliminations;
+    stats_.ine_eliminations += cr.ine_eliminations;
     stats_.subterm_abstractions += cr.subterm_abstractions;
 
     const FoTheoryContext* tctx = (cr.has_theory || cr.has_inductive_sort) ? &cr.theory_ctx : nullptr;
 
     if (cr.trivially_unsat) {
         stats_.unsat_proved = true;
-        used_assertion_indices_ = std::move(cr.unsat_origins);
-        std::sort(used_assertion_indices_.begin(), used_assertion_indices_.end());
-        used_assertion_indices_.erase(
-            std::unique(used_assertion_indices_.begin(), used_assertion_indices_.end()),
-            used_assertion_indices_.end());
+        finalize_unsat_origins(std::move(cr.unsat_origins));
         if (proof_rec) {
             if (cr.unsat_proof_id != kNoProofStep) {
                 proof_rec->set_refutation(cr.unsat_proof_id);
@@ -4002,10 +4560,42 @@ LBool FoSolver::solve(Theory& th,
         }
         return LBool::UNSAT;
     }
-    if (cr.clauses.empty()) return LBool::UNKNOWN;
+    if (cr.clauses.empty()) {
+        if (eff_cfg.allow_sat_on_complete_saturation && cr.sat_complete) {
+            stats_.sat_proved = true;
+            return LBool::SAT;
+        }
+        return LBool::UNKNOWN;
+    }
 
-    FoConfig eff_cfg = cfg_;
-    if (enable_sine) eff_cfg.enable_sine = true;
+    // Detect EPR (Effectively Propositional / Bernays-Schönfinkel): pure FO with zero non-nullary functions!
+    bool is_epr = !cr.has_theory && !cr.has_dt && !cr.has_bool_proxy;
+    if (is_epr) {
+        for (uint32_t s = 0; s < arena.num_syms(); ++s) {
+            const auto& si = arena.sym_info(s);
+            if (!si.is_pred && !si.arg_sorts.empty()) {
+                is_epr = false;
+                break;
+            }
+        }
+    }
+    uint32_t max_in_lits = 0;
+    uint32_t max_in_weight = 0;
+    for (const auto& cl : cr.clauses) {
+        if (cl.size() > max_in_lits) max_in_lits = static_cast<uint32_t>(cl.size());
+        uint32_t w = 0;
+        for (const FoLit& l : cl) {
+            w += arena.weight_of(l.lhs) + (l.is_eq ? arena.weight_of(l.rhs) : 0u) + 1u;
+        }
+        if (w > max_in_weight) max_in_weight = w;
+    }
+    if (is_epr) {
+        eff_cfg.max_clause_lits = std::max<uint32_t>(eff_cfg.max_clause_lits, std::max<uint32_t>(256u, max_in_lits * 2u));
+        eff_cfg.max_clause_weight = std::max<uint32_t>(eff_cfg.max_clause_weight, std::max<uint32_t>(4096u, max_in_weight * 2u));
+        if (max_in_weight > 100u || max_in_lits > 24u) {
+            eff_cfg.enable_lrs = false;
+        }
+    }
 
     FoArithContext arith_ctx;
     FoArithContext* arith_ptr = nullptr;
@@ -4013,8 +4603,6 @@ LBool FoSolver::solve(Theory& th,
         arith_ctx.init(th, arena, cr.theory_ctx);
         if (arith_ctx.has_arith()) arith_ptr = &arith_ctx;
     }
-
-    InprocInductState induct_state;
 
     std::unordered_map<uint32_t, uint32_t> orig_assert_to_pid;
     if (proof_rec) {
@@ -4027,11 +4615,7 @@ LBool FoSolver::solve(Theory& th,
     const size_t base_proof_ckpt = proof_rec ? proof_rec->checkpoint() : 0;
 
     auto record_unsat_and_proof = [&](const std::vector<uint32_t>& orig) {
-        used_assertion_indices_ = orig;
-        std::sort(used_assertion_indices_.begin(), used_assertion_indices_.end());
-        used_assertion_indices_.erase(
-            std::unique(used_assertion_indices_.begin(), used_assertion_indices_.end()),
-            used_assertion_indices_.end());
+        finalize_unsat_origins(orig);
         if (proof_rec && proof_rec->refutation_id() != kNoProofStep) {
             proof_trace_ = proof_rec->finalize_reachable(arena, tctx);
         }
@@ -4039,8 +4623,8 @@ LBool FoSolver::solve(Theory& th,
 
     std::unordered_set<uint32_t> seed_set(cr.seed_clauses.begin(), cr.seed_clauses.end());
 
-    // Time-sliced multi-stage SInE when explicitly enabled: tight slice -> medium slice -> full fallback.
-    if (eff_cfg.enable_sine) {
+    // Clause-level SInE when explicitly enabled and formula-level SInE wasn't already triggered (80..150 assertions -> >150 clauses).
+    if (eff_cfg.enable_sine && !ran_formula_sine) {
         struct SineStage {
             double tol;
             uint32_t depth;
@@ -4075,7 +4659,9 @@ LBool FoSolver::solve(Theory& th,
                     stage_to.set_timeout_ms(st.max_ms);
                 }
                 if (proof_rec) proof_rec->truncate(base_proof_ckpt);
-                SaturationEngine sine_eng(arena, eff_cfg, stats_, tctx, arith_ptr,
+                FoConfig scfg = eff_cfg;
+                scfg.allow_sat_on_complete_saturation = false;
+                SaturationEngine sine_eng(arena, scfg, stats_, tctx, arith_ptr,
                                           assertions, &induct_state, proof_rec.get(),
                                           proof_rec ? &orig_assert_to_pid : nullptr,
                                           &stage_to, timeout);
@@ -4091,6 +4677,12 @@ LBool FoSolver::solve(Theory& th,
         }
     }
 
+    struct SliceStatus {
+        bool saturated_terminal = false;
+        bool sat_proved = false;
+        bool needs_split_free_sat_verify = false;
+    };
+
     auto run_slice = [&](const FoConfig& scfg,
                          const std::vector<std::vector<FoLit>>& cl_vec,
                          const std::vector<std::vector<uint32_t>>& orig_vec,
@@ -4100,7 +4692,9 @@ LBool FoSolver::solve(Theory& th,
                          TermOrdering ord_mode,
                          uint64_t given_cap,
                          int64_t slice_ms,
-                         bool& out_saturated) -> LBool {
+                         bool is_sine_subset,
+                         SliceStatus& out_st) -> LBool {
+        out_st = SliceStatus{};
         arena.set_ordering(ord_mode);
         arena.assign_kbo_precedences(prec_mode);
         if (proof_rec) proof_rec->truncate(base_proof_ckpt);
@@ -4125,166 +4719,358 @@ LBool FoSolver::solve(Theory& th,
             record_unsat_and_proof(eng.unsat_origins());
             return LBool::UNSAT;
         }
+
+        // Strict Sound Pure-FO Complete Saturation SAT check!
+        const bool can_claim_sat = eff_cfg.allow_sat_on_complete_saturation &&
+                                   cr.sat_complete &&
+                                   !is_sine_subset &&
+                                   !cr.has_theory && !cr.has_dt &&
+                                   !cr.has_bool_proxy && !cr.has_inductive_sort;
+        if (can_claim_sat && eng.saturated_for_sat()) {
+            out_st.saturated_terminal = true;
+            out_st.sat_proved = true;
+            stats_.sat_proved = true;
+            return LBool::SAT;
+        }
+        if (can_claim_sat && eng.saturated() &&
+            (eng.avatar_splits_count() > 0 || scfg.otter_passive_units)) {
+            out_st.needs_split_free_sat_verify = true;
+        }
+
         // Only treat full saturation as terminal on pure FO/UFDT (never skip theory slices!).
-        out_saturated = eng.saturated() && !cr.has_theory && !cr.has_inductive_sort;
+        out_st.saturated_terminal = eng.saturated() && !is_sine_subset &&
+                                    !cr.has_theory && !cr.has_inductive_sort;
         return r;
     };
 
     const std::vector<uint32_t>* base_pids = proof_rec ? &cr.clause_proof_ids : nullptr;
 
-    // Expanded Vampire-style multi-strategy schedule:
-    //   Slice 1 (30%): Classic negative selection + InvFreq KBO (fastest on Horn/SMT UF)
-    //   Slice 2 (24%): Conjecture-Relative Weight + Otter-like passive unit demod/sub + smart selection
-    //   Slice 3 (18%): Balanced Smart KBO selection + InvFreq KBO
-    //   Slice 4 (14%, large >120 clauses): Automatic SInE focus with conjecture boost
-    //   Slice 5 (remaining): ReverseArity + LPO/KBO diversification
+    // Helper: if a slice with AVATAR or Otter passive units saturated cleanly on a pure-FO problem
+    // and `allow_sat_on_complete_saturation` is true, run a fast dedicated split-free clean Discount
+    // verification pass before claiming `LBool::SAT`!
+    auto maybe_verify_split_free_sat = [&](const FoConfig& ref_cfg,
+                                           PrecOrder prec_mode,
+                                           TermOrdering ord_mode) -> LBool {
+        if (!eff_cfg.allow_sat_on_complete_saturation || !cr.sat_complete) return LBool::UNKNOWN;
+        if (timeout && timeout->is_termination_requested()) return LBool::UNKNOWN;
+        FoConfig vcfg = ref_cfg;
+        vcfg.enable_avatar = false;
+        vcfg.enable_lrs = false;
+        vcfg.otter_passive_units = false;
+        vcfg.max_clause_lits = std::max<uint32_t>(vcfg.max_clause_lits, 256u);
+        vcfg.max_clause_weight = std::max<uint32_t>(vcfg.max_clause_weight, 1024u);
+        int64_t vms = 250;
+        if (timeout && timeout->has_timeout()) {
+            vms = std::min<int64_t>(vms, timeout->remaining_ms());
+            if (vms <= 15) return LBool::UNKNOWN;
+        }
+        SliceStatus vst;
+        return run_slice(vcfg, cr.clauses, cr.clause_origins, base_pids, seed_set,
+                         prec_mode, ord_mode, eff_cfg.max_given_clauses, vms,
+                         /*is_sine_subset=*/false, vst);
+    };
+
+    auto finish_if_terminal = [&](const SliceStatus& st, const FoConfig& ref_cfg,
+                                  PrecOrder prec, TermOrdering ord, LBool& out_res) -> bool {
+        if (st.sat_proved) {
+            out_res = LBool::SAT;
+            return true;
+        }
+        if (st.needs_split_free_sat_verify) {
+            LBool vr = maybe_verify_split_free_sat(ref_cfg, prec, ord);
+            if (vr == LBool::UNSAT || vr == LBool::SAT) {
+                out_res = vr;
+                return true;
+            }
+        }
+        if (st.saturated_terminal) {
+            out_res = LBool::UNKNOWN;
+            return true;
+        }
+        return false;
+    };
+
+    // 3A. Dedicated EPR multi-slice schedule (zero non-nullary functions: AVATAR + generous limits!)
+    if (is_epr) {
+        const bool has_to = (timeout && timeout->has_timeout() && timeout->remaining_ms() >= 200);
+        const int64_t total_rem = has_to ? timeout->remaining_ms() : 0;
+
+        // EPR Slice 1 (45%): ClassicNeg + AVATAR + Otter passive units + low age/weight ratio
+        {
+            FoConfig e1 = eff_cfg;
+            e1.smart_selection = false;
+            e1.lit_selection = FoLitSelection::ClassicNeg;
+            e1.enable_avatar = true;
+            e1.otter_passive_units = true;
+            e1.goal_symbol_boost = false;
+            e1.age_weight_ratio = 2;
+            SliceStatus st1;
+            int64_t ms1 = has_to ? std::max<int64_t>(80, (total_rem * 45) / 100) : 0;
+            LBool r1 = run_slice(e1, cr.clauses, cr.clause_origins, base_pids, seed_set,
+                                 PrecOrder::InvFreq, TermOrdering::KBO,
+                                 eff_cfg.max_given_clauses, ms1, false, st1);
+            if (r1 == LBool::UNSAT || r1 == LBool::SAT) return r1;
+            LBool term_r = LBool::UNKNOWN;
+            if (finish_if_terminal(st1, e1, PrecOrder::InvFreq, TermOrdering::KBO, term_r)) return term_r;
+            if (timeout && timeout->is_termination_requested()) return LBool::UNKNOWN;
+        }
+
+        // EPR Slice 2 (30%): SmartKBO + Conjecture boost + AVATAR
+        {
+            int64_t rem = (timeout && timeout->has_timeout()) ? timeout->remaining_ms() : 0;
+            if (!has_to || rem > 20) {
+                FoConfig e2 = eff_cfg;
+                e2.smart_selection = true;
+                e2.lit_selection = FoLitSelection::SmartKBO;
+                e2.enable_avatar = true;
+                e2.otter_passive_units = false;
+                e2.goal_symbol_boost = true;
+                e2.age_weight_ratio = 3;
+                SliceStatus st2;
+                int64_t ms2 = has_to ? std::min<int64_t>(rem - 10, std::max<int64_t>(60, (total_rem * 30) / 100)) : 0;
+                LBool r2 = run_slice(e2, cr.clauses, cr.clause_origins, base_pids, seed_set,
+                                     PrecOrder::InvFreq, TermOrdering::KBO,
+                                     eff_cfg.max_given_clauses, ms2, false, st2);
+                if (r2 == LBool::UNSAT || r2 == LBool::SAT) return r2;
+                LBool term_r = LBool::UNKNOWN;
+                if (finish_if_terminal(st2, e2, PrecOrder::InvFreq, TermOrdering::KBO, term_r)) return term_r;
+                if (timeout && timeout->is_termination_requested()) return LBool::UNKNOWN;
+            }
+        }
+
+        // EPR Slice 3 (remaining): HeavyNegAll + ReverseArity + AVATAR
+        {
+            int64_t rem = (timeout && timeout->has_timeout()) ? timeout->remaining_ms() : 0;
+            if (has_to && rem <= 15) return LBool::UNKNOWN;
+            FoConfig e3 = eff_cfg;
+            e3.smart_selection = false;
+            e3.lit_selection = FoLitSelection::HeavyNegAll;
+            e3.enable_avatar = true;
+            e3.otter_passive_units = false;
+            e3.age_weight_ratio = 1;
+            SliceStatus st3;
+            LBool r3 = run_slice(e3, cr.clauses, cr.clause_origins, base_pids, seed_set,
+                                 PrecOrder::ReverseArity, TermOrdering::KBO,
+                                 eff_cfg.max_given_clauses, 0, false, st3);
+            if (r3 == LBool::UNSAT || r3 == LBool::SAT) return r3;
+            LBool term_r = LBool::UNKNOWN;
+            if (finish_if_terminal(st3, e3, PrecOrder::ReverseArity, TermOrdering::KBO, term_r)) return term_r;
+            return LBool::UNKNOWN;
+        }
+    }
+
+    // 3B. Orthogonal FO multi-slice schedule:
+    //   Slice 1 (24%): Discount ClassicNeg + InvFreq KBO (fastest on Horn/SMT UF & SAT saturation!)
+    //   Slice 2 (20%): Balanced Discount SmartKBO + InvFreq KBO (crushes axiom-heavy UFDTLIA & LCL415!)
+    //   Slice 3 (20%): Otter + Conjecture-Relative Weight + SmartKBO (goal-directed algebra & Boogie VCs!)
+    //   Slice 4 (14%): Discount HeavyNegAll (no pred bias over neg eq) + Conjecture boost + InvFreq KBO
+    //   Slice 5 (half of remaining, large >120 clauses): Automatic formula/clause SInE focus
+    //   Slice 6 (remaining): Diversified ReverseArity + LPO (or KBO on >400 clauses) + PureMaximal on tiny sets
     if (timeout && timeout->has_timeout() && timeout->remaining_ms() >= 250) {
         const int64_t total_rem = timeout->remaining_ms();
 
-        // Slice 1 (30%): classic_neg + InvFreq KBO
+        // Slice 1 (24%, or fast 120ms cap on tiny <=32-clause SAT-seeking sets): Discount ClassicNeg + InvFreq KBO
         {
             FoConfig c1 = eff_cfg;
             c1.smart_selection = false;
+            c1.lit_selection = FoLitSelection::ClassicNeg;
             c1.goal_symbol_boost = false;
             c1.otter_passive_units = false;
             c1.age_weight_ratio = 5;
-            bool sat1 = false;
-            int64_t ms1 = std::max<int64_t>(75, (total_rem * 30) / 100);
-            if (run_slice(c1, cr.clauses, cr.clause_origins, base_pids, seed_set,
-                          PrecOrder::InvFreq, TermOrdering::KBO,
-                          eff_cfg.max_given_clauses, ms1, sat1) == LBool::UNSAT) {
-                return LBool::UNSAT;
+            SliceStatus st1;
+            int64_t ms1 = std::max<int64_t>(70, (total_rem * 24) / 100);
+            if (cr.clauses.size() <= 32 && eff_cfg.allow_sat_on_complete_saturation) {
+                ms1 = std::min<int64_t>(ms1, 120);
             }
-            if (sat1 || timeout->is_termination_requested()) return LBool::UNKNOWN;
+            LBool r1 = run_slice(c1, cr.clauses, cr.clause_origins, base_pids, seed_set,
+                                 PrecOrder::InvFreq, TermOrdering::KBO,
+                                 eff_cfg.max_given_clauses, ms1, false, st1);
+            if (r1 == LBool::UNSAT || r1 == LBool::SAT) return r1;
+            LBool term_r = LBool::UNKNOWN;
+            if (finish_if_terminal(st1, c1, PrecOrder::InvFreq, TermOrdering::KBO, term_r)) return term_r;
+            if (timeout->is_termination_requested()) return LBool::UNKNOWN;
         }
 
-        // Slice 2 (24%): Conjecture-Relative-Weight + Otter-like passive unit indexing
+        // Slice 2 (20%): Balanced Discount SmartKBO + InvFreq KBO (no goal bias)
         {
             int64_t rem = timeout->remaining_ms();
             if (rem <= 20) return LBool::UNKNOWN;
             FoConfig c2 = eff_cfg;
             c2.smart_selection = true;
-            c2.goal_symbol_boost = true;
-            c2.otter_passive_units = true;
-            c2.age_weight_ratio = 3;
-            bool sat2 = false;
-            int64_t ms2 = std::min<int64_t>(rem - 10, std::max<int64_t>(75, (total_rem * 24) / 100));
-            if (ms2 > 15 &&
-                run_slice(c2, cr.clauses, cr.clause_origins, base_pids, seed_set,
-                          PrecOrder::InvFreq, TermOrdering::KBO,
-                          eff_cfg.max_given_clauses, ms2, sat2) == LBool::UNSAT) {
-                return LBool::UNSAT;
+            c2.lit_selection = FoLitSelection::SmartKBO;
+            c2.goal_symbol_boost = false;
+            c2.otter_passive_units = false;
+            c2.age_weight_ratio = 4;
+            SliceStatus st2;
+            int64_t ms2 = std::min<int64_t>(rem - 10, std::max<int64_t>(65, (total_rem * 20) / 100));
+            if (ms2 > 15) {
+                LBool r2 = run_slice(c2, cr.clauses, cr.clause_origins, base_pids, seed_set,
+                                     PrecOrder::InvFreq, TermOrdering::KBO,
+                                     eff_cfg.max_given_clauses, ms2, false, st2);
+                if (r2 == LBool::UNSAT || r2 == LBool::SAT) return r2;
+                LBool term_r = LBool::UNKNOWN;
+                if (finish_if_terminal(st2, c2, PrecOrder::InvFreq, TermOrdering::KBO, term_r)) return term_r;
             }
-            if (sat2 || timeout->is_termination_requested()) return LBool::UNKNOWN;
+            if (timeout->is_termination_requested()) return LBool::UNKNOWN;
         }
 
-        // Slice 3 (18%): Balanced Smart KBO selection + InvFreq KBO
+        // Slice 3 (20%): Conjecture-Relative-Weight + Otter passive unit indexing + SmartKBO
         {
             int64_t rem = timeout->remaining_ms();
             if (rem <= 20) return LBool::UNKNOWN;
             FoConfig c3 = eff_cfg;
             c3.smart_selection = true;
-            c3.goal_symbol_boost = false;
-            c3.otter_passive_units = false;
-            c3.age_weight_ratio = 4;
-            bool sat3 = false;
-            int64_t ms3 = std::min<int64_t>(rem - 10, std::max<int64_t>(65, (total_rem * 18) / 100));
-            if (ms3 > 15 &&
-                run_slice(c3, cr.clauses, cr.clause_origins, base_pids, seed_set,
-                          PrecOrder::InvFreq, TermOrdering::KBO,
-                          eff_cfg.max_given_clauses, ms3, sat3) == LBool::UNSAT) {
-                return LBool::UNSAT;
+            c3.lit_selection = FoLitSelection::SmartKBO;
+            c3.goal_symbol_boost = true;
+            c3.otter_passive_units = true;
+            c3.age_weight_ratio = 3;
+            SliceStatus st3;
+            int64_t ms3 = std::min<int64_t>(rem - 10, std::max<int64_t>(65, (total_rem * 20) / 100));
+            if (ms3 > 15) {
+                LBool r3 = run_slice(c3, cr.clauses, cr.clause_origins, base_pids, seed_set,
+                                     PrecOrder::InvFreq, TermOrdering::KBO,
+                                     eff_cfg.max_given_clauses, ms3, false, st3);
+                if (r3 == LBool::UNSAT || r3 == LBool::SAT) return r3;
+                LBool term_r = LBool::UNKNOWN;
+                if (finish_if_terminal(st3, c3, PrecOrder::InvFreq, TermOrdering::KBO, term_r)) return term_r;
             }
-            if (sat3 || timeout->is_termination_requested()) return LBool::UNKNOWN;
+            if (timeout->is_termination_requested()) return LBool::UNKNOWN;
         }
 
-        // Slice 4 (half of remaining, only on large >120-clause sets when --fo-sine wasn't already run)
-        if (!eff_cfg.enable_sine && cr.clauses.size() > 120 && !cr.seed_clauses.empty()) {
+        // Slice 4 (14%): HeavyNegAll (no +100 predicate bias over neg equalities) + Conjecture boost
+        {
+            int64_t rem = timeout->remaining_ms();
+            if (rem <= 20) return LBool::UNKNOWN;
+            FoConfig c4 = eff_cfg;
+            c4.smart_selection = false;
+            c4.lit_selection = FoLitSelection::HeavyNegAll;
+            c4.goal_symbol_boost = true;
+            c4.otter_passive_units = false;
+            c4.age_weight_ratio = 2;
+            SliceStatus st4;
+            int64_t ms4 = std::min<int64_t>(rem - 10, std::max<int64_t>(50, (total_rem * 14) / 100));
+            if (ms4 > 15) {
+                LBool r4 = run_slice(c4, cr.clauses, cr.clause_origins, base_pids, seed_set,
+                                     PrecOrder::InvFreq, TermOrdering::KBO,
+                                     eff_cfg.max_given_clauses, ms4, false, st4);
+                if (r4 == LBool::UNSAT || r4 == LBool::SAT) return r4;
+                LBool term_r = LBool::UNKNOWN;
+                if (finish_if_terminal(st4, c4, PrecOrder::InvFreq, TermOrdering::KBO, term_r)) return term_r;
+            }
+            if (timeout->is_termination_requested()) return LBool::UNKNOWN;
+        }
+
+        // Slice 5 (half of remaining, only on large >120-clause sets when --fo-sine wasn't already run)
+        if (!eff_cfg.enable_sine && cr.clauses.size() > 120) {
             int64_t rem = timeout->remaining_ms();
             if (rem >= 100) {
-                std::vector<std::vector<FoLit>> sine_clauses;
-                std::vector<std::vector<uint32_t>> sine_origins;
-                std::vector<uint32_t> sine_seed_vec;
-                std::vector<uint32_t> sine_pids;
-                if (apply_sine_filter(arena, cr.clauses, cr.clause_origins, cr.seed_clauses,
-                                      sine_clauses, sine_origins, sine_seed_vec, 1.5, 5u,
-                                      proof_rec ? &cr.clause_proof_ids : nullptr,
-                                      proof_rec ? &sine_pids : nullptr)) {
-                    std::unordered_set<uint32_t> sine_seeds(sine_seed_vec.begin(), sine_seed_vec.end());
-                    FoConfig cs = eff_cfg;
-                    cs.smart_selection = true;
-                    cs.goal_symbol_boost = true;
-                    cs.otter_passive_units = true;
-                    cs.age_weight_ratio = 3;
-                    bool sats = false;
-                    if (run_slice(cs, sine_clauses, sine_origins, proof_rec ? &sine_pids : nullptr,
-                                  sine_seeds, PrecOrder::InvFreq, TermOrdering::KBO,
-                                  eff_cfg.max_given_clauses / 3, rem / 2, sats) == LBool::UNSAT) {
+                if (!ran_formula_sine && assertions.size() > 80) {
+                    if (run_formula_sine_stage(1.35, 4u, /*strong_only=*/true,
+                                               eff_cfg.max_given_clauses / 3,
+                                               rem / 2, prev_formula_sine_n) == LBool::UNSAT) {
                         return LBool::UNSAT;
                     }
                     if (timeout->is_termination_requested()) return LBool::UNKNOWN;
+                } else if (!cr.seed_clauses.empty()) {
+                    std::vector<std::vector<FoLit>> sine_clauses;
+                    std::vector<std::vector<uint32_t>> sine_origins;
+                    std::vector<uint32_t> sine_seed_vec;
+                    std::vector<uint32_t> sine_pids;
+                    if (apply_sine_filter(arena, cr.clauses, cr.clause_origins, cr.seed_clauses,
+                                          sine_clauses, sine_origins, sine_seed_vec, 1.5, 5u,
+                                          proof_rec ? &cr.clause_proof_ids : nullptr,
+                                          proof_rec ? &sine_pids : nullptr)) {
+                        std::unordered_set<uint32_t> sine_seeds(sine_seed_vec.begin(), sine_seed_vec.end());
+                        FoConfig cs = eff_cfg;
+                        cs.smart_selection = true;
+                        cs.lit_selection = FoLitSelection::SmartKBO;
+                        cs.goal_symbol_boost = true;
+                        cs.otter_passive_units = true;
+                        cs.age_weight_ratio = 3;
+                        SliceStatus sts;
+                        if (run_slice(cs, sine_clauses, sine_origins, proof_rec ? &sine_pids : nullptr,
+                                      sine_seeds, PrecOrder::InvFreq, TermOrdering::KBO,
+                                      eff_cfg.max_given_clauses / 3, rem / 2, true, sts) == LBool::UNSAT) {
+                            return LBool::UNSAT;
+                        }
+                        if (timeout->is_termination_requested()) return LBool::UNKNOWN;
+                    }
                 }
             }
         }
 
-        // Slice 5 (remaining time): Diversified Ordering — ReverseArity + LPO (or KBO on >400 clauses)
+        // Slice 6 (remaining time): Diversified Ordering — ReverseArity + LPO (or KBO on >400 clauses)
         {
             int64_t rem = timeout->remaining_ms();
             if (rem <= 15) return LBool::UNKNOWN;
-            FoConfig c5 = eff_cfg;
-            c5.smart_selection = false;
-            c5.goal_symbol_boost = false;
-            c5.otter_passive_units = false;
-            c5.age_weight_ratio = 2;
-            bool sat5 = false;
-            const TermOrdering ord5 = (cr.clauses.size() <= 400) ? TermOrdering::LPO : TermOrdering::KBO;
-            return run_slice(c5, cr.clauses, cr.clause_origins, base_pids, seed_set,
-                             PrecOrder::ReverseArity, ord5,
-                             eff_cfg.max_given_clauses, 0, sat5);
+            FoConfig c6 = eff_cfg;
+            c6.smart_selection = false;
+            c6.lit_selection = (cr.clauses.size() <= 32) ? FoLitSelection::PureMaximal : FoLitSelection::ClassicNeg;
+            c6.goal_symbol_boost = false;
+            c6.otter_passive_units = false;
+            c6.age_weight_ratio = 2;
+            SliceStatus st6;
+            const TermOrdering ord6 = (cr.clauses.size() <= 400) ? TermOrdering::LPO : TermOrdering::KBO;
+            LBool r6 = run_slice(c6, cr.clauses, cr.clause_origins, base_pids, seed_set,
+                                 PrecOrder::ReverseArity, ord6,
+                                 eff_cfg.max_given_clauses, 0, false, st6);
+            if (r6 == LBool::UNSAT || r6 == LBool::SAT) return r6;
+            LBool term_r = LBool::UNKNOWN;
+            if (finish_if_terminal(st6, c6, PrecOrder::ReverseArity, ord6, term_r)) return term_r;
+            return LBool::UNKNOWN;
         }
     }
 
-    // No timeout (or tiny budget < 250ms): run classic -> conjecture-otter -> smart -> ReverseArity/LPO.
+    // No timeout (or tiny budget < 250ms): run classic -> conjecture-otter -> heavy-neg -> smart -> ReverseArity/LPO.
     {
-        bool sat1 = false;
+        SliceStatus st1;
         FoConfig c1 = eff_cfg;
         c1.smart_selection = false;
-        if (run_slice(c1, cr.clauses, cr.clause_origins, base_pids, seed_set,
-                      PrecOrder::InvFreq, TermOrdering::KBO,
-                      eff_cfg.max_given_clauses / 2, 0, sat1) == LBool::UNSAT) {
-            return LBool::UNSAT;
-        }
-        if (sat1 || (timeout && timeout->is_termination_requested())) return LBool::UNKNOWN;
+        c1.lit_selection = FoLitSelection::ClassicNeg;
+        LBool r1 = run_slice(c1, cr.clauses, cr.clause_origins, base_pids, seed_set,
+                             PrecOrder::InvFreq, TermOrdering::KBO,
+                             eff_cfg.max_given_clauses / 2, 0, false, st1);
+        if (r1 == LBool::UNSAT || r1 == LBool::SAT) return r1;
+        LBool term_r = LBool::UNKNOWN;
+        if (finish_if_terminal(st1, c1, PrecOrder::InvFreq, TermOrdering::KBO, term_r)) return term_r;
+        if (timeout && timeout->is_termination_requested()) return LBool::UNKNOWN;
 
-        bool sat2 = false;
+        SliceStatus st2;
         FoConfig c2 = eff_cfg;
         c2.smart_selection = true;
+        c2.lit_selection = FoLitSelection::SmartKBO;
         c2.goal_symbol_boost = true;
         c2.otter_passive_units = true;
         c2.age_weight_ratio = 3;
-        if (run_slice(c2, cr.clauses, cr.clause_origins, base_pids, seed_set,
-                      PrecOrder::InvFreq, TermOrdering::KBO,
-                      eff_cfg.max_given_clauses / 3, 0, sat2) == LBool::UNSAT) {
-            return LBool::UNSAT;
-        }
-        if (sat2 || (timeout && timeout->is_termination_requested())) return LBool::UNKNOWN;
+        LBool r2 = run_slice(c2, cr.clauses, cr.clause_origins, base_pids, seed_set,
+                             PrecOrder::InvFreq, TermOrdering::KBO,
+                             eff_cfg.max_given_clauses / 3, 0, false, st2);
+        if (r2 == LBool::UNSAT || r2 == LBool::SAT) return r2;
+        if (finish_if_terminal(st2, c2, PrecOrder::InvFreq, TermOrdering::KBO, term_r)) return term_r;
+        if (timeout && timeout->is_termination_requested()) return LBool::UNKNOWN;
 
-        bool sat3 = false;
+        SliceStatus st3;
         FoConfig c3 = eff_cfg;
-        c3.smart_selection = true;
-        if (run_slice(c3, cr.clauses, cr.clause_origins, base_pids, seed_set,
-                      PrecOrder::InvFreq, TermOrdering::KBO,
-                      eff_cfg.max_given_clauses / 4, 0, sat3) == LBool::UNSAT) {
-            return LBool::UNSAT;
-        }
-        if (sat3 || (timeout && timeout->is_termination_requested())) return LBool::UNKNOWN;
+        c3.smart_selection = false;
+        c3.lit_selection = FoLitSelection::HeavyNegAll;
+        c3.goal_symbol_boost = true;
+        LBool r3 = run_slice(c3, cr.clauses, cr.clause_origins, base_pids, seed_set,
+                             PrecOrder::InvFreq, TermOrdering::KBO,
+                             eff_cfg.max_given_clauses / 4, 0, false, st3);
+        if (r3 == LBool::UNSAT || r3 == LBool::SAT) return r3;
+        if (finish_if_terminal(st3, c3, PrecOrder::InvFreq, TermOrdering::KBO, term_r)) return term_r;
+        if (timeout && timeout->is_termination_requested()) return LBool::UNKNOWN;
 
-        bool sat4 = false;
+        SliceStatus st4;
         FoConfig c4 = eff_cfg;
         c4.smart_selection = false;
-        return run_slice(c4, cr.clauses, cr.clause_origins, base_pids, seed_set,
-                         PrecOrder::ReverseArity, TermOrdering::LPO,
-                         eff_cfg.max_given_clauses / 4, 0, sat4);
+        c4.lit_selection = (cr.clauses.size() <= 32) ? FoLitSelection::PureMaximal : FoLitSelection::ClassicNeg;
+        LBool r4 = run_slice(c4, cr.clauses, cr.clause_origins, base_pids, seed_set,
+                             PrecOrder::ReverseArity, TermOrdering::LPO,
+                             eff_cfg.max_given_clauses / 4, 0, false, st4);
+        if (r4 == LBool::UNSAT || r4 == LBool::SAT) return r4;
+        if (finish_if_terminal(st4, c4, PrecOrder::ReverseArity, TermOrdering::LPO, term_r)) return term_r;
+        return LBool::UNKNOWN;
     }
 }
 

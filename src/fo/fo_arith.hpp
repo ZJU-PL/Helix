@@ -79,6 +79,14 @@ public:
                               bool shield_abstraction,
                               uint64_t* out_elims = nullptr);
 
+    // Bounded Linear Inequality Elimination (INE / lightweight Fourier-Motzkin) on universal clauses:
+    // Eliminates variables occurring ONLY in linear `<`/`<=`/`>`/`>=` literals (`|c| == 1` over Int,
+    // any nonzero rational `c` over Real; strict occurs check & sort check; bounded `|L|*|U| <= max_pairs`).
+    ArithSimpResult apply_ine(FoTermArena& arena,
+                              std::vector<FoLit>& lits,
+                              uint32_t max_pairs = 4,
+                              uint64_t* out_elims = nullptr);
+
     // Bounded Subterm Abstraction on mixed UF + Arith clauses:
     // selectively abstracts `f(t_arith)` -> `v != t_arith ∨ f(v)` for non-ground `+`/`-`/`*`.
     bool abstract_clause_subterms(FoTermArena& arena,

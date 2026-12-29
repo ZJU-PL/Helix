@@ -85,24 +85,94 @@ bool sort_mentions_inductive(const Sort* s, int depth = 0) noexcept {
     return false;
 }
 
-bool is_negated_conjecture_assertion(Theory& th, const Term* t) {
+bool term_size_le(const Term* root, uint32_t limit) noexcept {
+    if (!root) return true;
+    uint32_t count = 0;
+    std::vector<const Term*> stk{root};
+    while (!stk.empty()) {
+        const Term* t = stk.back();
+        stk.pop_back();
+        if (!t) continue;
+        if (++count > limit) return false;
+        switch (t->kind()) {
+            case TermKind::Annotated:
+                stk.push_back(t->as_annot()->subterm());
+                break;
+            case TermKind::Application:
+                for (Term* p : t->as_app()->parameters()) stk.push_back(p);
+                break;
+            case TermKind::Quantified:
+                stk.push_back(t->as_quant()->subformula());
+                break;
+            case TermKind::Let:
+                for (Term* v : t->as_let()->values()) stk.push_back(v);
+                stk.push_back(t->as_let()->subterm());
+                break;
+            case TermKind::Match:
+                stk.push_back(t->as_match()->data_term());
+                for (const auto& c : t->as_match()->cases()) stk.push_back(c.body);
+                break;
+            default:
+                break;
+        }
+    }
+    return true;
+}
+
+bool is_large_top_distinct(const Term* t) noexcept {
+    t = unwrap_annot(const_cast<Term*>(t));
+    if (!t || !t->is_application()) return false;
+    const auto* app = t->as_app();
+    if (!app->function()->is_intern() || app->function()->name() != smtlib::DISTINCT) return false;
+    if (app->num_params() <= 16) return false;
+    return !app->parameters()[0]->sort()->real_sort()->is_bool_sort();
+}
+
+bool is_compound_formula(const Term* t) noexcept {
+    t = unwrap_annot(const_cast<Term*>(t));
+    if (!t) return false;
+    if (t->is_quantified() || t->is_let()) return true;
+    if (!t->is_application()) return false;
+    const auto* app = t->as_app();
+    if (!app->function()->is_intern()) return false;
+    const std::string_view nm = app->function()->name();
+    return nm == smtlib::AND || nm == smtlib::OR || nm == smtlib::IMPLIES ||
+           nm == smtlib::XOR || nm == smtlib::ITE || nm == smtlib::NOT;
+}
+
+bool is_strong_conjecture_assertion(Theory& th, const Term* t) {
     if (!t) return false;
     t = unwrap_annot(const_cast<Term*>(t));
-    if (!term_contains_quantifier(t)) return true;
     if (t->is_quantified() && t->as_quant()->is_exists()) return true;
     if (t->is_application()) {
         const auto* app = t->as_app();
         const std::string_view nm = app->function()->name();
         if (nm == smtlib::NOT && app->num_params() == 1) {
             Term* inner = unwrap_annot(app->parameters()[0]);
-            if (inner && inner->is_quantified() && inner->as_quant()->is_forall()) return true;
+            if (inner && is_compound_formula(inner)) return true;
         }
-        // Isabelle/Sledgehammer encodes `(not F)` as `(=> F false)`!
-        if (nm == smtlib::IMPLIES && app->num_params() == 2 &&
-            unwrap_annot(app->parameters()[1]) == th.false_term()) {
-            return true;
+        // Boogie/Verus/Dafny guarded negated VC: `(=> flag (not <compound/quantified>))`
+        if (nm == smtlib::IMPLIES && app->num_params() == 2) {
+            Term* lhs = unwrap_annot(app->parameters()[0]);
+            Term* rhs = unwrap_annot(app->parameters()[1]);
+            if (rhs == th.false_term()) return true;
+            if (lhs && !term_contains_quantifier(lhs) && rhs && rhs->is_application() &&
+                rhs->as_app()->function()->name() == smtlib::NOT &&
+                rhs->as_app()->num_params() == 1 &&
+                is_compound_formula(rhs->as_app()->parameters()[0])) {
+                return true;
+            }
         }
     }
+    return false;
+}
+
+bool is_negated_conjecture_assertion(Theory& th, const Term* t) {
+    if (!t) return false;
+    t = unwrap_annot(const_cast<Term*>(t));
+    if (is_large_top_distinct(t)) return false;
+    if (is_strong_conjecture_assertion(th, t)) return true;
+    if (!term_contains_quantifier(t)) return true;
     return false;
 }
 
@@ -115,6 +185,7 @@ public:
     bool run(std::span<Term* const> assertions) {
         std::vector<std::pair<uint32_t, Term*>> clean;
         clean.reserve(assertions.size());
+        const bool has_omap = !opts_.origin_map.empty() && opts_.origin_map.size() == assertions.size();
         for (size_t ai = 0; ai < assertions.size(); ++ai) {
             if (is_expired()) return false;
             Term* a = assertions[ai];
@@ -125,7 +196,8 @@ public:
             if (!t) return false;
             t = miniscope(t, /*pol=*/true, /*depth=*/0);
             if (!t) return false;
-            clean.emplace_back(static_cast<uint32_t>(ai), t);
+            const uint32_t orig_idx = has_omap ? opts_.origin_map[ai] : static_cast<uint32_t>(ai);
+            clean.emplace_back(orig_idx, t);
         }
 
         res_.has_theory = has_theory_;
@@ -136,15 +208,28 @@ public:
             res_.theory_ctx.has_inductive_sort = has_inductive_sort_;
         }
 
-        for (const auto& [ai, a] : clean) {
-            if (is_expired() || clause_limit_hit_) return false;
-            current_origin_ = ai;
+        // Clausify all regular assertions FIRST, deferring giant top-level `(distinct ...)`
+        // axioms so we know the exact active symbol set (`sym_map_`) before encoding them!
+        std::vector<std::pair<uint32_t, Term*>> deferred_distincts;
+        for (const auto& [orig_ai, a] : clean) {
+            if (is_expired() || clause_limit_hit_) {
+                res_.clause_limit_hit = clause_limit_hit_;
+                return false;
+            }
+            if (is_large_top_distinct(a)) {
+                deferred_distincts.emplace_back(orig_ai, a);
+                continue;
+            }
+            current_origin_ = orig_ai;
             const size_t before = res_.clauses.size();
             const bool is_seed = is_negated_conjecture_assertion(th_, a);
             std::vector<FoTermId> univ_vars;
             std::unordered_map<TermVariable*, FoTermId> env;
             uint16_t next_var_idx = 0;
-            if (!clausify_top(a, true, univ_vars, next_var_idx, env, /*split_depth=*/0)) return false;
+            if (!clausify_top(a, true, univ_vars, next_var_idx, env, /*split_depth=*/0)) {
+                res_.clause_limit_hit = clause_limit_hit_;
+                return false;
+            }
             if (res_.trivially_unsat) {
                 res_.eligible = true;
                 return true;
@@ -155,7 +240,25 @@ public:
                 }
             }
         }
-        if (is_expired() || clause_limit_hit_) return false;
+        for (const auto& [orig_ai, a] : deferred_distincts) {
+            if (is_expired() || clause_limit_hit_) {
+                res_.clause_limit_hit = clause_limit_hit_;
+                return false;
+            }
+            current_origin_ = orig_ai;
+            if (!clausify_large_top_distinct(a->as_app())) {
+                res_.clause_limit_hit = clause_limit_hit_;
+                return false;
+            }
+            if (res_.trivially_unsat) {
+                res_.eligible = true;
+                return true;
+            }
+        }
+        if (is_expired() || clause_limit_hit_) {
+            res_.clause_limit_hit = clause_limit_hit_;
+            return false;
+        }
 
         // Emit DT axioms BEFORE Bool proxy axioms because Bool-field DT constructors
         // (e.g. `box : Bool -> Box`) may lazily trigger Bool proxy sort creation!
@@ -184,6 +287,14 @@ public:
         arena_.detect_curried_apps();
         arena_.assign_kbo_precedences();
 
+        res_.has_theory = has_theory_;
+        res_.has_dt = !seen_dt_sorts_.empty();
+        res_.has_bool_proxy = has_bool_proxy_;
+        res_.has_inductive_sort = has_inductive_sort_;
+        res_.clause_limit_hit = clause_limit_hit_;
+        res_.sat_complete = !has_theory_ && !res_.has_dt && !has_bool_proxy_ &&
+                            !has_inductive_sort_ && !opts_.is_sine_filtered &&
+                            !clause_limit_hit_ && !sat_incomplete_;
         res_.eligible = true;
         return true;
     }
@@ -910,6 +1021,139 @@ private:
         return false;
     }
 
+    bool term_mentions_known_sym(const Term* root) const {
+        if (!root) return false;
+        std::vector<const Term*> stk{root};
+        while (!stk.empty()) {
+            const Term* t = stk.back();
+            stk.pop_back();
+            if (!t) continue;
+            if (t->is_annotated()) {
+                stk.push_back(t->as_annot()->subterm());
+            } else if (t->is_application()) {
+                const auto* app = t->as_app();
+                if (sym_map_.count(app->function())) return true;
+                for (Term* p : app->parameters()) stk.push_back(p);
+            }
+        }
+        return false;
+    }
+
+    // Encode `(distinct t_1 ... t_N)` in O(N) clauses using an injective Skolem `@fo_dist_k : (deps..., S) -> Int`
+    // whenever `Int` is part of the logic (`@fo_dist_k(deps..., t_i) = i`), strictly equisatisfiable!
+    bool emit_distinct_linear_int(std::span<const FoTermId> items,
+                                  const std::vector<FoTermId>& dep_vars) {
+        if (items.size() < 2) return true;
+        if (!th_.has_logic() || !th_.logic().is_arithmetic()) return false;
+        Sort* int_s = th_.get_sort("Int");
+        if (!int_s) return false;
+
+        has_theory_ = true;
+        res_.has_theory = true;
+        res_.theory_ctx.src_theory = &th_;
+        res_.theory_ctx.has_theory = true;
+
+        FoSortId int_sid = get_or_add_sort(int_s, true);
+        FoSortId item_sid = arena_.sort_of(items[0]);
+        std::vector<FoSortId> arg_s;
+        arg_s.reserve(dep_vars.size() + 1);
+        for (FoTermId v : dep_vars) arg_s.push_back(var_sort(v));
+        arg_s.push_back(item_sid);
+
+        FoSymId dist_fn = arena_.add_sym("@fo_dist_" + std::to_string(sk_ctr_++),
+                                         std::move(arg_s), int_sid,
+                                         /*is_pred=*/false, /*is_skolem=*/true, /*is_ctor=*/false,
+                                         /*is_theory=*/false, /*is_dt_builtin=*/false, /*is_aux_def=*/false);
+        sync_theory_ctx_sym(dist_fn, nullptr, nullptr);
+
+        std::vector<FoTermId> app_args;
+        app_args.reserve(dep_vars.size() + 1);
+        for (FoTermId v : dep_vars) app_args.push_back(v);
+        app_args.push_back(kNullTerm);
+
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (is_expired() || clause_limit_hit_) return false;
+            app_args.back() = items[i];
+            FoTermId lhs = arena_.mk_app(dist_fn, app_args);
+            Term* num_t = th_.numeral(static_cast<int64_t>(i), int_s);
+            FoTermId rhs = arena_.mk_const(get_or_add_const_sym(num_t));
+            emit_clause({FoLit{true, true, lhs, rhs}});
+            if (res_.trivially_unsat) return true;
+        }
+        return true;
+    }
+
+    bool clausify_large_top_distinct(const ApplicationTerm* app) {
+        std::vector<Term*> kept;
+        kept.reserve(app->num_params());
+        if (opts_.is_sine_filtered) {
+            // In SInE mode, restrict giant `(distinct c_1 ... c_N)` to arguments referencing
+            // active symbols seen in the selected assertions (100% UNSAT-sound with exact origin!).
+            for (Term* p : app->parameters()) {
+                if (term_mentions_known_sym(p)) kept.push_back(p);
+            }
+            if (kept.size() < app->num_params()) sat_incomplete_ = true;
+            if (kept.size() < 2) return true;
+        } else {
+            kept.assign(app->parameters().begin(), app->parameters().end());
+        }
+
+        std::vector<FoTermId> univ_vars;
+        std::unordered_map<TermVariable*, FoTermId> env;
+        uint16_t next_var_idx = 0;
+        std::vector<FoTermId> items;
+        items.reserve(kept.size());
+        for (Term* p : kept) {
+            FoTermId ft = kNullTerm;
+            if (!translate_term(p, univ_vars, next_var_idx, env, ft)) return false;
+            items.push_back(ft);
+        }
+
+        if (items.size() <= 24) {
+            for (size_t i = 0; i < items.size(); ++i) {
+                for (size_t j = i + 1; j < items.size(); ++j) {
+                    emit_clause({FoLit{false, true, items[i], items[j]}});
+                    if (res_.trivially_unsat) return true;
+                    if (clause_limit_hit_) return false;
+                }
+            }
+            return true;
+        }
+
+        if (emit_distinct_linear_int(items, {})) {
+            return true;
+        }
+
+        // Pure UF fallback without Int: emit pairwise if it fits; otherwise keep only symbols
+        // seen in other assertions (UNSAT-sound, marks `sat_incomplete_ = true`).
+        const size_t n = items.size();
+        const size_t pairs = (n * (n - 1)) / 2;
+        if (res_.clauses.size() + pairs < kMaxClausifyClauses) {
+            for (size_t i = 0; i < n; ++i) {
+                for (size_t j = i + 1; j < n; ++j) {
+                    emit_clause({FoLit{false, true, items[i], items[j]}});
+                    if (res_.trivially_unsat) return true;
+                }
+            }
+            return true;
+        }
+        // Filter to elements occurring elsewhere if full O(N^2) would exceed clause cap.
+        std::vector<FoTermId> active_items;
+        for (size_t i = 0; i < kept.size(); ++i) {
+            if (term_mentions_known_sym(kept[i])) active_items.push_back(items[i]);
+        }
+        sat_incomplete_ = true;
+        const size_t m = active_items.size();
+        for (size_t i = 0; i < m; ++i) {
+            for (size_t j = i + 1; j < m; ++j) {
+                if (res_.clauses.size() + 256 >= kMaxClausifyClauses) return true;
+                emit_clause({FoLit{false, true, active_items[i], active_items[j]}});
+                if (res_.trivially_unsat) return true;
+            }
+        }
+        return true;
+    }
+
     void emit_clause(std::vector<FoLit> lits) {
         if (res_.clauses.size() >= kMaxClausifyClauses) {
             clause_limit_hit_ = true;
@@ -1020,8 +1264,9 @@ private:
                 return true;
             }
             // Small CNF distribution for `(or (and A B) (and C D))` (avoids Tseitin overhead on biconditionals!).
+            // Strictly size-bounded so large Boogie/Why3 VCs go through linear Plaisted-Greenbaum Tseitin!
             if (((pol && nm == smtlib::OR) || (!pol && nm == smtlib::AND)) &&
-                app->num_params() >= 2 && split_depth < 5) {
+                app->num_params() >= 2 && split_depth < 4 && term_size_le(f, 80)) {
                 size_t prod = 1;
                 int split_idx = -1;
                 std::vector<Term*> best_conjs;
@@ -1035,18 +1280,28 @@ private:
                         }
                     }
                 }
-                if (split_idx >= 0 && prod <= 12) {
-                    std::vector<Term*> new_args(app->parameters().begin(), app->parameters().end());
-                    for (Term* cj : best_conjs) {
-                        new_args[static_cast<size_t>(split_idx)] = cj;
-                        Term* next_f = pol ? static_cast<Term*>(th_.mk_or(new_args))
-                                           : static_cast<Term*>(th_.mk_and(new_args));
-                        if (!clausify_top(next_f, pol, univ_vars, next_var_idx, env, split_depth + 1)) {
-                            return false;
+                if (split_idx >= 0 && prod <= 8 && best_conjs.size() <= 4) {
+                    bool siblings_small = true;
+                    for (size_t i = 0; i < app->num_params(); ++i) {
+                        if (static_cast<int>(i) == split_idx) continue;
+                        if (!term_size_le(app->parameters()[i], 20)) {
+                            siblings_small = false;
+                            break;
                         }
-                        if (res_.trivially_unsat) return true;
                     }
-                    return true;
+                    if (siblings_small) {
+                        std::vector<Term*> new_args(app->parameters().begin(), app->parameters().end());
+                        for (Term* cj : best_conjs) {
+                            new_args[static_cast<size_t>(split_idx)] = cj;
+                            Term* next_f = pol ? static_cast<Term*>(th_.mk_or(new_args))
+                                               : static_cast<Term*>(th_.mk_and(new_args));
+                            if (!clausify_top(next_f, pol, univ_vars, next_var_idx, env, split_depth + 1)) {
+                                return false;
+                            }
+                            if (res_.trivially_unsat) return true;
+                        }
+                        return true;
+                    }
                 }
             }
             if (nm == smtlib::IMPLIES && app->num_params() > 2) {
@@ -1082,19 +1337,26 @@ private:
                         return clausify_top(hyps[0], false, univ_vars, next_var_idx, env, split_depth);
                     }
                     if (cons && cons->is_application() &&
-                        cons->as_app()->function()->name() == smtlib::AND) {
-                        Term* h_all = hyps.size() == 1 ? hyps[0] : static_cast<Term*>(th_.mk_and(hyps));
-                        for (Term* cp : cons->as_app()->parameters()) {
-                            if (!clausify_top(th_.mk_implies(h_all, cp), true, univ_vars, next_var_idx, env, split_depth + 1))
-                                return false;
-                            if (res_.trivially_unsat) return true;
+                        cons->as_app()->function()->name() == smtlib::AND &&
+                        hyps.size() <= 8) {
+                        bool hyps_small = true;
+                        for (Term* h : hyps) {
+                            if (!term_size_le(h, 24)) { hyps_small = false; break; }
                         }
-                        return true;
+                        if (hyps_small) {
+                            Term* h_all = hyps.size() == 1 ? hyps[0] : static_cast<Term*>(th_.mk_and(hyps));
+                            for (Term* cp : cons->as_app()->parameters()) {
+                                if (!clausify_top(th_.mk_implies(h_all, cp), true, univ_vars, next_var_idx, env, split_depth + 1))
+                                    return false;
+                                if (res_.trivially_unsat) return true;
+                            }
+                            return true;
+                        }
                     }
                     // `(=> (or a1 a2) b)` -> `(=> a1 b) ∧ (=> a2 b)` (when small)
                     if (hyps.size() == 1 && a->is_application() &&
                         a->as_app()->function()->name() == smtlib::OR &&
-                        a->as_app()->num_params() <= 4) {
+                        a->as_app()->num_params() <= 4 && term_size_le(b, 24)) {
                         for (Term* ap : a->as_app()->parameters()) {
                             if (!clausify_top(th_.mk_implies(ap, b), true, univ_vars, next_var_idx, env, split_depth + 1))
                                 return false;
@@ -1130,17 +1392,19 @@ private:
                     auto* iapp = (lhs_ite ? lhs : rhs)->as_app();
                     Term* other = lhs_ite ? rhs : lhs;
                     Term* c = iapp->parameters()[0];
-                    Term* t1 = iapp->parameters()[1];
-                    Term* t2 = iapp->parameters()[2];
-                    Term* eq1 = th_.mk_eq(lhs_ite ? t1 : other, lhs_ite ? other : t1);
-                    Term* eq2 = th_.mk_eq(lhs_ite ? t2 : other, lhs_ite ? other : t2);
-                    if (!want_eq) {
-                        eq1 = th_.mk_not(eq1);
-                        eq2 = th_.mk_not(eq2);
+                    if (term_size_le(other, 24) && term_size_le(c, 32)) {
+                        Term* t1 = iapp->parameters()[1];
+                        Term* t2 = iapp->parameters()[2];
+                        Term* eq1 = th_.mk_eq(lhs_ite ? t1 : other, lhs_ite ? other : t1);
+                        Term* eq2 = th_.mk_eq(lhs_ite ? t2 : other, lhs_ite ? other : t2);
+                        if (!want_eq) {
+                            eq1 = th_.mk_not(eq1);
+                            eq2 = th_.mk_not(eq2);
+                        }
+                        if (!clausify_top(th_.mk_implies(c, eq1), true, univ_vars, next_var_idx, env, split_depth + 1)) return false;
+                        if (res_.trivially_unsat) return true;
+                        return clausify_top(th_.mk_implies(th_.mk_not(c), eq2), true, univ_vars, next_var_idx, env, split_depth + 1);
                     }
-                    if (!clausify_top(th_.mk_implies(c, eq1), true, univ_vars, next_var_idx, env, split_depth + 1)) return false;
-                    if (res_.trivially_unsat) return true;
-                    return clausify_top(th_.mk_implies(th_.mk_not(c), eq2), true, univ_vars, next_var_idx, env, split_depth + 1);
                 }
             }
             if ((nm == smtlib::EQUALS || nm == smtlib::DISTINCT) && app->num_params() == 2 &&
@@ -1152,7 +1416,7 @@ private:
                 if (b == th_.true_term()) return clausify_top(a, want_eq, univ_vars, next_var_idx, env, split_depth);
                 if (a == th_.false_term()) return clausify_top(b, !want_eq, univ_vars, next_var_idx, env, split_depth);
                 if (b == th_.false_term()) return clausify_top(a, !want_eq, univ_vars, next_var_idx, env, split_depth);
-                if (split_depth < 3) {
+                if (split_depth < 3 && term_size_le(a, 24) && term_size_le(b, 24)) {
                     if (want_eq) {
                         if (!clausify_top(th_.mk_implies(a, b), true, univ_vars, next_var_idx, env, split_depth + 1)) return false;
                         if (res_.trivially_unsat) return true;
@@ -1164,7 +1428,8 @@ private:
                     }
                 }
             }
-            if (nm == smtlib::XOR && app->num_params() == 2 && split_depth < 3) {
+            if (nm == smtlib::XOR && app->num_params() == 2 && split_depth < 3 &&
+                term_size_le(app->parameters()[0], 24) && term_size_le(app->parameters()[1], 24)) {
                 Term* a = app->parameters()[0];
                 Term* b = app->parameters()[1];
                 if (pol) {
@@ -1177,7 +1442,8 @@ private:
                     return clausify_top(th_.mk_implies(b, a), true, univ_vars, next_var_idx, env, split_depth + 1);
                 }
             }
-            if (nm == smtlib::ITE && app->num_params() == 3 && split_depth < 3) {
+            if (nm == smtlib::ITE && app->num_params() == 3 && split_depth < 3 &&
+                term_size_le(app->parameters()[0], 24)) {
                 Term* c = app->parameters()[0];
                 Term* t1 = app->parameters()[1];
                 Term* t2 = app->parameters()[2];
@@ -1193,6 +1459,17 @@ private:
             }
             if (pol && nm == smtlib::DISTINCT && app->num_params() >= 2 &&
                 !app->parameters()[0]->sort()->real_sort()->is_bool_sort()) {
+                if (app->num_params() > 24) {
+                    std::vector<FoTermId> items;
+                    items.reserve(app->num_params());
+                    for (Term* p : app->parameters()) {
+                        FoTermId ft = kNullTerm;
+                        if (!translate_term(p, univ_vars, next_var_idx, env, ft)) return false;
+                        items.push_back(ft);
+                    }
+                    auto deps = collect_dep_vars(app, univ_vars, env);
+                    if (emit_distinct_linear_int(items, deps)) return true;
+                }
                 for (size_t i = 0; i < app->num_params(); ++i) {
                     for (size_t j = i + 1; j < app->num_params(); ++j) {
                         if (!clausify_top(th_.mk_eq(app->parameters()[i], app->parameters()[j]),
@@ -1306,9 +1583,9 @@ private:
                     if (!clausify_guarded(guard, p, false, univ_vars, next_var_idx, env, split_depth)) return false;
                 return true;
             }
-            // Small CNF distribution inside guarded formulas (eliminates cascading `@fo_def_k` defs!).
+            // Small CNF distribution inside guarded formulas (strictly size-bounded!).
             if (((pol && nm == smtlib::OR) || (!pol && nm == smtlib::AND)) &&
-                app->num_params() >= 2 && split_depth < 3) {
+                app->num_params() >= 2 && split_depth < 2 && term_size_le(f, 40)) {
                 size_t prod = 1;
                 int split_idx = -1;
                 std::vector<Term*> best_conjs;
@@ -1322,7 +1599,7 @@ private:
                         }
                     }
                 }
-                if (split_idx >= 0 && prod <= 8) {
+                if (split_idx >= 0 && prod <= 4 && best_conjs.size() <= 4) {
                     std::vector<Term*> new_args(app->parameters().begin(), app->parameters().end());
                     for (Term* cj : best_conjs) {
                         new_args[static_cast<size_t>(split_idx)] = cj;
@@ -1352,7 +1629,8 @@ private:
                     if (!clausify_guarded(guard, a, true, univ_vars, next_var_idx, env, split_depth)) return false;
                     return clausify_guarded(guard, b, false, univ_vars, next_var_idx, env, split_depth);
                 }
-                if (split_depth < 2 && b->is_application() && b->as_app()->function()->name() == smtlib::AND) {
+                if (split_depth < 2 && b->is_application() && b->as_app()->function()->name() == smtlib::AND &&
+                    term_size_le(a, 20)) {
                     for (Term* bp : b->as_app()->parameters()) {
                         if (!clausify_guarded(guard, th_.mk_implies(a, bp), true, univ_vars, next_var_idx, env, split_depth + 1))
                             return false;
@@ -1384,16 +1662,18 @@ private:
                     auto* iapp = (lhs_ite ? lhs : rhs)->as_app();
                     Term* other = lhs_ite ? rhs : lhs;
                     Term* c = iapp->parameters()[0];
-                    Term* t1 = iapp->parameters()[1];
-                    Term* t2 = iapp->parameters()[2];
-                    Term* eq1 = th_.mk_eq(lhs_ite ? t1 : other, lhs_ite ? other : t1);
-                    Term* eq2 = th_.mk_eq(lhs_ite ? t2 : other, lhs_ite ? other : t2);
-                    if (!want_eq) {
-                        eq1 = th_.mk_not(eq1);
-                        eq2 = th_.mk_not(eq2);
+                    if (term_size_le(other, 20) && term_size_le(c, 24)) {
+                        Term* t1 = iapp->parameters()[1];
+                        Term* t2 = iapp->parameters()[2];
+                        Term* eq1 = th_.mk_eq(lhs_ite ? t1 : other, lhs_ite ? other : t1);
+                        Term* eq2 = th_.mk_eq(lhs_ite ? t2 : other, lhs_ite ? other : t2);
+                        if (!want_eq) {
+                            eq1 = th_.mk_not(eq1);
+                            eq2 = th_.mk_not(eq2);
+                        }
+                        if (!clausify_guarded(guard, th_.mk_implies(c, eq1), true, univ_vars, next_var_idx, env, split_depth + 1)) return false;
+                        return clausify_guarded(guard, th_.mk_implies(th_.mk_not(c), eq2), true, univ_vars, next_var_idx, env, split_depth + 1);
                     }
-                    if (!clausify_guarded(guard, th_.mk_implies(c, eq1), true, univ_vars, next_var_idx, env, split_depth + 1)) return false;
-                    return clausify_guarded(guard, th_.mk_implies(th_.mk_not(c), eq2), true, univ_vars, next_var_idx, env, split_depth + 1);
                 }
             }
             if ((nm == smtlib::EQUALS || nm == smtlib::DISTINCT) && app->num_params() == 2 &&
@@ -1405,7 +1685,7 @@ private:
                 if (b == th_.true_term()) return clausify_guarded(guard, a, want_eq, univ_vars, next_var_idx, env, split_depth);
                 if (a == th_.false_term()) return clausify_guarded(guard, b, !want_eq, univ_vars, next_var_idx, env, split_depth);
                 if (b == th_.false_term()) return clausify_guarded(guard, a, !want_eq, univ_vars, next_var_idx, env, split_depth);
-                if (split_depth < 2) {
+                if (split_depth < 2 && term_size_le(a, 20) && term_size_le(b, 20)) {
                     if (want_eq) {
                         if (!clausify_guarded(guard, th_.mk_implies(a, b), true, univ_vars, next_var_idx, env, split_depth + 1)) return false;
                         return clausify_guarded(guard, th_.mk_implies(b, a), true, univ_vars, next_var_idx, env, split_depth + 1);
@@ -1415,7 +1695,8 @@ private:
                     }
                 }
             }
-            if (nm == smtlib::ITE && app->num_params() == 3 && split_depth < 2) {
+            if (nm == smtlib::ITE && app->num_params() == 3 && split_depth < 2 &&
+                term_size_le(app->parameters()[0], 20)) {
                 Term* c = app->parameters()[0];
                 Term* t1 = app->parameters()[1];
                 Term* t2 = app->parameters()[2];
@@ -1764,17 +2045,26 @@ private:
 
             // 3. Selector & tester laws for symbols referenced in the problem.
             bool any_tester_used = false;
+            bool any_selector_used = false;
             std::vector<FoSymId> tester_syms(nc, UINT32_MAX);
+            std::vector<std::vector<FoSymId>> sel_syms(nc);
+            std::vector<bool> ctor_sels_non_bool(nc, true);
             for (size_t i = 0; i < nc; ++i) {
                 uint16_t vc = 0;
                 std::vector<FoTermId> x;
                 for (FoSortId s : ctor_arg_sorts[i]) x.push_back(make_var(s, vc++));
                 FoTermId tx = arena_.mk_app(ctor_syms[i], x);
 
+                sel_syms[i].assign(ctors[i].selectors.size(), UINT32_MAX);
                 for (size_t m = 0; m < ctors[i].selectors.size(); ++m) {
                     FunctionSymbol* sfn = th_.instantiate_dt_selector(sym, i, m, dt_args);
+                    if (sfn->return_sort()->real_sort()->is_bool_sort()) {
+                        ctor_sels_non_bool[i] = false;
+                    }
                     auto sit = sym_map_.find(sfn);
                     if (sit != sym_map_.end()) {
+                        any_selector_used = true;
+                        sel_syms[i][m] = sit->second;
                         if (arena_.sym_info(sit->second).is_pred) {
                             FoTermId sel_atom = arena_.mk_app(sit->second, std::array<FoTermId, 1>{tx});
                             FoTermId tt = arena_.mk_const(bool_true_sym_);
@@ -1804,13 +2094,61 @@ private:
                 }
             }
 
-            // 4. Tester exhaustiveness only on small problems with small DT (avoids flooding Sledgehammer!)
-            if (small_problem && any_tester_used && nc <= 4) {
+            // Helper: build `C_i(sel_0(xv), ..., sel_{k-1}(xv))` for a non-Bool-field constructor `i`.
+            auto build_ctor_reconstruct = [&](size_t i, FoTermId xv) -> FoTermId {
+                const size_t ar = ctor_arg_sorts[i].size();
+                if (ar == 0) return arena_.mk_const(ctor_syms[i]);
+                if (!ctor_sels_non_bool[i] || ar > 8) return kNullTerm;
+                std::vector<FoTermId> sargs;
+                sargs.reserve(ar);
+                for (size_t m = 0; m < ar; ++m) {
+                    if (sel_syms[i][m] == UINT32_MAX) {
+                        FunctionSymbol* sfn = th_.instantiate_dt_selector(sym, i, m, dt_args);
+                        sel_syms[i][m] = get_or_add_sym(sfn, false);
+                        // Also emit selector projection law `sel_m(C_i(x...)) = x_m`!
+                        uint16_t vc = 0;
+                        std::vector<FoTermId> x;
+                        for (FoSortId s : ctor_arg_sorts[i]) x.push_back(make_var(s, vc++));
+                        FoTermId tx = arena_.mk_app(ctor_syms[i], x);
+                        FoTermId sel_app = arena_.mk_app(sel_syms[i][m], std::array<FoTermId, 1>{tx});
+                        emit_clause({FoLit{true, true, sel_app, x[m]}});
+                    }
+                    sargs.push_back(arena_.mk_app(sel_syms[i][m], std::array<FoTermId, 1>{xv}));
+                }
+                return arena_.mk_app(ctor_syms[i], sargs);
+            };
+
+            // 4. Singleton / 1-constructor DT exhaustiveness & discriminator axioms (ALWAYS sound & tiny!):
+            //    - `nc == 1, ar == 0` (Unit type): `∀x. x = C_0`
+            //    - `nc == 1, ar >= 1` (1-ctor record): `∀x. x = C_0(sel_1(x), ..., sel_k(x))` and `∀x. (_ is C_0)(x)`
+            if (nc == 1) {
+                FoTermId xv = make_var(dt_sort_id, 0);
+                if (tester_syms[0] != UINT32_MAX) {
+                    emit_clause({FoLit{true, false, arena_.mk_app(tester_syms[0], std::array<FoTermId, 1>{xv}), kNullTerm}});
+                }
+                if (ctor_arg_sorts[0].empty()) {
+                    emit_clause({FoLit{true, true, xv, arena_.mk_const(ctor_syms[0])}});
+                } else if (ctor_sels_non_bool[0] && ctor_arg_sorts[0].size() <= 6 &&
+                           (any_selector_used || any_tester_used || ctor_arg_sorts[0].size() <= 3)) {
+                    FoTermId recon = build_ctor_reconstruct(0, xv);
+                    if (recon != kNullTerm) {
+                        emit_clause({FoLit{true, true, xv, recon}});
+                    }
+                }
+            }
+
+            // 5. Multi-constructor DT exhaustiveness & tester-to-constructor bridge:
+            //    - Whenever any tester `(_ is C_i)` is referenced and `nc <= 8`:
+            //      emit exhaustiveness `(_ is C_0)(x) ∨ ... ∨ (_ is C_{nc-1})(x)` AND
+            //      `¬(_ is C_i)(x) ∨ x = C_i(sel_1(x), ..., sel_k(x))` for used testers!
+            //    - For finite enumerations (`2 <= nc <= 4`, all 0-ary ctors): emit `x = C_0 ∨ ... ∨ x = C_{nc-1}`!
+            if (nc >= 2 && any_tester_used && nc <= (small_problem ? 8u : 6u)) {
                 FoTermId xv = make_var(dt_sort_id, 0);
                 std::vector<FoLit> exh;
                 exh.reserve(nc);
                 for (size_t i = 0; i < nc; ++i) {
-                    if (tester_syms[i] == UINT32_MAX) {
+                    const bool was_used = (tester_syms[i] != UINT32_MAX);
+                    if (!was_used) {
                         FunctionSymbol* tfn = th_.instantiate_dt_tester(sym, ctors[i].name, rs);
                         tester_syms[i] = get_or_add_sym(tfn, true);
                         uint16_t vc = 0;
@@ -1827,9 +2165,30 @@ private:
                             emit_clause({FoLit{false, false, arena_.mk_app(tester_syms[i], std::array<FoTermId, 1>{ty}), kNullTerm}});
                         }
                     }
-                    exh.push_back(FoLit{true, false, arena_.mk_app(tester_syms[i], std::array<FoTermId, 1>{xv}), kNullTerm});
+                    FoTermId tatom = arena_.mk_app(tester_syms[i], std::array<FoTermId, 1>{xv});
+                    exh.push_back(FoLit{true, false, tatom, kNullTerm});
+                    if (was_used && ctor_sels_non_bool[i] && ctor_arg_sorts[i].size() <= 4) {
+                        FoTermId recon = build_ctor_reconstruct(i, xv);
+                        if (recon != kNullTerm) {
+                            emit_clause({FoLit{false, false, tatom, kNullTerm}, FoLit{true, true, xv, recon}});
+                        }
+                    }
                 }
                 emit_clause(std::move(exh));
+            } else if (nc >= 2 && nc <= 4) {
+                bool all_nullary = true;
+                for (size_t i = 0; i < nc; ++i) {
+                    if (!ctor_arg_sorts[i].empty()) { all_nullary = false; break; }
+                }
+                if (all_nullary) {
+                    FoTermId xv = make_var(dt_sort_id, 0);
+                    std::vector<FoLit> exh;
+                    exh.reserve(nc);
+                    for (size_t i = 0; i < nc; ++i) {
+                        exh.push_back(FoLit{true, true, xv, arena_.mk_const(ctor_syms[i])});
+                    }
+                    emit_clause(std::move(exh));
+                }
             }
         }
     }
@@ -2079,6 +2438,33 @@ private:
                                 cl_taut = true;
                             } else {
                                 if (proof_) cpid = proof_->record_step("gve", {cpid}, cl);
+                                if (cl.empty()) {
+                                    res_.trivially_unsat = true;
+                                    res_.unsat_origins = std::move(orig);
+                                    if (proof_) res_.unsat_proof_id = cpid;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    if (!cl_taut && opts_.enable_ine) {
+                        ArithSimpResult ir = arith.apply_ine(
+                            arena_, cl, /*max_pairs=*/4, &res_.ine_eliminations);
+                        if (ir == ArithSimpResult::Tautology) {
+                            changed = true;
+                            cl_taut = true;
+                        } else if (ir == ArithSimpResult::Modified) {
+                            changed = true;
+                            if (cl.empty()) {
+                                res_.trivially_unsat = true;
+                                res_.unsat_origins = std::move(orig);
+                                if (proof_) res_.unsat_proof_id = proof_->record_step("ine", {cpid}, {});
+                                return;
+                            }
+                            if (normalize_clause_lits(arena_, cl)) {
+                                cl_taut = true;
+                            } else {
+                                if (proof_) cpid = proof_->record_step("ine", {cpid}, cl);
                                 if (cl.empty()) {
                                     res_.trivially_unsat = true;
                                     res_.unsat_origins = std::move(orig);
@@ -3090,6 +3476,26 @@ private:
         for (size_t i = 0; i < is_seed.size(); ++i) {
             if (is_seed[i]) res_.seed_clauses.push_back(static_cast<uint32_t>(i));
         }
+        // Fallback for CNF problems whose negated conjectures have free variables (e.g. TPTP CNF):
+        // mark all-negative clauses as conjecture seeds when explicit seeds are scarce!
+        if (res_.seed_clauses.size() < 4) {
+            std::vector<uint32_t> neg_cands;
+            for (size_t i = 0; i < res_.clauses.size(); ++i) {
+                if (is_seed[i] || res_.clauses[i].empty()) continue;
+                bool all_neg = true;
+                for (const FoLit& l : res_.clauses[i]) {
+                    if (l.positive) { all_neg = false; break; }
+                }
+                if (all_neg) neg_cands.push_back(static_cast<uint32_t>(i));
+            }
+            if (neg_cands.size() <= 32) {
+                for (uint32_t ci : neg_cands) res_.seed_clauses.push_back(ci);
+            } else {
+                for (uint32_t ci : neg_cands) {
+                    if (res_.clauses[ci].size() == 1) res_.seed_clauses.push_back(ci);
+                }
+            }
+        }
     }
 
     Theory& th_;
@@ -3107,6 +3513,7 @@ private:
     bool has_inductive_sort_ = false;
     bool has_bool_proxy_ = false;
     bool clause_limit_hit_ = false;
+    bool sat_incomplete_ = false;
     uint32_t bool_expand_budget_ = 32;
     FoSortId bool_proxy_sort_ = 0;
     FoSymId bool_true_sym_ = 0;
@@ -3130,6 +3537,298 @@ FoClausifyResult clausify_for_fo(Theory& th,
     if (!cl.run(assertions)) {
         res.eligible = false;
     }
+    return res;
+}
+
+FoFormulaSineResult select_formula_sine_indices(Theory& th,
+                                                std::span<Term* const> assertions,
+                                                double tolerance,
+                                                uint32_t depth_limit,
+                                                bool strong_seeds_only) {
+    FoFormulaSineResult res;
+    const size_t n = assertions.size();
+    if (n <= 80) {
+        res.selected_indices.resize(n);
+        for (size_t i = 0; i < n; ++i) res.selected_indices[i] = static_cast<uint32_t>(i);
+        res.filtered = false;
+        return res;
+    }
+
+    std::unordered_map<const FunctionSymbol*, uint32_t> sym_to_id;
+    std::unordered_map<const FunctionSymbol*, std::vector<uint32_t>> def_body_syms;
+
+    auto is_sine_sym = [](const FunctionSymbol* fn) noexcept -> bool {
+        if (!fn) return false;
+        if (fn->is_constructor() || fn->is_selector() || fn->is_tester()) return true;
+        if (fn->is_intern()) return false;
+        return true;
+    };
+
+    auto intern_sym = [&](const FunctionSymbol* fn) -> uint32_t {
+        auto [it, ins] = sym_to_id.emplace(fn, static_cast<uint32_t>(sym_to_id.size()));
+        return it->second;
+    };
+
+    auto collect_term_syms = [&](const Term* root, std::vector<uint32_t>& out,
+                                 std::unordered_set<const FunctionSymbol*>& def_guard) {
+        if (!root) return;
+        std::unordered_set<const Term*> vis;
+        std::vector<const Term*> stk{root};
+        while (!stk.empty()) {
+            const Term* t = stk.back();
+            stk.pop_back();
+            if (!t || !vis.insert(t).second) continue;
+            switch (t->kind()) {
+                case TermKind::Annotated:
+                    stk.push_back(t->as_annot()->subterm());
+                    break;
+                case TermKind::Let:
+                    for (Term* v : t->as_let()->values()) stk.push_back(v);
+                    stk.push_back(t->as_let()->subterm());
+                    break;
+                case TermKind::Quantified:
+                    stk.push_back(t->as_quant()->subformula());
+                    break;
+                case TermKind::Match:
+                    stk.push_back(t->as_match()->data_term());
+                    for (const auto& c : t->as_match()->cases()) stk.push_back(c.body);
+                    break;
+                case TermKind::Application: {
+                    const auto* app = t->as_app();
+                    const FunctionSymbol* fn = app->function();
+                    if (is_sine_sym(fn)) {
+                        if (fn->is_defined() && fn->definition()) {
+                            auto dit = def_body_syms.find(fn);
+                            if (dit != def_body_syms.end()) {
+                                for (uint32_t sid : dit->second) out.push_back(sid);
+                            } else if (def_guard.insert(fn).second) {
+                                std::vector<uint32_t> body_s;
+                                // Walk definition body iteratively
+                                std::unordered_set<const Term*> dvis;
+                                std::vector<const Term*> dstk{fn->definition()};
+                                while (!dstk.empty()) {
+                                    const Term* dt = dstk.back();
+                                    dstk.pop_back();
+                                    if (!dt || !dvis.insert(dt).second) continue;
+                                    if (dt->is_annotated()) dstk.push_back(dt->as_annot()->subterm());
+                                    else if (dt->is_quantified()) dstk.push_back(dt->as_quant()->subformula());
+                                    else if (dt->is_let()) {
+                                        for (Term* lv : dt->as_let()->values()) dstk.push_back(lv);
+                                        dstk.push_back(dt->as_let()->subterm());
+                                    } else if (dt->is_match()) {
+                                        dstk.push_back(dt->as_match()->data_term());
+                                        for (const auto& mc : dt->as_match()->cases()) dstk.push_back(mc.body);
+                                    } else if (dt->is_application()) {
+                                        const auto* dapp = dt->as_app();
+                                        if (is_sine_sym(dapp->function())) {
+                                            body_s.push_back(intern_sym(dapp->function()));
+                                        }
+                                        for (Term* dp : dapp->parameters()) dstk.push_back(dp);
+                                    }
+                                }
+                                std::sort(body_s.begin(), body_s.end());
+                                body_s.erase(std::unique(body_s.begin(), body_s.end()), body_s.end());
+                                for (uint32_t sid : body_s) out.push_back(sid);
+                                def_body_syms.emplace(fn, std::move(body_s));
+                                def_guard.erase(fn);
+                            }
+                        } else {
+                            out.push_back(intern_sym(fn));
+                        }
+                    }
+                    for (Term* p : app->parameters()) stk.push_back(p);
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+        std::sort(out.begin(), out.end());
+        out.erase(std::unique(out.begin(), out.end()), out.end());
+    };
+
+    std::vector<std::vector<uint32_t>> assert_syms(n);
+    std::vector<uint8_t> is_large_dist(n, 0);
+    std::vector<uint32_t> strong_seeds;
+    std::vector<uint32_t> qf_seeds;
+    std::vector<uint32_t> bool_flag_units;
+    std::unordered_set<const FunctionSymbol*> def_guard;
+
+    auto is_unit_bool_flag = [](const Term* a) noexcept -> bool {
+        if (!a || !a->is_application()) return false;
+        const auto* app = a->as_app();
+        if (app->function()->is_intern() && app->function()->name() == smtlib::NOT &&
+            app->num_params() == 1) {
+            a = unwrap_annot(app->parameters()[0]);
+            if (!a || !a->is_application()) return false;
+            app = a->as_app();
+        }
+        return !app->function()->is_intern() && app->num_params() == 0 &&
+               app->sort()->real_sort()->is_bool_sort();
+    };
+
+    for (size_t i = 0; i < n; ++i) {
+        Term* a = assertions[i];
+        if (!a) continue;
+        a = unwrap_annot(a);
+        if (is_large_top_distinct(a)) {
+            is_large_dist[i] = 1;
+            continue;
+        }
+        collect_term_syms(a, assert_syms[i], def_guard);
+        if (is_strong_conjecture_assertion(th, a)) {
+            strong_seeds.push_back(static_cast<uint32_t>(i));
+        } else if (!term_contains_quantifier(a)) {
+            qf_seeds.push_back(static_cast<uint32_t>(i));
+            if (is_unit_bool_flag(a)) {
+                bool_flag_units.push_back(static_cast<uint32_t>(i));
+            }
+        }
+    }
+
+    std::vector<uint32_t> seeds;
+    // Recognize unit negative universal clauses `(forall (...) (not <atom>))` as CNF negated-conjecture
+    // seeds when no compound strong conjecture exists (e.g. TPTP CNF problems like ALG373-1.p!).
+    if (strong_seeds.empty()) {
+        std::vector<uint32_t> neg_unit_seeds;
+        for (size_t i = 0; i < n; ++i) {
+            if (is_large_dist[i] || !assertions[i]) continue;
+            Term* a = unwrap_annot(assertions[i]);
+            bool had_forall = false;
+            while (a && a->is_quantified() && a->as_quant()->is_forall()) {
+                had_forall = true;
+                a = unwrap_annot(a->as_quant()->subformula());
+            }
+            if (had_forall && a && a->is_application() && a->as_app()->function()->name() == smtlib::NOT) {
+                neg_unit_seeds.push_back(static_cast<uint32_t>(i));
+            }
+        }
+        if (!neg_unit_seeds.empty() && neg_unit_seeds.size() <= 16) {
+            strong_seeds = std::move(neg_unit_seeds);
+        }
+    }
+    if (strong_seeds_only && !strong_seeds.empty()) {
+        seeds = strong_seeds;
+        // Include tiny global Bool activation flags (e.g. Boogie/Verus `(assert fuel_active)`):
+        // without them, flag-guarded background axioms `(=> flag (forall ...))` cannot fire!
+        if (!bool_flag_units.empty() && bool_flag_units.size() <= 16) {
+            seeds.insert(seeds.end(), bool_flag_units.begin(), bool_flag_units.end());
+        }
+    } else {
+        seeds = strong_seeds;
+        seeds.insert(seeds.end(), qf_seeds.begin(), qf_seeds.end());
+    }
+    // If no ground/conjecture seeds exist (e.g. non-ground CNF), fall back to all-negative assertions.
+    if (seeds.empty()) {
+        for (size_t i = 0; i < n; ++i) {
+            if (is_large_dist[i] || !assertions[i]) continue;
+            Term* a = unwrap_annot(assertions[i]);
+            while (a && a->is_quantified() && a->as_quant()->is_forall()) {
+                a = unwrap_annot(a->as_quant()->subformula());
+            }
+            if (a && a->is_application() && a->as_app()->function()->name() == smtlib::NOT) {
+                seeds.push_back(static_cast<uint32_t>(i));
+            }
+        }
+    }
+    const uint32_t nsyms = static_cast<uint32_t>(sym_to_id.size());
+    if (seeds.empty() || nsyms == 0) {
+        res.selected_indices.resize(n);
+        for (size_t i = 0; i < n; ++i) res.selected_indices[i] = static_cast<uint32_t>(i);
+        res.filtered = false;
+        return res;
+    }
+
+    std::vector<uint32_t> gen(nsyms, 0u);
+    for (size_t i = 0; i < n; ++i) {
+        if (is_large_dist[i]) continue;
+        for (uint32_t s : assert_syms[i]) ++gen[s];
+    }
+
+    std::vector<std::vector<uint32_t>> triggers(nsyms);
+    std::vector<uint8_t> selected(n, 0);
+    for (size_t i = 0; i < n; ++i) {
+        if (is_large_dist[i] || !assertions[i]) continue;
+        if (assert_syms[i].empty()) {
+            selected[i] = 1;
+            continue;
+        }
+        uint32_t min_g = UINT32_MAX;
+        for (uint32_t s : assert_syms[i]) min_g = std::min(min_g, gen[s]);
+        const double thresh = tolerance * static_cast<double>(min_g);
+        for (uint32_t s : assert_syms[i]) {
+            if (static_cast<double>(gen[s]) <= thresh) {
+                triggers[s].push_back(static_cast<uint32_t>(i));
+            }
+        }
+    }
+
+    std::vector<uint8_t> sym_visited(nsyms, 0);
+    std::queue<std::pair<uint32_t, uint32_t>> q;
+    for (uint32_t si : seeds) {
+        if (si >= n || selected[si]) continue;
+        selected[si] = 1;
+        for (uint32_t s : assert_syms[si]) {
+            if (!sym_visited[s]) {
+                sym_visited[s] = 1;
+                q.emplace(s, 0u);
+            }
+        }
+    }
+
+    while (!q.empty()) {
+        auto [sym, d] = q.front();
+        q.pop();
+        if (d >= depth_limit) continue;
+        for (uint32_t ai : triggers[sym]) {
+            if (selected[ai]) continue;
+            selected[ai] = 1;
+            for (uint32_t ns : assert_syms[ai]) {
+                if (!sym_visited[ns]) {
+                    sym_visited[ns] = 1;
+                    q.emplace(ns, d + 1);
+                }
+            }
+        }
+    }
+
+    // Collect active symbols from selected assertions, then attach any giant `(distinct ...)`
+    // assertion that shares >= 2 active arguments (without polluting the BFS!).
+    std::vector<uint8_t> active_sym(nsyms, 0);
+    for (size_t i = 0; i < n; ++i) {
+        if (!selected[i]) continue;
+        for (uint32_t s : assert_syms[i]) active_sym[s] = 1;
+    }
+    std::vector<uint32_t> arg_syms;
+    for (size_t i = 0; i < n; ++i) {
+        if (!is_large_dist[i]) continue;
+        const auto* app = unwrap_annot(assertions[i])->as_app();
+        uint32_t hit_args = 0;
+        for (Term* p : app->parameters()) {
+            arg_syms.clear();
+            collect_term_syms(p, arg_syms, def_guard);
+            bool any_hit = false;
+            for (uint32_t s : arg_syms) {
+                if (s < nsyms && active_sym[s]) { any_hit = true; break; }
+            }
+            if (any_hit && ++hit_args >= 2) {
+                selected[i] = 1;
+                break;
+            }
+        }
+    }
+
+    res.selected_indices.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        if (selected[i]) res.selected_indices.push_back(static_cast<uint32_t>(i));
+    }
+    if (res.selected_indices.empty() || res.selected_indices.size() >= n) {
+        res.selected_indices.resize(n);
+        for (size_t i = 0; i < n; ++i) res.selected_indices[i] = static_cast<uint32_t>(i);
+        res.filtered = false;
+        return res;
+    }
+    res.filtered = true;
     return res;
 }
 
