@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -42,9 +43,11 @@ enum class TokKind : uint8_t {
     Comma,
     Dot,
     Colon,
+    ColonEq,
     Star,
     Gt,
     Bang,
+    BangGt,
     Question,
     Tilde,
     Amp,
@@ -110,7 +113,15 @@ public:
                 case ']': advance(); tokens.push_back({TokKind::RBracket, "]", start_line, start_col}); continue;
                 case ',': advance(); tokens.push_back({TokKind::Comma, ",", start_line, start_col}); continue;
                 case '.': advance(); tokens.push_back({TokKind::Dot, ".", start_line, start_col}); continue;
-                case ':': advance(); tokens.push_back({TokKind::Colon, ":", start_line, start_col}); continue;
+                case ':':
+                    advance();
+                    if (cur() == '=') {
+                        advance();
+                        tokens.push_back({TokKind::ColonEq, ":=", start_line, start_col});
+                    } else {
+                        tokens.push_back({TokKind::Colon, ":", start_line, start_col});
+                    }
+                    continue;
                 case '*': advance(); tokens.push_back({TokKind::Star, "*", start_line, start_col}); continue;
                 case '>': advance(); tokens.push_back({TokKind::Gt, ">", start_line, start_col}); continue;
                 case '&': advance(); tokens.push_back({TokKind::Amp, "&", start_line, start_col}); continue;
@@ -121,6 +132,9 @@ public:
                     if (cur() == '=') {
                         advance();
                         tokens.push_back({TokKind::Neq, "!=", start_line, start_col});
+                    } else if (cur() == '>') {
+                        advance();
+                        tokens.push_back({TokKind::BangGt, "!>", start_line, start_col});
                     } else {
                         tokens.push_back({TokKind::Bang, "!", start_line, start_col});
                     }
@@ -358,6 +372,7 @@ struct IncludeState {
     std::unordered_set<std::string> active_files;
     std::unordered_set<std::string> included_whole_files;
     uint32_t depth = 0;
+    bool has_unsupported_thf = false;
 };
 
 TptpRole parse_role_name(std::string_view r, const std::string& file, uint32_t line, uint32_t col) {
@@ -473,6 +488,9 @@ public:
                 parse_annotated_formula(TptpLang::FOF, out_items, selection_filter);
             } else if (tok.text == "tff") {
                 parse_annotated_formula(TptpLang::TFF, out_items, selection_filter);
+            } else if (tok.text == "thf") {
+                inc_state_.has_unsupported_thf = true;
+                return;
             } else {
                 throw error_at(tok, "Unsupported TPTP language/directive '" + tok.text + "'");
             }
@@ -669,12 +687,40 @@ private:
         expect(TokKind::Comma, "',' after formula name");
         const Token& role_tok = expect(TokKind::LowerWord, "formula role");
         const TptpRole role = parse_role_name(role_tok.text, file_, role_tok.line, role_tok.col);
+        std::string subrole;
+        if (peek().kind == TokKind::OtherPunct && peek().text == "-") {
+            next(); // '-'
+            const Token& sub_tok = peek();
+            if (sub_tok.kind != TokKind::LowerWord && sub_tok.kind != TokKind::SingleQuoted) {
+                throw error_at(sub_tok, "Expected subrole name after '-' in formula role");
+            }
+            subrole = sub_tok.text;
+            next();
+            if (peek().kind == TokKind::LParen) {
+                int depth = 0;
+                while (!at_eof()) {
+                    if (peek().kind == TokKind::LParen) {
+                        ++depth;
+                    } else if (peek().kind == TokKind::RParen) {
+                        --depth;
+                        next();
+                        if (depth == 0) break;
+                        continue;
+                    }
+                    next();
+                }
+                if (depth != 0) {
+                    throw error_at(sub_tok, "Unclosed '(' in formula subrole");
+                }
+            }
+        }
         expect(TokKind::Comma, "',' after formula role");
 
         TptpAnnotatedFormula item;
         item.lang = lang;
         item.name = name;
         item.role = role;
+        item.subrole = std::move(subrole);
         item.line = kw.line;
 
         if (role == TptpRole::Type) {
@@ -697,29 +743,37 @@ private:
         }
     }
 
-    // ---- TFF Type Declarations ----
+    // ---- TFF / TF1 Type Declarations ----
 
-    std::string parse_atomic_sort_name() {
-        const Token& t = peek();
-        if (t.kind == TokKind::DollarWord) {
-            if (t.text == "$tType" || t.text == "$i" || t.text == "$o" ||
-                t.text == "$int" || t.text == "$real" || t.text == "$rat") {
-                std::string s = t.text;
-                next();
-                return s;
+    // Find the index of the matching ')' for the '(' at `start_idx`, or `tokens_.size()` if none.
+    size_t find_matching_rparen(size_t start_idx) const noexcept {
+        int depth = 0;
+        for (size_t i = start_idx; i < tokens_.size(); ++i) {
+            TokKind k = tokens_[i].kind;
+            if (k == TokKind::LParen) {
+                ++depth;
+            } else if (k == TokKind::RParen) {
+                --depth;
+                if (depth == 0) return i;
             }
-            throw error_at(t, "Unsupported built-in TFF type '" + t.text + "'");
         }
-        if (t.kind == TokKind::LowerWord || t.kind == TokKind::SingleQuoted) {
-            std::string s = t.text;
-            next();
-            return s;
-        }
-        throw error_at(t, "Expected atomic TFF sort name, got '" + t.text + "'");
+        return tokens_.size();
     }
 
-    bool paren_group_contains_top_level_gt() const noexcept {
-        // Assumes peek().kind == TokKind::LParen
+    // True iff '(' at pos_ wraps the entire type expression (not LHS of '>' or factor of '*').
+    bool lparen_is_whole_type_expr() const noexcept {
+        if (peek().kind != TokKind::LParen) return false;
+        size_t close_idx = find_matching_rparen(pos_);
+        if (close_idx >= tokens_.size()) return false;
+        TokKind after = (close_idx + 1 < tokens_.size()) ? tokens_[close_idx + 1].kind : TokKind::Eof;
+        return after != TokKind::Gt && after != TokKind::Star;
+    }
+
+    // True iff '(' at pos_ is a parenthesized product/unitary LHS before '>',
+    // containing no top-level '>' and not starting with '!>'.
+    bool lparen_is_product_before_gt() const noexcept {
+        if (peek().kind != TokKind::LParen) return false;
+        if (peek(1).kind == TokKind::BangGt) return false;
         int depth = 0;
         for (size_t i = pos_; i < tokens_.size(); ++i) {
             TokKind k = tokens_[i].kind;
@@ -727,65 +781,239 @@ private:
                 ++depth;
             } else if (k == TokKind::RParen) {
                 --depth;
-                if (depth == 0) return false;
+                if (depth == 0) {
+                    return (i + 1 < tokens_.size()) && tokens_[i + 1].kind == TokKind::Gt;
+                }
             } else if (k == TokKind::Gt && depth == 1) {
-                return true;
+                return false;
             }
         }
         return false;
     }
 
+    TptpTypeNode parse_type_node() {
+        DepthGuard dg(rec_depth_, opts_.max_recursion_depth, file_, peek());
+        const Token& t = peek();
+
+        if (t.kind == TokKind::LParen) {
+            next(); // '('
+            if (peek().kind == TokKind::BangGt) {
+                (void)parse_type_expr();
+                expect(TokKind::RParen, "')' closing parenthesized polymorphic type");
+                TptpTypeNode ho;
+                ho.kind = TptpTypeNode::Kind::Arrow;
+                ho.name = "!>";
+                ho.line = t.line;
+                return ho;
+            }
+            std::vector<TptpTypeNode> items;
+            if (peek().kind == TokKind::LParen && lparen_is_product_before_gt()) {
+                next(); // inner '('
+                items.push_back(parse_type_node());
+                while (match(TokKind::Star)) {
+                    items.push_back(parse_type_node());
+                }
+                expect(TokKind::RParen, "')' closing product type");
+            } else {
+                items.push_back(parse_type_node());
+                while (match(TokKind::Star)) {
+                    items.push_back(parse_type_node());
+                }
+            }
+            if (match(TokKind::Gt)) {
+                TptpTypeNode ret = parse_type_node();
+                while (match(TokKind::Gt)) {
+                    TptpTypeNode next_ret = parse_type_node();
+                    TptpTypeNode cur_arrow;
+                    cur_arrow.kind = TptpTypeNode::Kind::Arrow;
+                    cur_arrow.line = ret.line;
+                    cur_arrow.args.push_back(std::move(ret));
+                    cur_arrow.args.push_back(std::move(next_ret));
+                    ret = std::move(cur_arrow);
+                }
+                expect(TokKind::RParen, "')' closing arrow type");
+                TptpTypeNode arrow;
+                arrow.kind = TptpTypeNode::Kind::Arrow;
+                arrow.line = t.line;
+                arrow.args = std::move(items);
+                arrow.args.push_back(std::move(ret));
+                return arrow;
+            }
+            expect(TokKind::RParen, "')' closing parenthesized type");
+            if (items.size() != 1) {
+                throw error_at(t, "Expected '>' after product type");
+            }
+            return std::move(items[0]);
+        }
+
+        if (t.kind == TokKind::UpperWord) {
+            TptpTypeNode node;
+            node.kind = TptpTypeNode::Kind::Var;
+            node.name = t.text;
+            node.line = t.line;
+            next();
+            return node;
+        }
+
+        if (t.kind == TokKind::DollarWord) {
+            if (t.text == "$tType" || t.text == "$i" || t.text == "$o" ||
+                t.text == "$int" || t.text == "$real" || t.text == "$rat") {
+                TptpTypeNode node;
+                node.kind = TptpTypeNode::Kind::Atomic;
+                node.name = t.text;
+                node.line = t.line;
+                next();
+                return node;
+            }
+            throw error_at(t, "Unsupported built-in TFF type '" + t.text + "'");
+        }
+
+        if (t.kind == TokKind::LowerWord || t.kind == TokKind::SingleQuoted) {
+            TptpTypeNode node;
+            node.kind = TptpTypeNode::Kind::Atomic;
+            node.name = t.text;
+            node.line = t.line;
+            next();
+            if (match(TokKind::LParen)) {
+                if (peek().kind != TokKind::RParen) {
+                    node.args.push_back(parse_type_node());
+                    while (match(TokKind::Comma)) {
+                        node.args.push_back(parse_type_node());
+                    }
+                }
+                expect(TokKind::RParen, "')' closing type constructor arguments");
+            }
+            return node;
+        }
+
+        throw error_at(t, "Expected TFF type, got '" +
+                              (t.kind == TokKind::Eof ? "<EOF>" : t.text) + "'");
+    }
+
     TptpTypeExpr parse_type_expr() {
         DepthGuard dg(rec_depth_, opts_.max_recursion_depth, file_, peek());
-        if (peek().kind == TokKind::LParen && paren_group_contains_top_level_gt()) {
+        if (peek().kind == TokKind::LParen && lparen_is_whole_type_expr()) {
             next(); // '('
             TptpTypeExpr inner = parse_type_expr();
             expect(TokKind::RParen, "')' closing parenthesized type");
             return inner;
         }
 
-        std::vector<std::string> lhs_sorts;
-        bool had_parens = false;
-        if (peek().kind == TokKind::LParen) {
-            had_parens = true;
+        // TF1 polymorphic type quantifier: !>[A: $tType, B: $tType] : <type_expr>
+        if (peek().kind == TokKind::BangGt) {
+            next(); // '!>'
+            expect(TokKind::LBracket, "'[' after '!>'");
+            std::vector<std::string> tparams;
+            bool non_ttype_param = false;
+            while (true) {
+                const Token& vt = expect(TokKind::UpperWord, "type variable (UpperWord) in '!>[...]'");
+                tparams.push_back(vt.text);
+                if (match(TokKind::Colon)) {
+                    TptpTypeNode kind_ty = parse_type_node();
+                    if (!kind_ty.is_tType()) {
+                        non_ttype_param = true;
+                    }
+                }
+                if (!match(TokKind::Comma)) break;
+            }
+            expect(TokKind::RBracket, "']' closing '!>[...]'");
+            expect(TokKind::Colon, "':' after '!>[...]'");
+            TptpTypeExpr body = parse_type_expr();
+            tparams.insert(tparams.end(), body.type_params.begin(), body.type_params.end());
+            body.type_params = std::move(tparams);
+            if (non_ttype_param) {
+                body.has_higher_order_type = true;
+            }
+            return body;
+        }
+
+        std::vector<TptpTypeNode> lhs_nodes;
+        if (peek().kind == TokKind::LParen && lparen_is_product_before_gt()) {
             next(); // '('
-            lhs_sorts.push_back(parse_atomic_sort_name());
+            lhs_nodes.push_back(parse_type_node());
             while (match(TokKind::Star)) {
-                lhs_sorts.push_back(parse_atomic_sort_name());
+                lhs_nodes.push_back(parse_type_node());
             }
             expect(TokKind::RParen, "')' closing product type");
         } else {
-            lhs_sorts.push_back(parse_atomic_sort_name());
+            lhs_nodes.push_back(parse_type_node());
             while (match(TokKind::Star)) {
-                lhs_sorts.push_back(parse_atomic_sort_name());
+                lhs_nodes.push_back(parse_type_node());
             }
         }
 
         TptpTypeExpr ty;
         if (match(TokKind::Gt)) {
-            std::string ret = parse_atomic_sort_name();
-            if (ret == "$tType") {
-                throw error_at(peek(), "Polymorphic type constructors (-> $tType) are not supported in TF0");
+            if (peek().kind == TokKind::BangGt) {
+                (void)parse_type_expr();
+                ty.has_higher_order_type = true;
+                return ty;
             }
-            for (const auto& a : lhs_sorts) {
-                if (a == "$tType") {
-                    throw error_at(peek(), "Polymorphic '$tType' argument sort is not supported in TF0");
+            TptpTypeNode ret = parse_type_node();
+            while (match(TokKind::Gt)) {
+                TptpTypeNode next_ret = parse_type_node();
+                TptpTypeNode cur_arrow;
+                cur_arrow.kind = TptpTypeNode::Kind::Arrow;
+                cur_arrow.line = ret.line;
+                cur_arrow.args.push_back(std::move(ret));
+                cur_arrow.args.push_back(std::move(next_ret));
+                ret = std::move(cur_arrow);
+            }
+
+            // Parameterized type constructor: ($tType * ... * $tType) > $tType
+            if (ret.is_tType()) {
+                bool all_tType = !lhs_nodes.empty();
+                for (const auto& a : lhs_nodes) {
+                    if (!a.is_tType()) {
+                        all_tType = false;
+                        break;
+                    }
+                }
+                if (all_tType) {
+                    ty.is_tType = true;
+                    ty.type_ctor_arity = static_cast<uint32_t>(lhs_nodes.size());
+                    ty.ret_type = std::move(ret);
+                    ty.ret_sort = "$tType";
+                    return ty;
+                }
+                ty.has_higher_order_type = true;
+                return ty;
+            }
+
+            bool has_ho = ret.contains_arrow();
+            for (const auto& a : lhs_nodes) {
+                if (a.contains_arrow() || a.is_tType()) {
+                    has_ho = true;
                 }
             }
-            ty.arg_sorts = std::move(lhs_sorts);
-            ty.ret_sort = std::move(ret);
+            ty.has_higher_order_type = has_ho;
+            ty.arg_types = std::move(lhs_nodes);
+            ty.ret_type = std::move(ret);
+            ty.arg_sorts.reserve(ty.arg_types.size());
+            for (const auto& a : ty.arg_types) {
+                ty.arg_sorts.push_back(a.is_simple_atomic() ? a.name : std::string{});
+            }
+            if (ty.ret_type.is_simple_atomic()) {
+                ty.ret_sort = ty.ret_type.name;
+            }
             return ty;
         }
 
-        if (lhs_sorts.size() != 1) {
+        if (lhs_nodes.size() != 1) {
             throw error_at(peek(), "Expected '>' after product type");
         }
-        (void)had_parens;
-        if (lhs_sorts[0] == "$tType") {
+        TptpTypeNode single = std::move(lhs_nodes[0]);
+        if (single.is_tType()) {
             ty.is_tType = true;
+            ty.type_ctor_arity = 0;
+            ty.ret_type = std::move(single);
             ty.ret_sort = "$tType";
         } else {
-            ty.ret_sort = std::move(lhs_sorts[0]);
+            ty.has_higher_order_type = single.contains_arrow();
+            if (single.is_simple_atomic()) {
+                ty.ret_sort = single.name;
+            }
+            ty.ret_type = std::move(single);
         }
         return ty;
     }
@@ -967,9 +1195,12 @@ private:
                 tv.name = vt.text;
                 tv.line = vt.line;
                 if (match(TokKind::Colon)) {
-                    tv.sort_name = parse_atomic_sort_name();
-                    if (tv.sort_name == "$tType") {
-                        throw error_at(vt, "Type variable quantification ($tType) is not supported in TF0");
+                    tv.type_node = parse_type_node();
+                    if (tv.type_node.is_tType()) {
+                        tv.is_type_var = true;
+                        tv.sort_name = "$tType";
+                    } else if (tv.type_node.is_simple_atomic()) {
+                        tv.sort_name = tv.type_node.name;
                     }
                 }
                 vars.push_back(std::move(tv));
@@ -996,7 +1227,97 @@ private:
         return parse_atomic_formula();
     }
 
-    // Check whether a '$ite(...)' token starting at pos_ is immediately followed by '=' or '!='.
+    // Parse `$let(<types>, <defns>, ...)` header up to the comma before the body.
+    std::vector<TptpLetBinding> parse_let_bindings() {
+        std::vector<std::pair<std::string, TptpTypeExpr>> type_list;
+        auto parse_one_let_type = [&]() {
+            int parens = 0;
+            while (match(TokKind::LParen)) ++parens;
+            const Token& st = peek();
+            if (st.kind != TokKind::LowerWord && st.kind != TokKind::SingleQuoted) {
+                throw error_at(st, "Expected symbol name in $let type declaration");
+            }
+            std::string sname = st.text;
+            next();
+            expect(TokKind::Colon, "':' in $let type declaration");
+            TptpTypeExpr ty = parse_type_expr();
+            while (parens > 0) {
+                expect(TokKind::RParen, "')' closing $let type declaration");
+                --parens;
+            }
+            type_list.emplace_back(std::move(sname), std::move(ty));
+        };
+
+        if (match(TokKind::LBracket)) {
+            if (peek().kind != TokKind::RBracket) {
+                parse_one_let_type();
+                while (match(TokKind::Comma)) parse_one_let_type();
+            }
+            expect(TokKind::RBracket, "']' closing $let type list");
+        } else {
+            parse_one_let_type();
+        }
+        expect(TokKind::Comma, "',' after $let types");
+
+        std::unordered_map<std::string, TptpTypeExpr> type_map;
+        for (auto& [k, v] : type_list) type_map[k] = v;
+
+        std::vector<TptpLetBinding> bindings;
+        auto parse_one_let_defn = [&]() {
+            int parens = 0;
+            while (match(TokKind::LParen)) ++parens;
+            const Token& st = peek();
+            if (st.kind != TokKind::LowerWord && st.kind != TokKind::SingleQuoted) {
+                throw error_at(st, "Expected symbol name on LHS of $let definition");
+            }
+            TptpLetBinding b;
+            b.name = st.text;
+            b.line = st.line;
+            next();
+            if (match(TokKind::LParen)) {
+                if (peek().kind != TokKind::RParen) {
+                    const Token& vt = expect(TokKind::UpperWord, "parameter variable in $let LHS");
+                    b.params.push_back(vt.text);
+                    while (match(TokKind::Comma)) {
+                        const Token& vt2 = expect(TokKind::UpperWord, "parameter variable in $let LHS");
+                        b.params.push_back(vt2.text);
+                    }
+                }
+                expect(TokKind::RParen, "')' closing $let LHS parameter list");
+            }
+            if (auto it = type_map.find(b.name); it != type_map.end()) {
+                b.type = it->second;
+            }
+            expect(TokKind::ColonEq, "':=' in $let definition");
+            bool is_bool_def =
+                (!b.type.ret_sort.empty() && b.type.ret_sort == "$o") ||
+                (b.type.ret_type.is_simple_atomic() && b.type.ret_type.name == "$o");
+            if (is_bool_def) {
+                b.form_def = parse_formula();
+            } else {
+                b.term_def = parse_term();
+            }
+            while (parens > 0) {
+                expect(TokKind::RParen, "')' closing $let definition");
+                --parens;
+            }
+            bindings.push_back(std::move(b));
+        };
+
+        if (match(TokKind::LBracket)) {
+            if (peek().kind != TokKind::RBracket) {
+                parse_one_let_defn();
+                while (match(TokKind::Comma)) parse_one_let_defn();
+            }
+            expect(TokKind::RBracket, "']' closing $let definition list");
+        } else {
+            parse_one_let_defn();
+        }
+        expect(TokKind::Comma, "',' after $let definitions");
+        return bindings;
+    }
+
+    // Check whether a '$ite(...)' / '$let(...)' token starting at pos_ is immediately followed by '=' or '!='.
     bool ite_followed_by_eq_or_neq() const noexcept {
         if (peek(1).kind != TokKind::LParen) return false;
         int depth = 0;
@@ -1053,6 +1374,19 @@ private:
                 f->sub.push_back(std::move(else_f));
                 return f;
             }
+            if (t.text == "$let" && !ite_followed_by_eq_or_neq()) {
+                next();
+                expect(TokKind::LParen, "'(' after $let");
+                auto bindings = parse_let_bindings();
+                auto body = parse_formula();
+                expect(TokKind::RParen, "')' closing $let");
+                auto f = std::make_unique<TptpFormula>();
+                f->kind = TptpFormula::Kind::Let;
+                f->line = t.line;
+                f->let_bindings = std::move(bindings);
+                f->sub.push_back(std::move(body));
+                return f;
+            }
         }
 
         // Parse a term first: handles both `t1 = t2` / `t1 != t2` (including `$sum(X,1) = 2`,
@@ -1076,6 +1410,14 @@ private:
             f->pred_name = std::move(lhs->name);
             f->is_defined_pred = lhs->is_defined;
             f->term_args = std::move(lhs->args);
+            f->line = lhs->line;
+            return f;
+        }
+
+        if (lhs->kind == TptpTerm::Kind::Var) {
+            auto f = std::make_unique<TptpFormula>();
+            f->kind = TptpFormula::Kind::BoolVar;
+            f->pred_name = std::move(lhs->name);
             f->line = lhs->line;
             return f;
         }
@@ -1138,6 +1480,22 @@ private:
             return term;
         }
 
+        if (t.kind == TokKind::DollarWord && t.text == "$let") {
+            next();
+            expect(TokKind::LParen, "'(' after $let");
+            auto bindings = parse_let_bindings();
+            auto body = parse_term();
+            expect(TokKind::RParen, "')' closing $let");
+            auto term = std::make_unique<TptpTerm>();
+            term->kind = TptpTerm::Kind::Let;
+            term->is_defined = true;
+            term->name = "$let";
+            term->let_bindings = std::move(bindings);
+            term->args.push_back(std::move(body));
+            term->line = t.line;
+            return term;
+        }
+
         if (t.kind == TokKind::LowerWord || t.kind == TokKind::SingleQuoted || t.kind == TokKind::DollarWord) {
             const bool is_def = (t.kind == TokKind::DollarWord);
             std::string sym = t.text;
@@ -1194,6 +1552,7 @@ TptpProblem TptpParser::parse_string(std::string_view input,
 
     TptpUnitParser unit_parser(std::move(tokens), source_name, base_dir, opts_, inc_state);
     unit_parser.parse_into(problem.items);
+    problem.has_unsupported_thf = inc_state.has_unsupported_thf;
     return problem;
 }
 
@@ -1233,6 +1592,7 @@ TptpProblem TptpParser::parse_file(const std::string& path) {
 
     TptpUnitParser unit_parser(std::move(tokens), path, base_dir, opts_, inc_state);
     unit_parser.parse_into(problem.items);
+    problem.has_unsupported_thf = inc_state.has_unsupported_thf;
     return problem;
 }
 

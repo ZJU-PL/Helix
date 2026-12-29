@@ -38,6 +38,8 @@ static void usage() {
         << "  -horn                Parse input as CHC/Horn SMTLIB 2 (implicit HORN logic & EOF check-sat).\n"
         << "  -sygus, --sygus      Parse input as SyGuS-IF synthesis script (auto-enabled for .sl/.sy).\n"
         << "  -tptp, --tptp        Parse input as TPTP (CNF/FOF/TFF) benchmark (auto-enabled for .p/.tptp).\n"
+        << "  --tptp-print-model   Print SZS FiniteModel output for Satisfiable/CounterSatisfiable TPTP benchmarks.\n"
+        << "  --tptp-print-proof   Print SZS Proof (TSTP) output for Theorem/Unsatisfiable TPTP benchmarks.\n"
         << "  -d                   Parse input as DIMACS benchmark.\n"
         << "  -wcnf                Parse input as MaxSAT WCNF benchmark.\n"
         << "  -opb                 Parse input as Pseudo-Boolean OPB benchmark.\n"
@@ -78,6 +80,8 @@ int main(int argc, char** argv) {
     bool horn_mode = false;
     bool sygus_mode = false;
     bool user_set_side_engines = false;
+    bool tptp_print_model = false;
+    bool tptp_print_proof = false;
     std::vector<std::pair<std::string, std::string>> pending_opts;
     bool ddfriendly = false;
     bool print_stats = false;
@@ -131,6 +135,10 @@ int main(int argc, char** argv) {
         } else if (arg == "-tptp" || arg == "--tptp") {
             mode = Mode::TPTP;
             mode_explicit = true;
+        } else if (arg == "--tptp-print-model") {
+            tptp_print_model = true;
+        } else if (arg == "--tptp-print-proof") {
+            tptp_print_proof = true;
         } else if (arg == "-d") {
             mode = Mode::DIMACS;
             mode_explicit = true;
@@ -273,6 +281,10 @@ int main(int argc, char** argv) {
             options.set_from_string(k, v);
             solver.set_option(k, options.get(k));
         }
+        if (mode == Mode::TPTP && tptp_print_model && !options.produce_models()) {
+            options.set_from_string(smtlib::PRODUCE_MODELS, "true");
+            solver.set_option(smtlib::PRODUCE_MODELS, options.get(smtlib::PRODUCE_MODELS));
+        }
     } catch (const std::exception& ex) {
         std::cerr << ex.what() << "\n";
         return 1;
@@ -296,6 +308,8 @@ int main(int argc, char** argv) {
     } else if (mode == Mode::TPTP) {
         tptp::TptpDriverConfig tcfg;
         tcfg.respect_user_side_engines = user_set_side_engines;
+        tcfg.print_model = tptp_print_model || options.produce_models();
+        tcfg.print_proof = tptp_print_proof || options.produce_proofs();
         tptp::TptpDriver driver(solver, options, std::cout, tcfg);
         rc = filename.empty() ? driver.run_stream(std::cin, "<stdin>") : driver.run_file(filename);
     } else if (use_portfolio && !horn_mode && !sygus_mode && !portfolio_cfg.incremental) {

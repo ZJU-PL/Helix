@@ -1,5 +1,6 @@
 #include "test_helpers.hpp"
 
+#include "smtlib2/smtlib2_parser.hpp"
 #include "tptp/tptp_driver.hpp"
 #include "tptp/tptp_parser.hpp"
 
@@ -40,6 +41,24 @@ TptpRunOutput run_tptp(const std::string& input,
     cfg.respect_user_side_engines = respect_user_side_engines;
     TptpDriver driver(solver, options, out, cfg);
     TptpSolveResult res = driver.solve_string(input, "<test>", base_dir);
+    return {std::move(res), out.str()};
+}
+
+TptpRunOutput run_tptp_cfg(const std::string& input,
+                           TptpDriverConfig cfg,
+                           const std::vector<std::pair<std::string, std::string>>& opts = {},
+                           const std::string& source_name = "<test>",
+                           const std::string& base_dir = "") {
+    SilentLogger log;
+    OptionMap options(log, false);
+    for (const auto& [k, v] : opts) {
+        options.set_from_string(k, v);
+    }
+    HelixSolver solver(options);
+    std::ostringstream out;
+    TptpDriver driver(solver, options, out, std::move(cfg));
+    TptpSolveResult res = driver.solve_string(input, source_name, base_dir);
+    CHECK(!solver.tptp_proof_trace()); // RAII guard always restores proof trace flag
     return {std::move(res), out.str()};
 }
 
@@ -610,6 +629,512 @@ void test_soundness_regressions_qa() {
     ++g_passed;
 }
 
+void test_tf1_parsing_and_monomorphization_theorems() {
+    // 1. Parser AST verification: multi-arity $tType constructors, !>[A:$tType] signatures,
+    //    polymorphic applications, and polymorphic quantifiers.
+    {
+        const std::string tf1_ast = R"(
+            tff(t1, type, list : $tType > $tType).
+            tff(t2, type, pair : ($tType * $tType) > $tType).
+            tff(t3, type, map3 : ($tType * $tType * $tType) > $tType).
+            tff(f1, type, nil : !>[A: $tType]: list(A)).
+            tff(f2, type, cons : !>[A: $tType]: ((A * list(A)) > list(A))).
+            tff(p1, type, mem : !>[A: $tType]: ((A * list(A)) > $o)).
+            tff(ax1, axiom, ![A: $tType, X: A]: ![Xs: list(A)]: mem(A, X, cons(A, X, Xs))).
+            tff(g1, conjecture, mem($int, 1, cons($int, 1, nil($int)))).
+        )";
+        TptpParser parser;
+        TptpProblem prob = parser.parse_string(tf1_ast, "tf1_ast");
+        CHECK(!prob.has_unsupported_thf);
+        CHECK(prob.items.size() == 8);
+        CHECK(prob.items[0].type_decl->type.is_tType && prob.items[0].type_decl->type.type_ctor_arity == 1);
+        CHECK(prob.items[1].type_decl->type.is_tType && prob.items[1].type_decl->type.type_ctor_arity == 2);
+        CHECK(prob.items[2].type_decl->type.is_tType && prob.items[2].type_decl->type.type_ctor_arity == 3);
+        CHECK(prob.items[3].type_decl->type.type_params.size() == 1);
+        CHECK(prob.items[3].type_decl->type.arg_types.empty());
+        CHECK(prob.items[3].type_decl->type.ret_type.name == "list");
+        CHECK(prob.items[4].type_decl->type.arg_types.size() == 2);
+        CHECK(prob.items[6].formula->bound_vars.size() == 2);
+        CHECK(prob.items[6].formula->bound_vars[0].is_type_var);
+        CHECK(prob.items[6].formula->bound_vars[1].type_node.kind == TptpTypeNode::Kind::Var);
+
+        auto r = run_tptp(tf1_ast);
+        CHECK(r.result.ok && r.result.szs == SzsStatus::Theorem);
+    }
+
+    // 2. Polymorphic list(A) + $int arithmetic theorem
+    {
+        const std::string poly_list_int = R"(
+            tff(list_t, type, list : $tType > $tType).
+            tff(nil_t, type, nil : !>[A: $tType]: list(A)).
+            tff(cons_t, type, cons : !>[A: $tType]: ((A * list(A)) > list(A))).
+            tff(hd_t, type, hd : !>[A: $tType]: (list(A) > A)).
+            tff(hd_ax, axiom, ![A: $tType, X: A, Xs: list(A)]: hd(A, cons(A, X, Xs)) = X).
+            tff(goal, conjecture, $sum(hd($int, cons($int, 3, nil($int))), 4) = 7).
+        )";
+        auto r = run_tptp(poly_list_int);
+        CHECK(r.result.ok && r.result.szs == SzsStatus::Theorem);
+    }
+
+    // 3. Polymorphic pair(A, B) + const + id + nested list(pair(a, b))
+    {
+        const std::string poly_pair = R"(
+            tff(a_t, type, a : $tType).
+            tff(b_t, type, b : $tType).
+            tff(a0_t, type, a0 : a).
+            tff(b0_t, type, b0 : b).
+            tff(pair_t, type, pair : ($tType * $tType) > $tType).
+            tff(list_t, type, list : $tType > $tType).
+            tff(mk_pair_t, type, mk_pair : !>[A: $tType, B: $tType]: ((A * B) > pair(A, B))).
+            tff(fst_t, type, fst : !>[A: $tType, B: $tType]: (pair(A, B) > A)).
+            tff(snd_t, type, snd : !>[A: $tType, B: $tType]: (pair(A, B) > B)).
+            tff(id_t, type, id : !>[A: $tType]: (A > A)).
+            tff(const_t, type, kconst : !>[A: $tType, B: $tType]: ((A * B) > A)).
+            tff(nil_t, type, nil : !>[A: $tType]: list(A)).
+            tff(cons_t, type, cons : !>[A: $tType]: ((A * list(A)) > list(A))).
+            tff(hd_t, type, hd : !>[A: $tType]: (list(A) > A)).
+            tff(ax_id, axiom, ![A: $tType, X: A]: id(A, X) = X).
+            tff(ax_k, axiom, ![A: $tType, B: $tType, X: A, Y: B]: kconst(A, B, X, Y) = X).
+            tff(ax_fst, axiom, ![A: $tType, B: $tType, X: A, Y: B]: fst(A, B, mk_pair(A, B, X, Y)) = X).
+            tff(ax_snd, axiom, ![A: $tType, B: $tType, X: A, Y: B]: snd(A, B, mk_pair(A, B, X, Y)) = Y).
+            tff(ax_hd, axiom, ![A: $tType, X: A, Xs: list(A)]: hd(A, cons(A, X, Xs)) = X).
+            tff(goal, conjecture,
+                fst(a, b, hd(pair(a, b), cons(pair(a, b), mk_pair(a, b, id(a, a0), b0), nil(pair(a, b)))))
+                = kconst(a, b, a0, b0)).
+        )";
+        auto r = run_tptp(poly_pair);
+        CHECK(r.result.ok && r.result.szs == SzsStatus::Theorem);
+    }
+
+    // 4. Polymorphic universal conjecture (Skolemized to fresh witness sort) & polymorphic typeclass pred
+    {
+        const std::string poly_conj = R"(
+            tff(id_t, type, id : !>[A: $tType]: (A > A)).
+            tff(ax_id, axiom, ![A: $tType, X: A]: id(A, X) = X).
+            tff(goal, conjecture, ![A: $tType, X: A]: id(A, id(A, X)) = X).
+        )";
+        auto r = run_tptp(poly_conj);
+        CHECK(r.result.ok && r.result.szs == SzsStatus::Theorem);
+
+        const std::string poly_typeclass = R"(
+            tff(my_s, type, my_s : $tType).
+            tff(cls_t, type, cls : !>[A: $tType]: $o).
+            tff(ok_t, type, ok : !>[A: $tType]: $o).
+            tff(a1, axiom, cls(my_s)).
+            tff(a2, axiom, ![A: $tType]: (cls(A) => ok(A))).
+            tff(goal, conjecture, ?[A: $tType]: ok(A)).
+        )";
+        auto r2 = run_tptp(poly_typeclass);
+        CHECK(r2.result.ok && r2.result.szs == SzsStatus::Theorem);
+    }
+
+    std::cout << "[PASS] test_tf1_parsing_and_monomorphization_theorems\n";
+    ++g_passed;
+}
+
+void test_tf1_soundness_and_unsupported_gaveup() {
+    // 1. CRITICAL SAT SOUNDNESS: Satisfiable polymorphic axiom MUST return GaveUp (NEVER Satisfiable!).
+    {
+        const std::string poly_sat = R"(
+            tff(a_t, type, a : $tType).
+            tff(id_t, type, id : !>[A: $tType]: (A > A)).
+            tff(ax_id, axiom, ![A: $tType, X: A]: id(A, X) = X).
+        )";
+        auto r = run_tptp(poly_sat);
+        CHECK(r.result.ok);
+        CHECK(r.result.szs == SzsStatus::GaveUp);
+        CHECK(trim(r.stdout_text) == "% SZS status GaveUp");
+    }
+
+    // 2. CRITICAL COUNTERSAT SOUNDNESS: Falsifiable polymorphic conjecture MUST return GaveUp
+    //    (NEVER CounterSatisfiable and NEVER falsely Theorem!).
+    {
+        const std::string poly_cs = R"(
+            tff(a_t, type, a : $tType).
+            tff(p_t, type, p : !>[A: $tType]: (A > $o)).
+            tff(ax, axiom, ![X: a]: p(a, X)).
+            tff(goal, conjecture, ![A: $tType, X: A]: p(A, X)).
+        )";
+        auto r = run_tptp(poly_cs);
+        CHECK(r.result.ok);
+        CHECK(r.result.szs == SzsStatus::GaveUp);
+    }
+
+    // 3. Monomorphic conjecture falsifiable over polymorphic map axioms -> GaveUp (NEVER CounterSatisfiable!).
+    {
+        const std::string poly_map_cs = R"(
+            tff(k_t, type, key : $tType).
+            tff(v_t, type, val : $tType).
+            tff(map_t, type, map : ($tType * $tType) > $tType).
+            tff(lookup_t, type, lookup : !>[A: $tType, B: $tType]: ((map(A, B) * A) > B)).
+            tff(update_t, type, update : !>[A: $tType, B: $tType]: ((map(A, B) * A * B) > map(A, B))).
+            tff(m0_t, type, m0 : map(key, val)).
+            tff(k1_t, type, k1 : key).
+            tff(k2_t, type, k2 : key).
+            tff(v1_t, type, v1 : val).
+            tff(ax, axiom, ![A: $tType, B: $tType, M: map(A, B), K: A, V: B]:
+                lookup(A, B, update(A, B, M, K, V), K) = V).
+            tff(goal, conjecture, lookup(key, val, update(key, val, m0, k1, v1), k2) = v1).
+        )";
+        auto r = run_tptp(poly_map_cs);
+        CHECK(r.result.ok);
+        CHECK(r.result.szs == SzsStatus::GaveUp);
+    }
+
+    // 4. Existential $tType under universal value quantifier -> clean GaveUp!
+    {
+        const std::string ex_under_univ = R"(
+            tff(a_t, type, a : $tType).
+            tff(p_t, type, p : !>[A: $tType]: $o).
+            tff(ax, axiom, ![X: a]: ?[A: $tType]: p(A)).
+        )";
+        auto r = run_tptp(ex_under_univ);
+        CHECK(r.result.ok && r.result.szs == SzsStatus::GaveUp);
+    }
+
+    // 5. Bipolar $tType quantifier -> clean GaveUp!
+    {
+        const std::string bipolar_t = R"(
+            tff(p_t, type, p : !>[A: $tType]: $o).
+            tff(q_t, type, q : $o).
+            tff(ax, axiom, (![A: $tType]: p(A)) <=> q).
+        )";
+        auto r = run_tptp(bipolar_t);
+        CHECK(r.result.ok && r.result.szs == SzsStatus::GaveUp);
+    }
+
+    // 6. Higher-order / higher-rank function types & THF -> clean GaveUp!
+    {
+        const std::string ho_arg = R"(
+            tff(list_t, type, list : $tType > $tType).
+            tff(map_t, type, map : !>[A: $tType, B: $tType]: (((A > B) * list(A)) > list(B))).
+            tff(a_t, type, a : $tType).
+            tff(ax, axiom, ![X: a]: X = X).
+        )";
+        auto r1 = run_tptp(ho_arg);
+        CHECK(r1.result.ok && r1.result.szs == SzsStatus::GaveUp);
+
+        const std::string ho_curried = R"(
+            tff(a_t, type, a : $tType).
+            tff(f_t, type, f : a > a > a).
+            tff(ax, axiom, ![X: a]: X = X).
+        )";
+        auto r2 = run_tptp(ho_curried);
+        CHECK(r2.result.ok && r2.result.szs == SzsStatus::GaveUp);
+
+        const std::string thf_prob = R"(
+            thf(p_t, type, p : ($i > $o) > $o).
+            thf(ax, axiom, p @ (^[X: $i]: $true)).
+        )";
+        auto r3 = run_tptp(thf_prob);
+        CHECK(r3.result.ok && r3.result.szs == SzsStatus::GaveUp);
+    }
+
+    // 7. Strictly monomorphic uses of a polymorphic symbol (ZERO $tType quantifiers) are exact:
+    //    both Theorem and CounterSatisfiable remain sound!
+    {
+        const std::string mono_use_cs = R"(
+            tff(a_t, type, a : $tType).
+            tff(c1_t, type, c1 : a).
+            tff(c2_t, type, c2 : a).
+            tff(id_t, type, id : !>[A: $tType]: (A > A)).
+            tff(goal, conjecture, id(a, c1) = c2).
+        )";
+        auto r = run_tptp(mono_use_cs);
+        CHECK(r.result.ok && r.result.szs == SzsStatus::CounterSatisfiable);
+    }
+
+    std::cout << "[PASS] test_tf1_soundness_and_unsupported_gaveup\n";
+    ++g_passed;
+}
+
+void test_szs_finite_model_output() {
+    auto extract_szs_block = [](const std::string& out,
+                                const std::string& start_marker,
+                                const std::string& end_marker) -> std::string {
+        size_t s = out.find(start_marker);
+        CHECK(s != std::string::npos);
+        size_t e = out.find(end_marker, s);
+        CHECK(e != std::string::npos);
+        size_t line_end = out.find('\n', s);
+        CHECK(line_end != std::string::npos && line_end < e);
+        return out.substr(line_end + 1, e - (line_end + 1));
+    };
+
+    // 1. FOF CounterSatisfiable (semigroup with mul + nullary constant e) -> FiniteModel block
+    {
+        const std::string non_comm = R"(
+            fof(left_id, axiom, ! [X] : mul(e, X) = X).
+            fof(assoc, axiom, ! [X, Y, Z] : mul(mul(X, Y), Z) = mul(X, mul(Y, Z))).
+            fof(false_comm, conjecture, ! [X, Y] : mul(X, Y) = mul(Y, X)).
+        )";
+        TptpDriverConfig cfg;
+        cfg.print_model = true;
+        auto r = run_tptp_cfg(non_comm, cfg, {}, "semigroup.p");
+        CHECK(r.result.ok && r.result.szs == SzsStatus::CounterSatisfiable);
+        CHECK(r.stdout_text.find("% SZS output start FiniteModel for semigroup.p") != std::string::npos);
+        CHECK(r.stdout_text.find("% SZS output end FiniteModel for semigroup.p") != std::string::npos);
+        CHECK(r.stdout_text.find("fi_domain") != std::string::npos);
+        CHECK(r.stdout_text.find("fi_functors") != std::string::npos);
+        CHECK(r.stdout_text.find("!=") != std::string::npos);
+        CHECK(r.stdout_text.find("mul(") != std::string::npos);
+        CHECK(r.stdout_text.find("e = ") != std::string::npos);
+
+        // Verify the emitted FiniteModel block is valid, re-parseable TPTP syntax!
+        std::string block = extract_szs_block(
+            r.stdout_text,
+            "% SZS output start FiniteModel for semigroup.p",
+            "% SZS output end FiniteModel for semigroup.p");
+        TptpParser parser;
+        TptpProblem parsed = parser.parse_string(block, "model.p");
+        CHECK(parsed.items.size() >= 3);
+    }
+
+    // 2. FOF Satisfiable with predicates -> fi_domain + fi_predicates
+    {
+        const std::string cyclic = R"(
+            fof(serial, axiom, ! [X] : ? [Y] : r(X, Y)).
+            fof(irrefl, axiom, ! [X] : ~r(X, X)).
+        )";
+        TptpDriverConfig cfg;
+        cfg.print_model = true;
+        auto r = run_tptp_cfg(cyclic, cfg, {}, "cyclic.p");
+        CHECK(r.result.ok && r.result.szs == SzsStatus::Satisfiable);
+        CHECK(r.stdout_text.find("fi_domain") != std::string::npos);
+        CHECK(r.stdout_text.find("fi_predicates") != std::string::npos);
+        CHECK(r.stdout_text.find("!=") != std::string::npos);
+        std::string block = extract_szs_block(
+            r.stdout_text,
+            "% SZS output start FiniteModel for cyclic.p",
+            "% SZS output end FiniteModel for cyclic.p");
+        TptpParser parser;
+        TptpProblem parsed = parser.parse_string(block, "model_pred.p");
+        CHECK(parsed.items.size() >= 2);
+    }
+
+    // 3. TFF multi-sorted Satisfiable -> tff declarations + fi_domain + fi_functors + fi_predicates
+    {
+        const std::string tff_sat = R"(
+            tff(a_t, type, alpha : $tType).
+            tff(b_t, type, beta : $tType).
+            tff(f_t, type, f : alpha > beta).
+            tff(p_t, type, p : (alpha * beta) > $o).
+            tff(x0_t, type, x0 : alpha).
+            tff(ax, axiom, ! [X : alpha] : ? [Y : beta] : (p(X, Y) & f(X) != Y)).
+        )";
+        TptpDriverConfig cfg;
+        cfg.print_model = true;
+        auto r = run_tptp_cfg(tff_sat, cfg, {}, "tff_sat.p");
+        CHECK(r.result.ok && r.result.szs == SzsStatus::Satisfiable);
+        CHECK(r.stdout_text.find("% SZS output start FiniteModel for tff_sat.p") != std::string::npos);
+        CHECK(r.stdout_text.find("tff(") != std::string::npos);
+        CHECK(r.stdout_text.find("fi_domain") != std::string::npos);
+        CHECK(r.stdout_text.find("fi_functors") != std::string::npos);
+        CHECK(r.stdout_text.find("fi_predicates") != std::string::npos);
+        std::string block = extract_szs_block(
+            r.stdout_text,
+            "% SZS output start FiniteModel for tff_sat.p",
+            "% SZS output end FiniteModel for tff_sat.p");
+        TptpParser parser;
+        TptpProblem parsed = parser.parse_string(block, "model_tff.p");
+        CHECK(parsed.items.size() >= 6);
+    }
+
+    // 4. Default (print_model = false) emits NO FiniteModel block
+    {
+        auto r = run_tptp("fof(s, axiom, ![X]: ?[Y]: r(X, Y)). fof(i, axiom, ![X]: ~r(X, X)).\n");
+        CHECK(r.result.ok && r.result.szs == SzsStatus::Satisfiable);
+        CHECK(r.stdout_text.find("FiniteModel") == std::string::npos);
+    }
+
+    std::cout << "[PASS] test_szs_finite_model_output\n";
+    ++g_passed;
+}
+
+void test_szs_proof_output() {
+    auto verify_proof_output = [](const std::string& tptp_input,
+                                  const std::string& src_name,
+                                  SzsStatus expected_szs) {
+        TptpDriverConfig cfg;
+        cfg.print_proof = true;
+        auto r = run_tptp_cfg(tptp_input, cfg, {}, src_name);
+        CHECK(r.result.ok && r.result.szs == expected_szs);
+        const std::string start_m = "% SZS output start Proof for " + src_name;
+        const std::string end_m = "% SZS output end Proof for " + src_name;
+        size_t s = r.stdout_text.find(start_m);
+        size_t e = r.stdout_text.find(end_m);
+        CHECK(s != std::string::npos && e != std::string::npos && e > s);
+        CHECK(r.stdout_text.find("$false") != std::string::npos);
+        CHECK(r.stdout_text.find("inference(") != std::string::npos);
+
+        // Verify the emitted TSTP proof block parses cleanly as TPTP!
+        size_t line_end = r.stdout_text.find('\n', s);
+        CHECK(line_end != std::string::npos && line_end < e);
+        std::string block = r.stdout_text.substr(line_end + 1, e - (line_end + 1));
+        TptpParser parser;
+        TptpProblem parsed = parser.parse_string(block, "proof.p");
+        CHECK(!parsed.items.empty());
+    };
+
+    // 1. FOF Theorem
+    verify_proof_output(R"(
+        fof(a1, axiom, ! [X] : (p(X) => q(X))).
+        fof(a2, axiom, p(a)).
+        fof(g, conjecture, q(a)).
+    )", "fof_thm.p", SzsStatus::Theorem);
+
+    // 2. CNF Unsatisfiable
+    verify_proof_output(R"(
+        cnf(c1, axiom, f(X) = X).
+        cnf(c2, negated_conjecture, f(a) != a).
+    )", "cnf_unsat.p", SzsStatus::Unsatisfiable);
+
+    // 3. TFF arithmetic Theorem (solved by core SMT)
+    verify_proof_output(R"(
+        tff(x_t, type, x : $int).
+        tff(a1, axiom, $greater(x, 5)).
+        tff(g, conjecture, $greater($sum(x, 1), 6)).
+    )", "tff_arith.p", SzsStatus::Theorem);
+
+    // 4. Verify HelixSolver proof-trace flag defaults OFF and SMT-LIB mode is untouched
+    {
+        SilentLogger log;
+        OptionMap opts(log, false);
+        HelixSolver solver(opts);
+        CHECK(!solver.tptp_proof_trace());
+        CHECK(solver.active_fmb_solver() == nullptr);
+        CHECK(solver.last_side_engine_tstp_proof("x").empty());
+    }
+
+    std::cout << "[PASS] test_szs_proof_output\n";
+    ++g_passed;
+}
+
+void test_fuzz_audit_regressions() {
+    // 1. #101 Bug 1: TPTP v10 formula subroles (`type-datatype`, `type-datatype_constructor`)
+    {
+        const std::string dt_sat_like = R"(
+            tff(nat_type, type-datatype, nat : $tType).
+            tff(zero_type, type-datatype_constructor, zero : nat).
+            tff(s_type, type-datatype_constructor, s : nat > nat).
+            tff(goal, conjecture, zero != s(zero)).
+        )";
+        // Without full algebraic datatype axioms, must parse cleanly (ok=true) and
+        // soundly return GaveUp rather than bogus CounterSatisfiable!
+        auto r = run_tptp(dt_sat_like);
+        CHECK(r.result.ok);
+        CHECK(r.result.szs == SzsStatus::GaveUp);
+
+        const std::string dt_unsat = R"(
+            tff(nat_type, type-datatype, nat : $tType).
+            tff(zero_type, type-datatype_constructor, zero : nat).
+            tff(ax, axiom, zero != zero).
+        )";
+        auto r2 = run_tptp(dt_unsat);
+        CHECK(r2.result.ok && r2.result.szs == SzsStatus::Unsatisfiable);
+    }
+
+    // 2. #101 Bug 2: `$o` Boolean variables in formula position (TX0/TFF)
+    {
+        auto r1 = run_tptp("tff(thm, axiom, ! [X: $o] : (X)).\n");
+        CHECK(r1.result.ok && r1.result.szs == SzsStatus::Unsatisfiable);
+
+        auto r2 = run_tptp("tff(thm, axiom, ! [X: $o] : ((X) | ~(X))).\n");
+        CHECK(r2.result.ok && r2.result.szs == SzsStatus::Satisfiable);
+
+        const std::string num656 = R"(
+            tff(nat_type, type, nat : $tType).
+            tff(x_t, type, x : nat).
+            tff(y_t, type, y : nat).
+            tff(more_t, type, more : (nat * nat) > $o).
+            tff(less_t, type, less : (nat * nat) > $o).
+            tff(m, axiom, more(x, y)).
+            tff(et, axiom, ![Xa: $o]: (~~(Xa) => (Xa))).
+            tff(satz10b, axiom, ![Xx: nat, Xy: nat]:
+                ~(((Xx = Xy) => ~more(Xx, Xy))
+                  => ~~((more(Xx, Xy) => ~less(Xx, Xy))
+                        => ~(less(Xx, Xy) => (Xx != Xy))))).
+            tff(satz10g, conjecture, ~(~less(x, y) => (x = y))).
+        )";
+        auto r3 = run_tptp(num656);
+        CHECK(r3.result.ok && r3.result.szs == SzsStatus::Theorem);
+
+        // Non-boolean variable in formula position must still be rejected cleanly!
+        auto r_bad = run_tptp("tff(bad, axiom, ![X: $i]: X).\n");
+        CHECK(!r_bad.result.ok);
+    }
+
+    // 3. #110 TFF `$let` support (term-level, formula-level, and parameterized -> GaveUp)
+    {
+        const std::string let_term = R"(
+            tff(a_t, type, a : $int).
+            tff(b_t, type, b : $int).
+            tff(ax1, axiom, b = $let(t : $int, t := $sum(a, 3), $sum(t, t))).
+            tff(conj, conjecture, b = $sum($product(2, a), 6)).
+        )";
+        auto r1 = run_tptp(let_term);
+        CHECK(r1.result.ok && r1.result.szs == SzsStatus::Theorem);
+
+        const std::string let_form = R"(
+            tff(a_t, type, a : $int).
+            tff(conj, conjecture, $let(c : $int, c := $sum(a, 1), $greater(c, a))).
+        )";
+        auto r2 = run_tptp(let_form);
+        CHECK(r2.result.ok && r2.result.szs == SzsStatus::Theorem);
+
+        const std::string let_param = R"(
+            tff(a_t, type, a : $int).
+            tff(conj, conjecture, $let(f : $int > $int, f(X) := $sum(X, 1), f(a) = $sum(a, 1))).
+        )";
+        auto r3 = run_tptp(let_param);
+        CHECK(r3.result.ok && r3.result.szs == SzsStatus::GaveUp);
+    }
+
+    // 4. #102 Bug 2: `HelixSolver::clone_declarations_to` + `define-fun-rec` +
+    //    `:unsat-core-check-mode true` + `--induct=only`
+    {
+        struct CaptureErrorLogger : public LogProxy {
+            std::vector<std::string> errors;
+            CaptureErrorLogger() { set_loglevel(LOGLEVEL_ERROR); }
+            void log(int level, const std::string& msg) override {
+                if (level <= LOGLEVEL_ERROR) errors.push_back(msg);
+            }
+        };
+
+        CaptureErrorLogger log;
+        OptionMap opts(log, false);
+        opts.set_from_string(":induct-mode", "only");
+        opts.set_from_string(":timeout", "2000");
+        HelixSolver solver(opts);
+        std::ostringstream smt_out;
+        SMTLIB2Parser parser(solver, opts, smt_out);
+        const std::string smt_script = R"(
+            (set-logic UFDTLIA)
+            (set-option :produce-unsat-cores true)
+            (set-option :unsat-core-check-mode true)
+            (declare-datatype Lst ((nil) (cons (hd Int) (tl Lst))))
+            (define-fun-rec app ((xs Lst) (ys Lst)) Lst
+                (match xs ((nil ys) ((cons h t) (cons h (app t ys))))))
+            (define-fun-rec rev ((xs Lst)) Lst
+                (match xs ((nil nil) ((cons h t) (app (rev t) (cons h nil))))))
+            (define-fun-rec len ((xs Lst)) Int
+                (match xs ((nil 0) ((cons h t) (+ 1 (len t))))))
+            (assert (! (not (forall ((xs Lst)) (= (len (rev xs)) (len xs)))) :named ax_0))
+            (check-sat)
+            (get-unsat-core)
+        )";
+        std::istringstream iss(smt_script);
+        int rc = parser.parse_stream(iss);
+        CHECK(rc == 0);
+        CHECK(log.errors.empty());
+        CHECK(smt_out.str().find("unsat") != std::string::npos);
+        CHECK(smt_out.str().find("ax_0") != std::string::npos);
+    }
+
+    std::cout << "[PASS] test_fuzz_audit_regressions\n";
+    ++g_passed;
+}
+
 } // namespace
 
 int run_tptp_tests() {
@@ -624,6 +1149,11 @@ int run_tptp_tests() {
     test_includes_selection_diamond_env_and_cycles();
     test_errors_and_user_overrides();
     test_soundness_regressions_qa();
+    test_tf1_parsing_and_monomorphization_theorems();
+    test_tf1_soundness_and_unsupported_gaveup();
+    test_szs_finite_model_output();
+    test_szs_proof_output();
+    test_fuzz_audit_regressions();
     std::cout << "All " << g_passed << " TPTP unit tests passed.\n";
     return 0;
 }

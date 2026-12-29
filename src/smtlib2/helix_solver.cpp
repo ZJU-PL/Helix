@@ -31,6 +31,7 @@
 #include "theory/fp/fp_rewriter.hpp"
 #include "theory/strings/string_rewriter.hpp"
 
+#include <concepts>
 #include <limits>
 #include <sstream>
 
@@ -128,6 +129,33 @@ bool extract_side_engine_used_indices(const SolverT& s, std::vector<uint32_t>& o
     }
 }
 
+template <typename SolverT>
+void configure_side_engine_proof_trace(SolverT& s, bool enable) {
+    if constexpr (requires(SolverT& x, bool b) { x.config().enable_proof_trace = b; }) {
+        s.config().enable_proof_trace = enable;
+    } else {
+        (void)s;
+        (void)enable;
+    }
+}
+
+template <typename SolverT>
+std::string format_side_engine_tstp_proof(const SolverT& s, std::string_view problem_name) {
+    if constexpr (requires(const SolverT& x, std::string_view name) {
+                      { x.has_proof_trace() } -> std::convertible_to<bool>;
+                      { x.format_tstp_proof(name) } -> std::convertible_to<std::string>;
+                  }) {
+        if (s.has_proof_trace()) {
+            return s.format_tstp_proof(problem_name);
+        }
+        return {};
+    } else {
+        (void)s;
+        (void)problem_name;
+        return {};
+    }
+}
+
 } // namespace
 
 bool HelixSolver::fo_supports_unsat_cores() noexcept {
@@ -136,6 +164,17 @@ bool HelixSolver::fo_supports_unsat_cores() noexcept {
 
 bool HelixSolver::induct_supports_unsat_cores() noexcept {
     return HasUsedAssertionIndices<induct::InductSolver>;
+}
+
+std::string HelixSolver::last_side_engine_tstp_proof(std::string_view problem_name) const {
+    if (last_result_ != LBool::UNSAT) return {};
+    if (last_unsat_side_engine_ == LastUnsatSideEngine::Fo && fo_solver_) {
+        return format_side_engine_tstp_proof(*fo_solver_, problem_name);
+    }
+    if (last_unsat_side_engine_ == LastUnsatSideEngine::Induct && induct_solver_) {
+        return format_side_engine_tstp_proof(*induct_solver_, problem_name);
+    }
+    return {};
 }
 
 std::vector<std::string> HelixSolver::collect_unsat_core_names_from_indices(
@@ -1590,9 +1629,11 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         if (!induct_solver_) {
             induct_solver_ = std::make_unique<induct::InductSolver>();
         }
+        configure_side_engine_proof_trace(*induct_solver_, tptp_proof_trace_);
         LBool ind_res = induct_solver_->solve(*this, assertions_, rec_fun_defs_, rec_fun_axioms_, &timeout_);
         if (ind_res == LBool::UNSAT) {
             last_result_ = LBool::UNSAT;
+            last_unsat_side_engine_ = LastUnsatSideEngine::Induct;
             reason_unknown_ = ReasonUnknown::NONE;
             if (options_.produce_unsat_cores()) {
                 std::vector<uint32_t> used_idx;
@@ -1664,9 +1705,11 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         if (!fo_solver_) {
             fo_solver_ = std::make_unique<fo::FoSolver>();
         }
+        configure_side_engine_proof_trace(*fo_solver_, tptp_proof_trace_);
         LBool fo_res = fo_solver_->solve(theory_, assertions_, options_.fo_sine(), &timeout_);
         if (fo_res == LBool::UNSAT) {
             last_result_ = LBool::UNSAT;
+            last_unsat_side_engine_ = LastUnsatSideEngine::Fo;
             reason_unknown_ = ReasonUnknown::NONE;
             if (options_.produce_unsat_cores()) {
                 std::vector<uint32_t> used_idx;
@@ -2498,7 +2541,7 @@ std::string HelixSolver::get_proof_string() {
     return print_term::format_term(get_proof(), options_.print_terms_cse());
 }
 
-void HelixSolver::clone_declarations_to(HelixSolver& checker) {
+void HelixSolver::clone_declarations_to(HelixSolver& checker, bool include_rec_fun_defs) {
     ensure_logic();
     checker.set_logic(theory_.logic().name());
     std::unordered_map<SortSymbol*, SortSymbol*> dt_sym_map;
@@ -2554,12 +2597,43 @@ void HelixSolver::clone_declarations_to(HelixSolver& checker) {
             checker.define_sort(ds->name(), {}, clone_sort(ds->definition()));
         }
     }
+    std::unordered_set<const FunctionSymbol*> rec_fns;
+    if (include_rec_fun_defs && !rec_fun_defs_.empty()) {
+        rec_fns.reserve(rec_fun_defs_.size() * 2 + 1);
+        for (const RecFunDef& d : rec_fun_defs_) {
+            if (d.fn) rec_fns.insert(d.fn);
+        }
+    }
     for (FunctionSymbol* fsym : theory_.all_declared_funs_order()) {
         if (!fsym->is_uninterpreted() || fsym->is_defined() ||
             fsym->is_constructor() || fsym->is_selector() || fsym->is_tester()) continue;
+        if (rec_fns.count(fsym)) continue;
         std::vector<Sort*> ps;
         for (Sort* s : fsym->param_sorts()) ps.push_back(clone_sort(s));
         checker.declare_fun(fsym->name(), ps, clone_sort(fsym->return_sort()));
+    }
+    if (include_rec_fun_defs && !rec_fun_defs_.empty()) {
+        std::ostringstream ss;
+        ss << "(define-funs-rec (";
+        for (const RecFunDef& d : rec_fun_defs_) {
+            if (!d.fn || !d.body) continue;
+            ss << "(" << print_term::quote_identifier(d.fn->name()) << " (";
+            for (TermVariable* p : d.params) {
+                ss << "(" << print_term::quote_identifier(p->name()) << " "
+                   << p->sort()->to_string() << ")";
+            }
+            ss << ") " << d.fn->return_sort()->to_string() << ")";
+        }
+        ss << ") (";
+        for (const RecFunDef& d : rec_fun_defs_) {
+            if (!d.fn || !d.body) continue;
+            ss << print_term::format_term(d.body, false) << " ";
+        }
+        ss << "))\n";
+        std::ostringstream silent_out;
+        SMTLIB2Parser parser(checker, checker.options(), silent_out);
+        std::istringstream iss(ss.str());
+        parser.parse_stream(iss);
     }
 }
 
@@ -2604,6 +2678,9 @@ std::vector<Term*> HelixSolver::get_unsat_core() {
             OptionMap opts(silent, false);
             opts.set(":produce-unsat-assumptions", true);
             opts.set(":core.minimize", false);
+            if (options_.timeout_ms() > 0) {
+                opts.set(smtlib::TIMEOUT, options_.timeout_ms());
+            }
             HelixSolver checker(opts);
             clone_declarations_to(checker);
             std::unordered_map<std::string, Term*> lbl_to_act;
@@ -2667,15 +2744,26 @@ std::vector<Term*> HelixSolver::get_unsat_core() {
         DefaultLogger silent;
         silent.set_loglevel(LogProxy::LOGLEVEL_OFF);
         OptionMap opts(silent, false);
+        if (options_.timeout_ms() > 0) {
+            opts.set(smtlib::TIMEOUT, options_.timeout_ms());
+        }
         if (fo_unsat_core_active_) {
-            opts.set(smtlib::FO_SUP_MODE, std::string("try"));
+            opts.set(smtlib::FO_SUP_MODE,
+                     std::string(options_.fo_sup_mode() == SideEngineMode::ONLY ? "only" : "try"));
             opts.set(smtlib::FO_SINE, options_.fo_sine());
         } else if (induct_unsat_core_active_) {
-            opts.set(smtlib::INDUCT_MODE, std::string("try"));
+            opts.set(smtlib::INDUCT_MODE,
+                     std::string(options_.induct_mode() == SideEngineMode::ONLY ? "only" : "try"));
         }
         HelixSolver checker(opts);
-        clone_declarations_to(checker);
+        const bool clone_recs = !rec_fun_defs_.empty();
+        clone_declarations_to(checker, clone_recs);
+        std::unordered_set<Term*> cloned_rec_axioms;
+        if (clone_recs && !rec_fun_axioms_.empty()) {
+            cloned_rec_axioms.insert(rec_fun_axioms_.begin(), rec_fun_axioms_.end());
+        }
         for (Term* a : assertions_) {
+            if (cloned_rec_axioms.count(a)) continue;
             std::string lbl;
             extract_named_annotations(a, lbl);
             if (lbl.empty() || core_set.count(lbl)) {
@@ -2745,6 +2833,9 @@ std::vector<Term*> HelixSolver::get_unsat_assumptions() {
             OptionMap opts(silent, false);
             opts.set(":produce-unsat-assumptions", true);
             opts.set(":core.minimize", false);
+            if (options_.timeout_ms() > 0) {
+                opts.set(smtlib::TIMEOUT, options_.timeout_ms());
+            }
             HelixSolver checker(opts);
             clone_declarations_to(checker);
             SMTLIB2Parser parser(checker, opts, std::cerr);
@@ -3823,6 +3914,7 @@ void HelixSolver::reset() {
     chc_solver_.reset();
     chc_model_active_ = false;
     fmb_model_active_ = false;
+    tptp_proof_trace_ = false;
     induct_solver_.reset();
     fmb_solver_.reset();
     fo_solver_.reset();

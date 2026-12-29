@@ -180,7 +180,7 @@ public:
     Term* find_synth(std::string_view target,
                      const sygus::SygusGrammar* grammar = nullptr) override;
     Term* find_synth_next() override;
-    void clone_declarations_to(HelixSolver& checker);
+    void clone_declarations_to(HelixSolver& checker, bool include_rec_fun_defs = false);
     std::vector<ModelBuilder::FuncInterpData> get_model_func_interps();
     std::vector<std::pair<Sort*, std::vector<Term*>>> get_model_sort_universes();
     std::vector<ModelBuilder::DivZeroEntry> get_model_div_zero_interps();
@@ -222,6 +222,12 @@ public:
     }
     static bool fo_supports_unsat_cores() noexcept;
     static bool induct_supports_unsat_cores() noexcept;
+    const fmb::FmbSolver* active_fmb_solver() const noexcept {
+        return fmb_model_active_ ? fmb_solver_.get() : nullptr;
+    }
+    void set_tptp_proof_trace(bool enable) noexcept { tptp_proof_trace_ = enable; }
+    bool tptp_proof_trace() const noexcept { return tptp_proof_trace_; }
+    std::string last_side_engine_tstp_proof(std::string_view problem_name = "") const;
     void invalidate_model() noexcept { model_valid_ = false; }
     void attach_signal_flags(const volatile std::sig_atomic_t* cancel_flag,
                              const volatile std::sig_atomic_t* timeout_flag) noexcept {
@@ -306,6 +312,7 @@ private:
     void clear_side_engine_unsat_core() noexcept {
         induct_unsat_core_active_ = false;
         fo_unsat_core_active_ = false;
+        last_unsat_side_engine_ = LastUnsatSideEngine::None;
         side_engine_unsat_core_names_.clear();
     }
     std::vector<std::string> collect_unsat_core_names_from_indices(
@@ -378,6 +385,9 @@ private:
     bool opt_unsat_assump_active_ = false;
     bool chc_model_active_ = false;
     bool fmb_model_active_ = false;
+    enum class LastUnsatSideEngine : uint8_t { None = 0, Fo, Induct };
+    bool tptp_proof_trace_ = false;
+    LastUnsatSideEngine last_unsat_side_engine_ = LastUnsatSideEngine::None;
     bool induct_unsat_core_active_ = false;
     bool fo_unsat_core_active_ = false;
     std::vector<std::string> side_engine_unsat_core_names_;

@@ -27,6 +27,8 @@ SzsStatus lbool_to_szs(LBool res, bool has_conjecture) noexcept;
 struct TptpDriverConfig {
     bool respect_user_side_engines = false;
     bool print_szs = true;
+    bool print_model = false;
+    bool print_proof = false;
     TptpParserOptions parser_opts;
 };
 
@@ -62,7 +64,8 @@ public:
     int run_stream(std::istream& in, const std::string& source_name = "<stdin>");
 
 private:
-    LBool run_pure_fo_strategy(size_t num_formulas);
+    LBool run_pure_fo_strategy(size_t num_formulas, bool unsat_only);
+    LBool run_arith_quant_strategy(size_t num_formulas);
 
     HelixSolver& solver_;
     OptionMap& options_;
