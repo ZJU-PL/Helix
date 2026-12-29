@@ -8,6 +8,8 @@
 
 namespace helix::fo {
 
+class FoArithContext;
+
 // First-order literal:
 //   - is_eq == true : `lhs = rhs` (positive) or `lhs != rhs` (negative)
 //   - is_eq == false: predicate atom `lhs` (positive) or `¬lhs` (negative), rhs == kNullTerm
@@ -53,6 +55,8 @@ struct FoClause {
     std::vector<uint32_t> splits;
     // Input assertion origin indices (sorted unique 0-based indices into `assertions` for UNSAT cores).
     std::vector<uint32_t> origins;
+    // 1-based FoProofRecorder step ID (0 when proof tracing is disabled).
+    uint32_t proof_id = 0;
     bool is_active = false;
     bool is_dead = false;
     bool is_frozen = false;
@@ -69,13 +73,20 @@ void orient_lit(const FoTermArena& arena, FoLit& lit);
 // Destructive Equality Resolution (DER) + tautology elimination + duplicate removal +
 // cheap condensation + alpha-normalization of variables to `0, 1, 2, ...`.
 // Returns true iff clause is a tautology.
-bool normalize_clause_lits(FoTermArena& arena, std::vector<FoLit>& lits);
+bool normalize_clause_lits(FoTermArena& arena,
+                           std::vector<FoLit>& lits,
+                           const FoArithContext* arith = nullptr,
+                           bool shield_abstraction = false);
 
 // Compute clause weight, unit-eq orientation, and eligible inference literals (literal selection + KBO maximal).
 // When `smart_selection` is true, avoids selecting strictly KBO-dominated non-ground negative equalities
 // and all-variable negative predicates (Vampire SelectMaxLComplexG-style); when false, uses classic
 // negative-literal selection (preferred for forward-chaining axioms).
-void finalize_clause_meta(const FoTermArena& arena, FoClause& cl, bool smart_selection = true);
+void finalize_clause_meta(const FoTermArena& arena,
+                          FoClause& cl,
+                          bool smart_selection = true,
+                          const FoArithContext* arith = nullptr,
+                          bool shield_abstraction = false);
 
 // Compare two literals under KBO multiset extension (exposed for inference maximality checks).
 KboOrd lit_kbo_compare(const FoTermArena& arena, const FoLit& a, const FoLit& b);

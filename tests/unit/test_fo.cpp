@@ -3,9 +3,13 @@
 #include "fo/fo_clausifier.hpp"
 #include "fo/fo_solver.hpp"
 #include "fo/fo_term.hpp"
+#include "tptp/tptp_parser.hpp"
 
 #include <iostream>
+#include <regex>
+#include <set>
 #include <string>
+#include <unordered_set>
 
 using namespace helix;
 using helix_test::run_smt2;
@@ -1120,6 +1124,745 @@ static void test_fo_conjecture_otter_strategy_slice() {
     ++g_passed;
 }
 
+static LBool solve_fo_direct(const std::string& smt,
+                             fo::FoConfig cfg,
+                             fo::FoSolver& out_solver,
+                             std::vector<Term*>* out_asserts = nullptr,
+                             HelixSolver** out_hs_unused = nullptr,
+                             int64_t timeout_ms = 2000) {
+    (void)out_hs_unused;
+    helix_test::SilentLogger log;
+    OptionMap opts(log, false);
+    opts.set(":print-success", false);
+    opts.set(":produce-assertions", true);
+    HelixSolver hs(opts);
+    std::ostringstream out;
+    SMTLIB2Parser parser(hs, opts, out);
+    parser.parse_string(smt);
+    auto asserts = hs.get_assertions();
+    if (out_asserts) *out_asserts = asserts;
+    out_solver.config() = cfg;
+    TimeoutHandler to;
+    to.set_timeout_ms(timeout_ms);
+    return out_solver.solve(hs.theory(), asserts, /*enable_sine=*/false, &to);
+}
+
+static void test_fo_arith_folding_and_cancellation() {
+    // 1. Constant folding & constant comparison refutation (`1 = 2`, `5 < 3`, `t < t`)
+    {
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFLIA)
+            (declare-fun P (Int) Bool)
+            (assert (forall ((x Int)) (P x)))
+            (assert (= (+ 1 2) 4))
+        )", fo::FoConfig{}, fo) == LBool::UNSAT);
+        CHECK(fo.stats().arith_simplifications > 0);
+    }
+    {
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFLIA)
+            (declare-const a Int)
+            (declare-fun P (Int) Bool)
+            (assert (forall ((x Int)) (P x)))
+            (assert (< (+ a 3) (+ a 1)))
+        )", fo::FoConfig{}, fo) == LBool::UNSAT);
+        CHECK(fo.stats().arith_simplifications > 0);
+    }
+
+    // 2. Non-ground additive cancellation across `=` (`g(x) + 5 = h(x) + 5` -> `g(x) = h(x)`)
+    {
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFLIA)
+            (declare-fun g (Int) Int)
+            (declare-fun h (Int) Int)
+            (declare-const a Int)
+            (assert (forall ((x Int)) (= (+ (g x) 5) (+ (h x) 5))))
+            (assert (not (= (g a) (h a))))
+        )", fo::FoConfig{}, fo) == LBool::UNSAT);
+        CHECK(fo.stats().arith_simplifications > 0);
+    }
+
+    // 3. Non-ground additive cancellation across `<` (`x + f(x) < x + g(x)` -> `f(x) < g(x)`)
+    {
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFLIA)
+            (declare-fun f (Int) Int)
+            (declare-fun g (Int) Int)
+            (declare-const a Int)
+            (assert (forall ((x Int)) (< (+ x (f x)) (+ x (g x)))))
+            (assert (>= (f a) (g a)))
+        )", fo::FoConfig{}, fo) == LBool::UNSAT);
+        CHECK(fo.stats().arith_simplifications > 0);
+    }
+
+    // 4. Unary/binary minus normalization + constant folding (`x - x = 0`, `3 * 4 - 2 = 10`)
+    {
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFLIA)
+            (declare-fun f (Int) Int)
+            (declare-const a Int)
+            (assert (forall ((x Int)) (= (f (- (+ x 10) x)) (- (* 3 4) 2))))
+            (assert (not (= (f 10) 10)))
+        )", fo::FoConfig{}, fo) == LBool::UNSAT);
+    }
+
+    // 5. Real constant folding & division (`(/ 6.0 2.0) = 3.0`, `0.5 + 0.5 = 1.0`) + div-by-0 soundness
+    {
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFLRA)
+            (declare-fun f (Real) Real)
+            (assert (forall ((x Real)) (= (f (+ x 0.5 0.5)) (/ 6.0 2.0))))
+            (assert (not (= (f (+ 2.0 1.0)) 3.0)))
+        )", fo::FoConfig{}, fo) == LBool::UNSAT);
+    }
+    {
+        // Division by 0 in Real is uninterpreted/total, so `(/ 6.0 0.0) = 5.0` is SAT!
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFLRA)
+            (declare-fun P (Real) Bool)
+            (assert (forall ((x Real)) (P x)))
+            (assert (= (/ 6.0 0.0) 5.0))
+        )", fo::FoConfig{}, fo, nullptr, nullptr, 300) == LBool::UNKNOWN);
+    }
+
+    // 6. Int GCD divisibility (`2*x = 3` UNSAT, `2*x != 3` SAT tautology) & Int GCD `<` floor reduction
+    {
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFLIA)
+            (declare-const a Int)
+            (declare-fun P (Int) Bool)
+            (assert (forall ((x Int)) (P x)))
+            (assert (= (* 2 a) 3))
+        )", fo::FoConfig{}, fo) == LBool::UNSAT);
+    }
+    {
+        // `∀x. 2*x != 3` is a tautology over Int -> SAT!
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFLIA)
+            (assert (forall ((x Int)) (not (= (* 2 x) 3))))
+        )", fo::FoConfig{}, fo, nullptr, nullptr, 300) == LBool::UNKNOWN);
+    }
+    {
+        // Exact Int floor reduction: `2*x + 1 < 0  <=>  x < 0`!
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFLIA)
+            (declare-fun P (Int) Bool)
+            (declare-const a Int)
+            (assert (forall ((x Int)) (=> (< (+ (* 2 x) 1) 0) (P x))))
+            (assert (< a 0))
+            (assert (not (P a)))
+        )", fo::FoConfig{}, fo) == LBool::UNSAT);
+    }
+    {
+        // SAT check: `3 < 5` and `t = t` are tautologies, NEVER UNSAT!
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFLIA)
+            (declare-const a Int)
+            (assert (< 3 5))
+            (assert (= (+ a 1) (+ 1 a)))
+        )", fo::FoConfig{}, fo, nullptr, nullptr, 300) == LBool::UNKNOWN);
+    }
+
+    std::cout << "[PASS] test_fo_arith_folding_and_cancellation\n";
+    ++g_passed;
+}
+
+static void test_fo_gve_int_real_occurs_and_soundness() {
+    // 1. Int GVE with unit coeff (+1): `X + a != b ∨ P(X)` -> `P(b - a)`
+    {
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFLIA)
+            (declare-fun P (Int) Bool)
+            (declare-const a Int)
+            (declare-const b Int)
+            (assert (forall ((x Int)) (=> (= (+ x a) b) (P x))))
+            (assert (not (P (- b a))))
+        )", fo::FoConfig{}, fo) == LBool::UNSAT);
+        CHECK(fo.stats().gve_eliminations > 0);
+    }
+
+    // 2. Int GVE with negative unit coeff (-1): `a - X != b ∨ P(X)` -> `P(a - b)`
+    {
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFLIA)
+            (declare-fun P (Int) Bool)
+            (declare-const a Int)
+            (declare-const b Int)
+            (assert (forall ((x Int)) (=> (= (- a x) b) (P x))))
+            (assert (not (P (- a b))))
+        )", fo::FoConfig{}, fo) == LBool::UNSAT);
+        CHECK(fo.stats().gve_eliminations > 0);
+    }
+
+    // 3. Multi-variable Int GVE chain: `x + y = 10 ∧ y + 2 = a => P(x)` + `¬P(12 - a)`
+    {
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFLIA)
+            (declare-fun P (Int) Bool)
+            (declare-const a Int)
+            (assert (forall ((x Int) (y Int))
+                (=> (and (= (+ x y) 10) (= (+ y 2) a)) (P x))))
+            (assert (not (P (- 12 a))))
+        )", fo::FoConfig{}, fo) == LBool::UNSAT);
+        CHECK(fo.stats().gve_eliminations > 0);
+    }
+
+    // 4. CRITICAL SOUNDNESS: Int NON-unit coeff (`|c| = 2 != 1`) MUST NOT unsoundly eliminate!
+    //    `a = 1`, `∀x. (2*x = a) => P(x)`, `∀x. ¬P(x)` is SATISFIABLE over Int!
+    {
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFLIA)
+            (declare-fun P (Int) Bool)
+            (declare-const a Int)
+            (assert (= a 1))
+            (assert (forall ((x Int)) (=> (= (* 2 x) a) (P x))))
+            (assert (forall ((x Int)) (not (P x))))
+        )", fo::FoConfig{}, fo, nullptr, nullptr, 400) == LBool::UNKNOWN);
+    }
+    {
+        // `∀x. 2*x + a != b` with `a = 0, b = 1` is SATISFIABLE over Int!
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFLIA)
+            (declare-const a Int)
+            (declare-const b Int)
+            (assert (= a 0))
+            (assert (= b 1))
+            (assert (forall ((x Int)) (not (= (+ (* 2 x) a) b))))
+        )", fo::FoConfig{}, fo, nullptr, nullptr, 400) == LBool::UNKNOWN);
+    }
+    {
+        // `∀x, y. 2*x + 4*y != 1` is SATISFIABLE over Int (even != odd)!
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFLIA)
+            (assert (forall ((x Int) (y Int)) (not (= (+ (* 2 x) (* 4 y)) 1))))
+        )", fo::FoConfig{}, fo, nullptr, nullptr, 400) == LBool::UNKNOWN);
+    }
+
+    // 5. Real GVE with arbitrary nonzero rational coefficient `c = 2.0`:
+    {
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFLRA)
+            (declare-fun P (Real) Bool)
+            (declare-const a Real)
+            (assert (forall ((x Real)) (=> (= (+ (* 2.0 x) a) 5.0) (P x))))
+            (assert (not (P (+ 2.5 (* (- 0.5) a)))))
+        )", fo::FoConfig{}, fo) == LBool::UNSAT);
+        CHECK(fo.stats().gve_eliminations > 0);
+    }
+    {
+        // Real GVE unit refutation `∀x. 3*x + 1 != 7` -> UNSAT (witness x = 2)!
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFLRA)
+            (assert (forall ((x Real)) (not (= (+ (* 3.0 x) 1.0) 7.0))))
+        )", fo::FoConfig{}, fo) == LBool::UNSAT);
+    }
+
+    // 6. Occurs-check guard: `∀x. x + f(x) != 5` is SAT (model: `f(x) = -x`)!
+    //    GVE MUST NOT eliminate `x := 5 - f(x)`!
+    {
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFLIA)
+            (declare-fun f (Int) Int)
+            (assert (forall ((x Int)) (not (= (+ x (f x)) 5))))
+        )", fo::FoConfig{}, fo, nullptr, nullptr, 400) == LBool::UNKNOWN);
+    }
+
+    // 7. UNSAT-core provenance preserved across GVE (noise assertions 0 & 3 excluded!)
+    {
+        helix_test::SilentLogger log;
+        OptionMap opts(log, false);
+        opts.set(":print-success", false);
+        opts.set(":produce-assertions", true);
+        HelixSolver hs(opts);
+        std::ostringstream out;
+        SMTLIB2Parser parser(hs, opts, out);
+        parser.parse_string(R"(
+            (set-logic UFLIA)
+            (declare-fun P (Int) Bool)
+            (declare-fun Noise (Int) Bool)
+            (declare-const a Int)
+            (declare-const b Int)
+            (assert (Noise a))                                    ; 0: noise
+            (assert (forall ((x Int)) (=> (= (+ x a) b) (P x))))  ; 1: needed
+            (assert (not (P (- b a))))                            ; 2: needed
+            (assert (Noise b))                                    ; 3: noise
+        )");
+        auto asserts = hs.get_assertions();
+        fo::FoSolver fo;
+        TimeoutHandler to;
+        to.set_timeout_ms(2000);
+        CHECK(fo.solve(hs.theory(), asserts, false, &to) == LBool::UNSAT);
+        const auto& core = fo.used_assertion_indices();
+        CHECK(std::find(core.begin(), core.end(), 0u) == core.end());
+        CHECK(std::find(core.begin(), core.end(), 3u) == core.end());
+        CHECK(std::find(core.begin(), core.end(), 1u) != core.end());
+        CHECK(std::find(core.begin(), core.end(), 2u) != core.end());
+    }
+
+    std::cout << "[PASS] test_fo_gve_int_real_occurs_and_soundness\n";
+    ++g_passed;
+}
+
+static void test_fo_subterm_abstraction_mixed_uflia() {
+    // 1. Mixed UFLIA: `∀x. f(x + 1) = g(x)`, `g(4) = 10`, `f(5) != 10`
+    {
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFLIA)
+            (declare-fun f (Int) Int)
+            (declare-fun g (Int) Int)
+            (assert (forall ((x Int)) (= (f (+ x 1)) (g x))))
+            (assert (= (g 4) 10))
+            (assert (not (= (f 5) 10)))
+        )", fo::FoConfig{}, fo) == LBool::UNSAT);
+    }
+
+    // 1b. Guarded mixed UFLIA with non-eliminable predicate `P`:
+    //     `∀x. P(x) => f(x + 1) = g(x)`, `P(4)`, `P(7)`, `g(4) = 10`, `f(5) != 10`
+    {
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFLIA)
+            (declare-fun f (Int) Int)
+            (declare-fun g (Int) Int)
+            (declare-fun P (Int) Bool)
+            (assert (forall ((x Int)) (=> (P x) (= (f (+ x 1)) (g x)))))
+            (assert (forall ((x Int)) (=> (P x) (P (+ x 1)))))
+            (assert (P 4))
+            (assert (= (g 4) 10))
+            (assert (not (= (f 5) 10)))
+        )", fo::FoConfig{}, fo) == LBool::UNSAT);
+        CHECK(fo.stats().subterm_abstractions > 0);
+    }
+
+    // 1c. Two-sided arithmetic arguments `∀x. f(x + 1) = g(x + 2)`, `g(6) = 10`, `f(5) != 10`
+    {
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFLIA)
+            (declare-fun f (Int) Int)
+            (declare-fun g (Int) Int)
+            (assert (forall ((x Int)) (= (f (+ x 1)) (g (+ x 2)))))
+            (assert (= (g 6) 10))
+            (assert (not (= (f 5) 10)))
+        )", fo::FoConfig{}, fo) == LBool::UNSAT);
+        CHECK(fo.stats().subterm_abstractions >= 2);
+    }
+
+    // 2. Mixed UFLIA with scaled argument `∀x. f(2*x + 1) = g(x) + 1`, `g(4) = 9`, `f(9) != 10`
+    {
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFLIA)
+            (declare-fun f (Int) Int)
+            (declare-fun g (Int) Int)
+            (assert (forall ((x Int)) (= (f (+ (* 2 x) 1)) (+ (g x) 1))))
+            (assert (= (g 4) 9))
+            (assert (not (= (f 9) 10)))
+        )", fo::FoConfig{}, fo) == LBool::UNSAT);
+        CHECK(fo.stats().subterm_abstractions > 0);
+    }
+
+    // 3. Mixed UFLIA predicate abstraction: `∀x. P(x + 1)` + `¬P(5)`
+    {
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFLIA)
+            (declare-fun P (Int) Bool)
+            (assert (forall ((x Int)) (P (+ x 1))))
+            (assert (not (P 5)))
+        )", fo::FoConfig{}, fo) == LBool::UNSAT);
+        CHECK(fo.stats().subterm_abstractions > 0);
+    }
+
+    // 4. SAT soundness under Subterm Abstraction (MUST NOT return UNSAT!)
+    {
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFLIA)
+            (declare-fun f (Int) Int)
+            (declare-fun g (Int) Int)
+            (assert (forall ((x Int)) (= (f (+ x 1)) (g x))))
+            (assert (= (g 4) 10))
+            (assert (not (= (f 6) 10)))
+        )", fo::FoConfig{}, fo, nullptr, nullptr, 400) == LBool::UNKNOWN);
+    }
+    {
+        // `f(2*x + 1) = g(x)`, `g(4) = 10`, `f(8) != 10`: 8 is even -> SAT!
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFLIA)
+            (declare-fun f (Int) Int)
+            (declare-fun g (Int) Int)
+            (assert (forall ((x Int)) (= (f (+ (* 2 x) 1)) (g x))))
+            (assert (= (g 4) 10))
+            (assert (not (= (f 8) 10)))
+        )", fo::FoConfig{}, fo, nullptr, nullptr, 400) == LBool::UNKNOWN);
+    }
+
+    // 5. Pure UF pays zero subterm abstractions!
+    {
+        fo::FoSolver fo;
+        CHECK(solve_fo_direct(R"(
+            (set-logic UF)
+            (declare-sort U 0)
+            (declare-fun f (U) U)
+            (declare-const a U)
+            (assert (forall ((x U)) (= (f x) x)))
+            (assert (not (= (f a) a)))
+        )", fo::FoConfig{}, fo) == LBool::UNSAT);
+        CHECK(fo.stats().subterm_abstractions == 0);
+    }
+
+    std::cout << "[PASS] test_fo_subterm_abstraction_mixed_uflia\n";
+    ++g_passed;
+}
+
+static void test_fo_inproc_induction_hidden_goal_core_and_soundness() {
+    // 1. Hidden ADT inductive goal derived mid-saturation via demodulation/resolution,
+    //    with UNSAT core check (noise assertions 0 and 6 excluded, core independently UNSAT!).
+    {
+        helix_test::SilentLogger log;
+        OptionMap opts(log, false);
+        opts.set(":print-success", false);
+        opts.set(":produce-assertions", true);
+        HelixSolver hs(opts);
+        std::ostringstream out;
+        SMTLIB2Parser parser(hs, opts, out);
+        parser.parse_string(R"(
+            (set-logic UFDT)
+            (declare-sort E 0)
+            (declare-datatype List ((nil) (cons (hd E) (tl List))))
+            (declare-fun app (List List) List)
+            (declare-fun wrap (List) List)
+            (declare-fun Tag (List) Bool)
+            (declare-fun Noise (E) Bool)
+            (declare-const e0 E)
+            (declare-const a List)
+            (declare-const b List)
+            (assert (Noise e0))                                                             ; 0: noise
+            (assert (forall ((y List)) (= (app nil y) y)))                                  ; 1: app base
+            (assert (forall ((h E) (t List) (y List)) (= (app (cons h t) y) (cons h (app t y))))) ; 2: app step
+            (assert (forall ((x List)) (=> (Tag x) (= (wrap x) (app x nil)))))              ; 3: bridge
+            (assert (= a b))                                                                ; 4: eq
+            (assert (Tag a))                                                                ; 5: trigger
+            (assert (forall ((u E)) (=> (Noise u) (Noise e0))))                             ; 6: noise
+            (assert (not (= (wrap b) b)))                                                   ; 7: hidden goal
+        )");
+        auto asserts = hs.get_assertions();
+        fo::FoConfig cfg;
+        cfg.enable_inproc_induct = true;
+        fo::FoSolver fo(cfg);
+        TimeoutHandler to;
+        to.set_timeout_ms(3000);
+        LBool r = fo.solve(hs.theory(), asserts, false, &to);
+        CHECK(r == LBool::UNSAT);
+        CHECK(fo.stats().inproc_induct_triggers > 0);
+        CHECK(fo.stats().inproc_induct_refutations > 0);
+
+        const auto& core = fo.used_assertion_indices();
+        CHECK(!core.empty());
+        // Noise assertions 0 and 6 MUST NOT be in core!
+        CHECK(std::find(core.begin(), core.end(), 0u) == core.end());
+        CHECK(std::find(core.begin(), core.end(), 6u) == core.end());
+        // Independently verify core subset is UNSAT!
+        std::vector<Term*> subset;
+        for (uint32_t idx : core) {
+            CHECK(idx < asserts.size());
+            subset.push_back(asserts[idx]);
+        }
+        fo::FoSolver verify_fo(cfg);
+        TimeoutHandler to2;
+        to2.set_timeout_ms(3000);
+        CHECK(verify_fo.solve(hs.theory(), subset, false, &to2) == LBool::UNSAT);
+    }
+
+    // 2. Hidden Int inductive goal derived mid-saturation (`sum(k) != k` derived from `tag(k) = sum(k)`)
+    {
+        fo::FoConfig cfg;
+        cfg.enable_inproc_induct = true;
+        fo::FoSolver fo(cfg);
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFLIA)
+            (declare-fun sum (Int) Int)
+            (declare-fun tag (Int) Int)
+            (declare-const k Int)
+            (assert (= (sum 0) 0))
+            (assert (forall ((n Int)) (=> (>= n 0) (= (sum (+ n 1)) (+ (sum n) 1)))))
+            (assert (forall ((n Int)) (= (tag n) (sum n))))
+            (assert (>= k 0))
+            (assert (not (= (tag k) k)))
+        )", cfg, fo, nullptr, nullptr, 3000) == LBool::UNSAT);
+        CHECK(fo.stats().inproc_induct_triggers > 0);
+    }
+
+    // 3. Disabling `enable_inproc_induct` guarantees 0 triggers
+    {
+        fo::FoConfig cfg;
+        cfg.enable_inproc_induct = false;
+        fo::FoSolver fo(cfg);
+        LBool r = solve_fo_direct(R"(
+            (set-logic UFDT)
+            (declare-sort E 0)
+            (declare-datatype List ((nil) (cons (hd E) (tl List))))
+            (declare-fun app (List List) List)
+            (declare-const sk List)
+            (assert (forall ((y List)) (= (app nil y) y)))
+            (assert (forall ((h E) (t List) (y List)) (= (app (cons h t) y) (cons h (app t y)))))
+            (assert (not (= (app sk nil) sk)))
+        )", cfg, fo, nullptr, nullptr, 300);
+        CHECK(r == LBool::UNKNOWN);
+        CHECK(fo.stats().inproc_induct_triggers == 0);
+    }
+
+    // 4. SAT soundness: false inductive conjectures MUST NEVER return UNSAT!
+    {
+        fo::FoConfig cfg;
+        cfg.enable_inproc_induct = true;
+        fo::FoSolver fo(cfg);
+        // `app(sk, nil) != cons(e0, sk)` is SAT (actually true for all lists!).
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFDT)
+            (declare-sort E 0)
+            (declare-datatype List ((nil) (cons (hd E) (tl List))))
+            (declare-fun app (List List) List)
+            (declare-const e0 E)
+            (declare-const sk List)
+            (assert (forall ((y List)) (= (app nil y) y)))
+            (assert (forall ((h E) (t List) (y List)) (= (app (cons h t) y) (cons h (app t y)))))
+            (assert (not (= (app sk nil) (cons e0 sk))))
+        )", cfg, fo, nullptr, nullptr, 600) == LBool::UNKNOWN);
+    }
+    {
+        fo::FoConfig cfg;
+        cfg.enable_inproc_induct = true;
+        fo::FoSolver fo(cfg);
+        // `not (sum(k) = k + 1)` with `sum(0)=0, sum(n+1)=sum(n)+1, k >= 0` is SAT!
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFLIA)
+            (declare-fun sum (Int) Int)
+            (declare-const k Int)
+            (assert (= (sum 0) 0))
+            (assert (forall ((n Int)) (=> (>= n 0) (= (sum (+ n 1)) (+ (sum n) 1)))))
+            (assert (>= k 0))
+            (assert (not (= (sum k) (+ k 1))))
+        )", cfg, fo, nullptr, nullptr, 600) == LBool::UNKNOWN);
+    }
+
+    std::cout << "[PASS] test_fo_inproc_induction_hidden_goal_core_and_soundness\n";
+    ++g_passed;
+}
+
+static void validate_tstp_proof_dag(const std::string& tstp) {
+    CHECK(!tstp.empty());
+    // 1. Verify 100% syntactic validity through Helix's own TptpParser!
+    {
+        tptp::TptpParser parser;
+        tptp::TptpProblem parsed = parser.parse_string(tstp, "tstp_proof");
+        CHECK(parsed.items.size() >= 2);
+    }
+    std::istringstream iss(tstp);
+    std::string line;
+    std::set<std::string> defined_ids;
+    std::string last_cnf_line;
+    size_t cnf_count = 0;
+    size_t axiom_count = 0;
+
+    std::regex cnf_re(R"(^cnf\((c\d+),\s*(axiom|plain),\s*(.*)\)\.$)");
+    std::regex inf_re(R"(inference\([a-z][a-z0-9_]*,\s*\[status\(thm\)\],\s*\[([^\]]*)\]\))");
+    std::regex parent_re(R"(\bc\d+\b)");
+
+    while (std::getline(iss, line)) {
+        if (line.empty() || line[0] == '%') continue;
+        std::smatch m;
+        CHECK(std::regex_match(line, m, cnf_re));
+        std::string id = m[1].str();
+        std::string role = m[2].str();
+        std::string rest = m[3].str();
+        CHECK(defined_ids.find(id) == defined_ids.end()); // Unique ID
+        if (role == "axiom") {
+            ++axiom_count;
+        } else {
+            // Plain derived step must carry `inference(...)` with all parent IDs defined BEFORE use!
+            std::smatch im;
+            CHECK(std::regex_search(rest, im, inf_re));
+            std::string plist = im[1].str();
+            auto pbegin = std::sregex_iterator(plist.begin(), plist.end(), parent_re);
+            auto pend = std::sregex_iterator();
+            for (auto it = pbegin; it != pend; ++it) {
+                std::string pid = it->str();
+                CHECK(defined_ids.count(pid) == 1); // Defined strictly earlier!
+            }
+        }
+        defined_ids.insert(id);
+        last_cnf_line = line;
+        ++cnf_count;
+    }
+    CHECK(cnf_count >= 2);
+    CHECK(axiom_count >= 1);
+    CHECK(last_cnf_line.find("$false") != std::string::npos);
+    CHECK(last_cnf_line.find("inference(") != std::string::npos);
+}
+
+static void test_fo_tstp_proof_trace_validation() {
+    // 1. Default OFF: `enable_proof_trace == false` -> `has_proof_trace() == false`!
+    {
+        fo::FoConfig default_cfg;
+        CHECK(!default_cfg.enable_proof_trace);
+        fo::FoSolver fo(default_cfg);
+        CHECK(solve_fo_direct(R"(
+            (set-logic UF)
+            (declare-sort U 0)
+            (declare-fun P (U) Bool)
+            (declare-fun Q (U) Bool)
+            (declare-const a U)
+            (assert (forall ((x U)) (=> (P x) (Q x))))
+            (assert (P a))
+            (assert (not (Q a)))
+        )", default_cfg, fo) == LBool::UNSAT);
+        CHECK(!fo.has_proof_trace());
+        CHECK(fo.format_tstp_proof("default_off").empty());
+    }
+
+    fo::FoConfig pcfg;
+    pcfg.enable_proof_trace = true;
+
+    // 2. Superposition / Demodulation TSTP proof (involutive group!)
+    {
+        fo::FoSolver fo(pcfg);
+        CHECK(solve_fo_direct(R"(
+            (set-logic UF)
+            (declare-sort G 0)
+            (declare-fun mul (G G) G)
+            (declare-const e G)
+            (declare-const a G)
+            (declare-const b G)
+            (assert (forall ((x G)) (= (mul e x) x)))
+            (assert (forall ((x G)) (= (mul x e) x)))
+            (assert (forall ((x G) (y G) (z G)) (= (mul (mul x y) z) (mul x (mul y z)))))
+            (assert (forall ((x G)) (= (mul x x) e)))
+            (assert (not (= (mul a b) (mul b a))))
+        )", pcfg, fo) == LBool::UNSAT);
+        CHECK(fo.has_proof_trace());
+        std::string tstp = fo.format_tstp_proof("involutive_group");
+        validate_tstp_proof_dag(tstp);
+        CHECK(tstp.find("involutive_group") != std::string::npos);
+    }
+
+    // 3. AVATAR splitting & refutation TSTP proof
+    {
+        fo::FoSolver fo(pcfg);
+        CHECK(solve_fo_direct(R"(
+            (set-logic UF)
+            (declare-sort U 0)
+            (declare-fun P (U) Bool)
+            (declare-fun Q (U) Bool)
+            (declare-fun R (U) Bool)
+            (declare-fun S (U) Bool)
+            (declare-const a U)
+            (declare-const b U)
+            (assert (or (forall ((x U)) (P x)) (forall ((y U)) (Q y))))
+            (assert (forall ((x U)) (=> (P x) (R x))))
+            (assert (forall ((y U)) (=> (Q y) (S y))))
+            (assert (not (R a)))
+            (assert (not (S b)))
+        )", pcfg, fo) == LBool::UNSAT);
+        CHECK(fo.has_proof_trace());
+        validate_tstp_proof_dag(fo.format_tstp_proof("avatar_split_test"));
+    }
+
+    // 4. Ground Congruence Closure TSTP proof
+    {
+        fo::FoSolver fo(pcfg);
+        CHECK(solve_fo_direct(R"(
+            (set-logic UF)
+            (declare-sort U 0)
+            (declare-fun f (U U) U)
+            (declare-fun P (U) Bool)
+            (declare-const a U) (declare-const b U) (declare-const c U)
+            (declare-const d U) (declare-const e U)
+            (assert (= a b))
+            (assert (= b c))
+            (assert (= (f a d) e))
+            (assert (P (f c d)))
+            (assert (not (P e)))
+        )", pcfg, fo) == LBool::UNSAT);
+        CHECK(fo.has_proof_trace());
+        validate_tstp_proof_dag(fo.format_tstp_proof("ground_cc_test"));
+    }
+
+    // 5. Mixed UFLIA (Subterm Abstraction + Arith + GVE) TSTP proof
+    {
+        fo::FoSolver fo(pcfg);
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFLIA)
+            (declare-fun f (Int) Int)
+            (declare-fun g (Int) Int)
+            (assert (forall ((x Int)) (= (f (+ x 1)) (g x))))
+            (assert (= (g 4) 10))
+            (assert (not (= (f 5) 10)))
+        )", pcfg, fo) == LBool::UNSAT);
+        CHECK(fo.has_proof_trace());
+        std::string tstp = fo.format_tstp_proof("uflia_abs_gve");
+        validate_tstp_proof_dag(tstp);
+    }
+
+    // 6. In-processing induction TSTP proof
+    {
+        fo::FoSolver fo(pcfg);
+        CHECK(solve_fo_direct(R"(
+            (set-logic UFDT)
+            (declare-sort E 0)
+            (declare-datatype List ((nil) (cons (hd E) (tl List))))
+            (declare-fun app (List List) List)
+            (declare-fun wrap (List) List)
+            (declare-const b List)
+            (assert (forall ((y List)) (= (app nil y) y)))
+            (assert (forall ((h E) (t List) (y List)) (= (app (cons h t) y) (cons h (app t y)))))
+            (assert (forall ((x List)) (= (wrap x) (app x nil))))
+            (assert (not (= (wrap b) b)))
+        )", pcfg, fo, nullptr, nullptr, 3000) == LBool::UNSAT);
+        CHECK(fo.has_proof_trace());
+        std::string tstp = fo.format_tstp_proof("inproc_induct_test");
+        validate_tstp_proof_dag(tstp);
+        CHECK(tstp.find("inproc_induction") != std::string::npos);
+
+        // 7. Re-solving a SAT formula clears previous proof trace!
+        CHECK(solve_fo_direct(R"(
+            (set-logic UF)
+            (declare-sort U 0)
+            (declare-fun P (U) Bool)
+            (declare-const a U)
+            (assert (P a))
+        )", pcfg, fo, nullptr, nullptr, 200) == LBool::UNKNOWN);
+        CHECK(!fo.has_proof_trace());
+        CHECK(fo.format_tstp_proof().empty());
+    }
+
+    std::cout << "[PASS] test_fo_tstp_proof_trace_validation\n";
+    ++g_passed;
+}
+
 int run_fo_tests() {
     g_passed = 0;
     test_fo_kbo_and_unification();
@@ -1139,6 +1882,11 @@ int run_fo_tests() {
     test_fo_curried_app_and_extensionality();
     test_fo_unsat_core_indices();
     test_fo_conjecture_otter_strategy_slice();
+    test_fo_arith_folding_and_cancellation();
+    test_fo_gve_int_real_occurs_and_soundness();
+    test_fo_subterm_abstraction_mixed_uflia();
+    test_fo_inproc_induction_hidden_goal_core_and_soundness();
+    test_fo_tstp_proof_trace_validation();
     test_fo_sat_formulas_never_unsat();
     std::cout << "All " << g_passed << " fo unit tests passed!\n";
     return 0;

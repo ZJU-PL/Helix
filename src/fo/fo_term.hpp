@@ -57,6 +57,7 @@ struct FoSymInfo {
 struct FoTheoryContext {
     Theory* src_theory = nullptr;
     bool has_theory = false;
+    bool has_inductive_sort = false;
     FoSortId bool_proxy_sort = 0xFFFFu;
     FoSymId bool_true_sym = 0xFFFFFFFFu;
     FoSymId bool_false_sym = 0xFFFFFFFFu;
@@ -198,6 +199,7 @@ public:
     uint32_t num_syms() const noexcept { return static_cast<uint32_t>(syms_.size()); }
     uint32_t num_sorts() const noexcept { return static_cast<uint32_t>(sort_names_.size()); }
     uint32_t num_nodes() const noexcept { return static_cast<uint32_t>(nodes_.size()); }
+    const std::string& sort_name(FoSortId s) const noexcept { return sort_names_[s]; }
 
     // Detect dominant curried application symbols (e.g. `app(f, x)` / `hAPP(f, x)` / scrambled binary apps).
     void detect_curried_apps();

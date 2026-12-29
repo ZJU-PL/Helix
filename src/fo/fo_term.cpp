@@ -181,7 +181,8 @@ void FoTermArena::assign_kbo_precedences(PrecOrder mode) {
         });
     }
     for (uint32_t i = 0; i < order.size(); ++i) {
-        syms_[order[i]].precedence = i + 1;
+        // Offset by 16 so dynamically synthesized arithmetic constants (prec = 1) stay lowest.
+        syms_[order[i]].precedence = i + 16u;
     }
 }
 

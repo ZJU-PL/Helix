@@ -62,7 +62,9 @@ struct VecU32Hash {
 
 // Clone all user sorts, datatypes, defined sorts, and uninterpreted function declarations
 // from `src` Theory into a fresh isolated `HelixSolver`.
-void clone_theory_decls(const Theory& src, HelixSolver& dst) {
+} // namespace
+
+void clone_theory_decls_for_fo(const Theory& src, HelixSolver& dst) {
     const std::string logic_name = src.has_logic() ? src.logic().name() : std::string("ALL");
     dst.set_logic(logic_name);
 
@@ -136,6 +138,7 @@ void clone_theory_decls(const Theory& src, HelixSolver& dst) {
     }
 }
 
+namespace {
 } // namespace
 
 // Isolated lightweight HelixSolver oracle for AVATAR-modulo-Helix ground theory checks.
@@ -196,7 +199,7 @@ struct FoAvatar::TheoryOracle {
             opts_->set(smtlib::TIMEOUT, int64_t{40});
 
             worker_ = std::make_unique<HelixSolver>(*opts_);
-            clone_theory_decls(*tctx_->src_theory, *worker_);
+            clone_theory_decls_for_fo(*tctx_->src_theory, *worker_);
             initialized_ = true;
             return true;
         } catch (const std::exception&) {
@@ -520,18 +523,67 @@ bool FoAvatar::lit_is_theory_relevant(const FoTermArena& arena, const FoLit& lit
            (lit.is_eq && term_has_th(term_has_th, lit.rhs));
 }
 
-void FoAvatar::add_sat_clause(std::vector<int32_t> lits, const std::vector<uint32_t>& origins) {
+void FoAvatar::add_sat_clause(std::vector<int32_t> lits,
+                              const std::vector<uint32_t>& origins,
+                              uint32_t proof_id,
+                              bool is_theory_conflict) {
+    if (proof_id != 0) has_proof_ids_ = true;
     for (int32_t l : lits) sat_.add(l);
     sat_.add(0);
-    sat_clauses_.push_back(SatClauseRec{std::move(lits), origins});
+    sat_clauses_.push_back(SatClauseRec{std::move(lits), origins, proof_id, is_theory_conflict});
 }
 
-std::vector<uint32_t> FoAvatar::extract_sat_unsat_origins() const {
+std::vector<uint32_t> FoAvatar::extract_sat_unsat_origins(std::vector<uint32_t>* out_proof_ids,
+                                                          bool* out_theory_involved) const {
+    if (out_proof_ids) out_proof_ids->clear();
+    if (out_theory_involved) *out_theory_involved = false;
     if (sat_clauses_.empty()) return {};
 
     CadicalSolver core_sat;
     const int32_t nvars = sat_.num_vars();
     for (int32_t i = 0; i < nvars; ++i) core_sat.new_var();
+
+    if (has_proof_ids_ && out_proof_ids) {
+        std::vector<std::pair<int32_t, size_t>> clause_sels;
+        clause_sels.reserve(sat_clauses_.size());
+        for (size_t idx = 0; idx < sat_clauses_.size(); ++idx) {
+            const SatClauseRec& rec = sat_clauses_[idx];
+            if (rec.origins.empty() && rec.proof_id == 0 && !rec.is_theory_conflict) {
+                for (int32_t l : rec.lits) core_sat.add(l);
+                core_sat.add(0);
+            } else {
+                int32_t sel = core_sat.new_var();
+                clause_sels.emplace_back(sel, idx);
+                for (int32_t l : rec.lits) core_sat.add(l);
+                core_sat.add(-sel);
+                core_sat.add(0);
+            }
+        }
+        if (clause_sels.empty()) return {};
+        for (const auto& [sel, _] : clause_sels) core_sat.assume(sel);
+        core_sat.set_conflict_limit(50000);
+        int res = core_sat.solve();
+
+        std::vector<uint32_t> used;
+        auto collect_rec = [&](const SatClauseRec& rec) {
+            used.insert(used.end(), rec.origins.begin(), rec.origins.end());
+            if (rec.proof_id != 0) out_proof_ids->push_back(rec.proof_id);
+            if (rec.is_theory_conflict && out_theory_involved) *out_theory_involved = true;
+        };
+        if (res == 20) {
+            for (const auto& [sel, idx] : clause_sels) {
+                if (core_sat.failed(sel)) collect_rec(sat_clauses_[idx]);
+            }
+        } else {
+            for (const auto& [_, idx] : clause_sels) collect_rec(sat_clauses_[idx]);
+        }
+        std::sort(used.begin(), used.end());
+        used.erase(std::unique(used.begin(), used.end()), used.end());
+        std::sort(out_proof_ids->begin(), out_proof_ids->end());
+        out_proof_ids->erase(std::unique(out_proof_ids->begin(), out_proof_ids->end()),
+                             out_proof_ids->end());
+        return used;
+    }
 
     std::unordered_map<std::vector<uint32_t>, int32_t, VecU32Hash> orig_to_sel;
     std::vector<std::pair<int32_t, const std::vector<uint32_t>*>> selectors;
@@ -640,7 +692,8 @@ uint32_t FoAvatar::intern_component(FoTermArena& arena, std::vector<FoLit> comp)
             // If an unconditional unit ground fact for this exact atom was already derived,
             // assert it at SAT decision level 0 immediately!
             if (auto fit = unit_ground_facts_.find(key); fit != unit_ground_facts_.end()) {
-                add_sat_clause({fit->second.sign > 0 ? svar : -svar}, fit->second.origins);
+                add_sat_clause({fit->second.sign > 0 ? svar : -svar},
+                               fit->second.origins, fit->second.proof_id);
             }
         } else if (comp.size() >= 2) {
             sat_.set_phase(-svar);
@@ -661,7 +714,7 @@ bool FoAvatar::sync_sat_model(SplitOutcome& out) {
         int res = sat_.solve();
         if (res == 20) {
             out.sat_unsat = true;
-            out.unsat_origins = extract_sat_unsat_origins();
+            out.unsat_origins = extract_sat_unsat_origins(&out.unsat_proof_ids, &out.theory_involved);
             return false;
         }
         if (res != 10) {
@@ -690,7 +743,7 @@ bool FoAvatar::sync_sat_model(SplitOutcome& out) {
                     cl.reserve(conflict.size());
                     for (int32_t sl : conflict) cl.push_back(-sl);
                     // Background theory conflict is valid with zero user assertion origins.
-                    add_sat_clause(std::move(cl), {});
+                    add_sat_clause(std::move(cl), {}, 0u, /*is_theory_conflict=*/true);
                     continue;
                 }
             }
@@ -738,7 +791,8 @@ FoAvatar::SplitOutcome FoAvatar::check_theory_model() {
 FoAvatar::SplitOutcome FoAvatar::try_split(FoTermArena& arena,
                                            const std::vector<FoLit>& lits,
                                            const std::vector<uint32_t>& parent_splits,
-                                           const std::vector<uint32_t>& clause_origins) {
+                                           const std::vector<uint32_t>& clause_origins,
+                                           uint32_t clause_proof_id) {
     SplitOutcome out;
     const size_t nl = lits.size();
     if (nl < 2) return out;
@@ -775,7 +829,11 @@ FoAvatar::SplitOutcome FoAvatar::try_split(FoTermArena& arena,
     std::vector<uint32_t> cids;
     cids.reserve(groups.size());
     for (auto& [_, glits] : groups) {
-        cids.push_back(intern_component(arena, std::move(glits)));
+        uint32_t cid = intern_component(arena, std::move(glits));
+        if (clause_proof_id != 0) {
+            comp_intro_proof_id_.emplace(cid, clause_proof_id);
+        }
+        cids.push_back(cid);
     }
 
     // Check if the SAT clause is already satisfied in the current SAT model (avoid unnecessary solve!).
@@ -797,7 +855,7 @@ FoAvatar::SplitOutcome FoAvatar::try_split(FoTermArena& arena,
     sat_cl.reserve(parent_splits.size() + cids.size());
     for (uint32_t a : parent_splits) sat_cl.push_back(-comp_to_sat_lit(a));
     for (uint32_t cid : cids) sat_cl.push_back(comp_to_sat_lit(cid));
-    add_sat_clause(std::move(sat_cl), clause_origins);
+    add_sat_clause(std::move(sat_cl), clause_origins, clause_proof_id);
 
     // Check if any newly interned component has unset var_val_ or clause isn't satisfied yet.
     bool any_unset = false;
@@ -828,7 +886,8 @@ FoAvatar::SplitOutcome FoAvatar::propagate_unit_ground(FoTermArena& arena,
                                                        const FoLit& lit,
                                                        const std::vector<uint32_t>& parent_splits,
                                                        const std::vector<uint32_t>& clause_origins,
-                                                       bool intern_if_theory) {
+                                                       bool intern_if_theory,
+                                                       uint32_t clause_proof_id) {
     SplitOutcome out;
     if (!arena.is_ground(lit.lhs) || (lit.is_eq && !arena.is_ground(lit.rhs))) {
         return out;
@@ -840,16 +899,20 @@ FoAvatar::SplitOutcome FoAvatar::propagate_unit_ground(FoTermArena& arena,
     std::string key = "G:" + canonical_lits_key(pos_vec);
     if (parent_splits.empty()) {
         int8_t pol_sign = lit.positive ? 1 : -1;
-        auto [fit, inserted] = unit_ground_facts_.emplace(key, UnitFactRec{pol_sign, clause_origins});
+        auto [fit, inserted] = unit_ground_facts_.emplace(
+            key, UnitFactRec{pol_sign, clause_origins, clause_proof_id});
         if (!inserted) {
             if (fit->second.sign != pol_sign) {
                 // Direct ground unit contradiction `A` and `¬A`!
                 out.sat_unsat = true;
                 out.unsat_origins = merge_origins(fit->second.origins, clause_origins);
+                if (fit->second.proof_id != 0) out.unsat_proof_ids.push_back(fit->second.proof_id);
+                if (clause_proof_id != 0) out.unsat_proof_ids.push_back(clause_proof_id);
                 return out;
             }
             if (clause_origins.size() < fit->second.origins.size()) {
                 fit->second.origins = clause_origins;
+                if (clause_proof_id != 0) fit->second.proof_id = clause_proof_id;
             }
         }
     }
@@ -897,7 +960,7 @@ FoAvatar::SplitOutcome FoAvatar::propagate_unit_ground(FoTermArena& arena,
     sat_cl.reserve(parent_splits.size() + 1);
     for (uint32_t a : parent_splits) sat_cl.push_back(-comp_to_sat_lit(a));
     sat_cl.push_back(comp_to_sat_lit(unit_cid));
-    add_sat_clause(std::move(sat_cl), clause_origins);
+    add_sat_clause(std::move(sat_cl), clause_origins, clause_proof_id);
 
     if (!already_sat && !(defer_theory_check_ && newly_interned_for_theory && known_comps_.empty())) {
         if (!newly_interned_for_theory) ++num_sat_conflicts_;
@@ -907,18 +970,20 @@ FoAvatar::SplitOutcome FoAvatar::propagate_unit_ground(FoTermArena& arena,
 }
 
 FoAvatar::SplitOutcome FoAvatar::handle_empty_clause(const std::vector<uint32_t>& splits,
-                                                     const std::vector<uint32_t>& clause_origins) {
+                                                     const std::vector<uint32_t>& clause_origins,
+                                                     uint32_t clause_proof_id) {
     SplitOutcome out;
     if (splits.empty()) {
         out.sat_unsat = true;
         out.unsat_origins = clause_origins;
+        if (clause_proof_id != 0) out.unsat_proof_ids.push_back(clause_proof_id);
         return out;
     }
     ++num_sat_conflicts_;
     std::vector<int32_t> sat_cl;
     sat_cl.reserve(splits.size());
     for (uint32_t a : splits) sat_cl.push_back(-comp_to_sat_lit(a));
-    add_sat_clause(std::move(sat_cl), clause_origins);
+    add_sat_clause(std::move(sat_cl), clause_origins, clause_proof_id);
     sync_sat_model(out);
     return out;
 }

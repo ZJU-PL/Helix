@@ -1,6 +1,18 @@
 #include "fo/fo_solver.hpp"
 
+#include "fo/fo_arith.hpp"
 #include "fo/fo_clausifier.hpp"
+#include "fo/fo_proof.hpp"
+#include "induct/induct_solver.hpp"
+#include "induct/induct_term_clone.hpp"
+#include "logic/function_symbol.hpp"
+#include "logic/smtlib_constants.hpp"
+#include "logic/sort.hpp"
+#include "logic/term.hpp"
+#include "logic/term_utils.hpp"
+#include "option/option_map.hpp"
+#include "smtlib2/helix_solver.hpp"
+#include "util/logger.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,6 +25,61 @@
 namespace helix::fo {
 
 namespace {
+
+thread_local bool g_in_inproc_induct = false;
+
+struct InprocInductGuard {
+    bool prev = false;
+    InprocInductGuard() noexcept : prev(g_in_inproc_induct) { g_in_inproc_induct = true; }
+    ~InprocInductGuard() noexcept { g_in_inproc_induct = prev; }
+    InprocInductGuard(const InprocInductGuard&) = delete;
+    InprocInductGuard& operator=(const InprocInductGuard&) = delete;
+};
+
+struct InprocInductState {
+    static constexpr uint32_t kMaxTriggersPerSolve = 3;
+    uint32_t triggers_used = 0;
+    std::unordered_set<uint64_t> tried_hashes;
+};
+
+inline Term* fo_unwrap_annot(Term* t) noexcept {
+    while (t && t->is_annotated()) t = t->as_annot()->subterm();
+    return t;
+}
+
+bool fo_is_inductive_adt_sort(const Sort* s) noexcept {
+    if (!s) return false;
+    const Sort* rs = s->real_sort();
+    if (!rs->is_datatype_sort()) return false;
+    const SortSymbol* sym = rs->symbol();
+    if (!sym) return false;
+    const auto& ctors = sym->dt_constructors();
+    if (ctors.size() < 2) return false;
+    for (const auto& c : ctors) {
+        for (Sort* ss : c.selector_sorts) {
+            if (!ss) continue;
+            Sort* inst = (sym->num_params() > 0) ? ss->map_sort(rs->args())->real_sort()
+                                                 : ss->real_sort();
+            if (inst->equals_sort(rs)) return true;
+            if (inst->is_datatype_sort() && inst->symbol() == sym) return true;
+        }
+    }
+    return false;
+}
+
+bool is_top_negated_universal_or_exists(const Term* t) noexcept {
+    if (!t) return false;
+    t = fo_unwrap_annot(const_cast<Term*>(t));
+    if (t->is_quantified() && t->as_quant()->is_exists()) return true;
+    if (t->is_application()) {
+        const auto* app = t->as_app();
+        if (app->function()->name() == smtlib::NOT && app->num_params() == 1) {
+            Term* inner = fo_unwrap_annot(app->parameters()[0]);
+            if (inner && inner->is_quantified() && inner->as_quant()->is_forall()) return true;
+        }
+    }
+    return false;
+}
 
 constexpr uint32_t kWildArgSig = 0xFFFFFFFFu;
 
@@ -308,11 +375,13 @@ struct GenClause {
     std::vector<FoLit> lits;
     std::vector<uint32_t> splits;
     std::vector<uint32_t> origins;
+    const char* rule_name = nullptr;
+    std::vector<uint32_t> parent_pids;
 };
 
 // Lightweight incremental Proof-Producing Ground Congruence Closure over unconditional
 // (`splits.empty()`) ground unit equalities, disequalities, and predicates
-// (Nieuwenhuis-Oliveras proof-forest style for exact UNSAT-core origins!).
+// (Nieuwenhuis-Oliveras proof-forest style for exact UNSAT-core origins & proof IDs!).
 class FoGroundCC {
 public:
     static constexpr FoTermId kTrueSentinel = 0x7FFFFFFEu;
@@ -322,14 +391,15 @@ public:
     FoGroundCC() {
         ensure_node(kTrueSentinel);
         ensure_node(kFalseSentinel);
-        diseqs_.push_back(DiseqRec{kTrueSentinel, kFalseSentinel, {}});
+        diseqs_.push_back(DiseqRec{kTrueSentinel, kFalseSentinel, {}, kNoProofStep});
     }
 
-    // Feed an unconditional ground unit literal with its assertion origins.
-    // Returns true iff a congruence contradiction is found (and populates `unsat_origins()`).
+    // Feed an unconditional ground unit literal with its assertion origins & optional proof ID.
+    // Returns true iff a congruence contradiction is found (populates `unsat_origins()` / `unsat_proof_ids()`).
     bool assert_unit(const FoTermArena& arena,
                      const FoLit& lit,
-                     const std::vector<uint32_t>& origins) {
+                     const std::vector<uint32_t>& origins,
+                     uint32_t proof_id = kNoProofStep) {
         if (unsat_) return true;
         if (!arena.is_ground(lit.lhs)) return false;
         if (lit.is_eq && !arena.is_ground(lit.rhs)) return false;
@@ -339,19 +409,20 @@ public:
             register_term(arena, lit.lhs);
             register_term(arena, lit.rhs);
             if (lit.positive) {
-                pending_merges_.push_back(MergeReq{lit.lhs, lit.rhs, false, origins});
+                pending_merges_.push_back(MergeReq{lit.lhs, lit.rhs, false, origins, proof_id});
             } else {
-                diseqs_.push_back(DiseqRec{lit.lhs, lit.rhs, origins});
+                diseqs_.push_back(DiseqRec{lit.lhs, lit.rhs, origins, proof_id});
             }
         } else {
             register_term(arena, lit.lhs);
             pending_merges_.push_back(
-                MergeReq{lit.lhs, lit.positive ? kTrueSentinel : kFalseSentinel, false, origins});
+                MergeReq{lit.lhs, lit.positive ? kTrueSentinel : kFalseSentinel, false, origins, proof_id});
         }
         return propagate(arena);
     }
 
     const std::vector<uint32_t>& unsat_origins() const noexcept { return unsat_origins_; }
+    const std::vector<uint32_t>& unsat_proof_ids() const noexcept { return unsat_proof_ids_; }
 
 private:
     struct SigKey {
@@ -377,6 +448,7 @@ private:
         FoTermId v = kNullTerm;
         bool is_cong = false;
         std::vector<uint32_t> origins;
+        uint32_t proof_id = kNoProofStep;
     };
 
     struct ProofEdge {
@@ -384,12 +456,14 @@ private:
         FoTermId b = kNullTerm;
         bool is_cong = false;
         std::vector<uint32_t> origins;
+        uint32_t proof_id = kNoProofStep;
     };
 
     struct DiseqRec {
         FoTermId x = kNullTerm;
         FoTermId y = kNullTerm;
         std::vector<uint32_t> origins;
+        uint32_t proof_id = kNoProofStep;
     };
 
     void ensure_node(FoTermId t) {
@@ -436,7 +510,8 @@ private:
     }
 
     void explain_eq(const FoTermArena& arena, FoTermId x, FoTermId y,
-                    std::vector<uint32_t>& out_origins) const {
+                    std::vector<uint32_t>& out_origins,
+                    std::vector<uint32_t>& out_pids) const {
         std::vector<std::pair<FoTermId, FoTermId>> worklist{{x, y}};
         std::unordered_set<uint64_t> seen_pairs;
 
@@ -480,6 +555,7 @@ private:
                         const ProofEdge& pe = eit->second;
                         if (!pe.is_cong) {
                             out_origins = merge_origins(out_origins, pe.origins);
+                            if (pe.proof_id != kNoProofStep) out_pids.push_back(pe.proof_id);
                         } else if (pe.a != kTrueSentinel && pe.a != kFalseSentinel &&
                                    pe.b != kTrueSentinel && pe.b != kFalseSentinel) {
                             auto args_a = arena.args(pe.a);
@@ -524,7 +600,7 @@ private:
         auto [it, inserted] = sig_table_.emplace(key, t);
         if (!inserted) {
             if (it->second != t) {
-                pending_merges_.push_back(MergeReq{t, it->second, true, {}});
+                pending_merges_.push_back(MergeReq{t, it->second, true, {}, kNoProofStep});
             }
         } else {
             for (FoTermId r : key.reps) {
@@ -550,7 +626,8 @@ private:
             }
             reroot_proof(attach_from);
             proof_parent_[attach_from] = attach_to;
-            proof_edge_[attach_from] = ProofEdge{req.u, req.v, req.is_cong, std::move(req.origins)};
+            proof_edge_[attach_from] = ProofEdge{
+                req.u, req.v, req.is_cong, std::move(req.origins), req.proof_id};
 
             uf_parent_[rv] = ru;
             auto& dst_m = class_members_[ru];
@@ -573,7 +650,7 @@ private:
                     auto [sit, inserted] = sig_table_.emplace(std::move(key), parent);
                     if (!inserted) {
                         if (sit->second != parent) {
-                            pending_merges_.push_back(MergeReq{parent, sit->second, true, {}});
+                            pending_merges_.push_back(MergeReq{parent, sit->second, true, {}, kNoProofStep});
                         }
                     } else {
                         use_list_[ru].push_back(parent);
@@ -586,7 +663,13 @@ private:
             if (find(d.x) == find(d.y)) {
                 unsat_ = true;
                 unsat_origins_ = d.origins;
-                explain_eq(arena, d.x, d.y, unsat_origins_);
+                unsat_proof_ids_.clear();
+                if (d.proof_id != kNoProofStep) unsat_proof_ids_.push_back(d.proof_id);
+                explain_eq(arena, d.x, d.y, unsat_origins_, unsat_proof_ids_);
+                std::sort(unsat_proof_ids_.begin(), unsat_proof_ids_.end());
+                unsat_proof_ids_.erase(
+                    std::unique(unsat_proof_ids_.begin(), unsat_proof_ids_.end()),
+                    unsat_proof_ids_.end());
                 return true;
             }
         }
@@ -602,6 +685,7 @@ private:
     std::vector<MergeReq> pending_merges_;
     std::vector<DiseqRec> diseqs_;
     std::vector<uint32_t> unsat_origins_;
+    std::vector<uint32_t> unsat_proof_ids_;
     bool unsat_ = false;
 };
 
@@ -614,13 +698,15 @@ public:
     static constexpr size_t kMaxGroundVars = 4096;
 
     // Simplify `lits` using unconditional ground clauses accumulated so far.
-    // Merges used ground clause origins into `io_origins` whenever `lits` is strengthened/shrunk.
+    // Merges used ground clause origins (and optional proof IDs) whenever `lits` is shrunk.
     // Returns:
     //   0 = unchanged, 1 = modified (caller handles empty `lits` with `splits`/`origins`),
-    //   2 = subsumed (drop clause), 3 = global SAT UNSAT proved (populates `unsat_origins()`)!
+    //   2 = subsumed (drop clause), 3 = global SAT UNSAT proved (populates `unsat_origins()`).
     int simplify(const FoTermArena& arena,
                  std::vector<FoLit>& lits,
-                 std::vector<uint32_t>& io_origins) {
+                 std::vector<uint32_t>& io_origins,
+                 std::vector<uint32_t>* out_proof_ids = nullptr) {
+        if (out_proof_ids) out_proof_ids->clear();
         if (unsat_) return 3;
         if (clauses_added_ == 0 || lits.empty()) return 0;
 
@@ -660,13 +746,11 @@ public:
             }
             if (core.empty()) {
                 unsat_ = true;
-                unsat_origins_ = extract_entailment_origins({});
+                unsat_origins_ = extract_entailment_origins({}, &unsat_proof_ids_);
                 return 3;
             }
             if (core.size() < lits.size()) {
-                // `stored_clauses_ => core`! Since `core` is derived purely from `stored_clauses_`,
-                // replace `io_origins` with the exact origins justifying `core`!
-                io_origins = extract_entailment_origins(neg_core_slits);
+                io_origins = extract_entailment_origins(neg_core_slits, out_proof_ids);
                 lits = std::move(core);
                 return 1;
             }
@@ -690,7 +774,13 @@ public:
             }
             if (!dropped_slits.empty()) {
                 for (int32_t dsl : dropped_slits) {
-                    io_origins = merge_origins(io_origins, extract_entailment_origins({dsl}));
+                    std::vector<uint32_t> step_pids;
+                    io_origins = merge_origins(
+                        io_origins,
+                        extract_entailment_origins({dsl}, out_proof_ids ? &step_pids : nullptr));
+                    if (out_proof_ids) {
+                        out_proof_ids->insert(out_proof_ids->end(), step_pids.begin(), step_pids.end());
+                    }
                 }
                 std::vector<FoLit> kept;
                 kept.reserve(lits.size());
@@ -705,10 +795,11 @@ public:
     }
 
     // Add an unconditional (`splits.empty()`) 100%-ground clause into `sat_`.
-    // Returns true iff `sat_` proves propositional UNSAT (populates `unsat_origins()`)!
+    // Returns true iff `sat_` proves propositional UNSAT (populates `unsat_origins()` / `unsat_proof_ids()`).
     bool add_ground_clause(const FoTermArena& arena,
                            const std::vector<FoLit>& lits,
-                           const std::vector<uint32_t>& origins) {
+                           const std::vector<uint32_t>& origins,
+                           uint32_t proof_id = kNoProofStep) {
         if (unsat_) return true;
         if (clauses_added_ >= kMaxGroundClauses || lits.empty() || lits.size() > 12) return false;
         for (const FoLit& l : lits) {
@@ -716,6 +807,7 @@ public:
         }
         if (atom_to_var_.size() + lits.size() > kMaxGroundVars) return false;
 
+        if (proof_id != kNoProofStep) has_proof_ids_ = true;
         std::vector<int32_t> slits;
         slits.reserve(lits.size());
         for (const FoLit& l : lits) {
@@ -724,7 +816,7 @@ public:
             sat_.add(sl);
         }
         sat_.add(0);
-        stored_clauses_.push_back(StoredClause{std::move(slits), origins});
+        stored_clauses_.push_back(StoredClause{std::move(slits), origins, proof_id});
         all_origins_ = merge_origins(all_origins_, origins);
         ++clauses_added_;
 
@@ -732,7 +824,7 @@ public:
             sat_.set_conflict_limit(100);
             if (sat_.solve() == 20) {
                 unsat_ = true;
-                unsat_origins_ = extract_entailment_origins({});
+                unsat_origins_ = extract_entailment_origins({}, &unsat_proof_ids_);
                 return true;
             }
         }
@@ -740,6 +832,7 @@ public:
     }
 
     const std::vector<uint32_t>& unsat_origins() const noexcept { return unsat_origins_; }
+    const std::vector<uint32_t>& unsat_proof_ids() const noexcept { return unsat_proof_ids_; }
 
 private:
     struct AtomKey {
@@ -760,6 +853,7 @@ private:
     struct StoredClause {
         std::vector<int32_t> lits;
         std::vector<uint32_t> origins;
+        uint32_t proof_id = kNoProofStep;
     };
 
     int32_t lookup_lit(const FoLit& l) const noexcept {
@@ -790,32 +884,72 @@ private:
 
     void sync_selector_sat() {
         while (sel_synced_ < stored_clauses_.size()) {
-            const StoredClause& sc = stored_clauses_[sel_synced_++];
-            if (sc.origins.empty()) {
-                for (int32_t l : sc.lits) sel_sat_.add(map_to_sel_lit(l));
-                sel_sat_.add(0);
-            } else {
-                auto [it, ins] = orig_to_sel_.emplace(sc.origins, 0);
-                if (ins) {
-                    it->second = sel_sat_.new_var();
-                    sel_list_.emplace_back(it->second, &it->first);
+            const size_t idx = sel_synced_++;
+            const StoredClause& sc = stored_clauses_[idx];
+            if (has_proof_ids_) {
+                if (sc.origins.empty() && sc.proof_id == kNoProofStep) {
+                    for (int32_t l : sc.lits) sel_sat_.add(map_to_sel_lit(l));
+                    sel_sat_.add(0);
+                } else {
+                    int32_t sel = sel_sat_.new_var();
+                    clause_sels_.emplace_back(sel, idx);
+                    for (int32_t l : sc.lits) sel_sat_.add(map_to_sel_lit(l));
+                    sel_sat_.add(-sel);
+                    sel_sat_.add(0);
                 }
-                for (int32_t l : sc.lits) sel_sat_.add(map_to_sel_lit(l));
-                sel_sat_.add(-it->second);
-                sel_sat_.add(0);
+            } else {
+                if (sc.origins.empty()) {
+                    for (int32_t l : sc.lits) sel_sat_.add(map_to_sel_lit(l));
+                    sel_sat_.add(0);
+                } else {
+                    auto [it, ins] = orig_to_sel_.emplace(sc.origins, 0);
+                    if (ins) {
+                        it->second = sel_sat_.new_var();
+                        sel_list_.emplace_back(it->second, &it->first);
+                    }
+                    for (int32_t l : sc.lits) sel_sat_.add(map_to_sel_lit(l));
+                    sel_sat_.add(-it->second);
+                    sel_sat_.add(0);
+                }
             }
         }
     }
 
-    std::vector<uint32_t> extract_entailment_origins(const std::vector<int32_t>& extra_sat_assumps) {
-        if (all_origins_.empty()) return {};
+    std::vector<uint32_t> extract_entailment_origins(const std::vector<int32_t>& extra_sat_assumps,
+                                                     std::vector<uint32_t>* out_pids = nullptr) {
+        if (out_pids) out_pids->clear();
+        if (all_origins_.empty() && !has_proof_ids_) return {};
         sync_selector_sat();
+        if (has_proof_ids_) {
+            for (const auto& [sel, _] : clause_sels_) sel_sat_.assume(sel);
+            for (int32_t l : extra_sat_assumps) sel_sat_.assume(map_to_sel_lit(l));
+            sel_sat_.set_conflict_limit(extra_sat_assumps.empty() ? 50000 : 2000);
+            int res = sel_sat_.solve();
+            std::vector<uint32_t> used;
+            auto collect = [&](const StoredClause& sc) {
+                used.insert(used.end(), sc.origins.begin(), sc.origins.end());
+                if (out_pids && sc.proof_id != kNoProofStep) out_pids->push_back(sc.proof_id);
+            };
+            if (res == 20) {
+                for (const auto& [sel, idx] : clause_sels_) {
+                    if (sel_sat_.failed(sel)) collect(stored_clauses_[idx]);
+                }
+            } else {
+                for (const auto& [_, idx] : clause_sels_) collect(stored_clauses_[idx]);
+            }
+            std::sort(used.begin(), used.end());
+            used.erase(std::unique(used.begin(), used.end()), used.end());
+            if (out_pids) {
+                std::sort(out_pids->begin(), out_pids->end());
+                out_pids->erase(std::unique(out_pids->begin(), out_pids->end()), out_pids->end());
+            }
+            return used;
+        }
         for (const auto& [sel, _] : sel_list_) sel_sat_.assume(sel);
         for (int32_t l : extra_sat_assumps) sel_sat_.assume(map_to_sel_lit(l));
         sel_sat_.set_conflict_limit(extra_sat_assumps.empty() ? 50000 : 2000);
         int res = sel_sat_.solve();
         if (res != 20) {
-            // Conservative sound fail-safe if conflict limit hit.
             return all_origins_;
         }
         std::vector<uint32_t> used;
@@ -834,14 +968,17 @@ private:
     std::vector<StoredClause> stored_clauses_;
     std::vector<uint32_t> all_origins_;
     std::vector<uint32_t> unsat_origins_;
-    // Lazy selector-enabled CaDiCaL for tight origin extraction (never touched unless modified/UNSAT)
+    std::vector<uint32_t> unsat_proof_ids_;
+    // Lazy selector-enabled CaDiCaL for tight origin & proof-ID extraction
     CadicalSolver sel_sat_;
     size_t sel_synced_ = 0;
     std::vector<int32_t> sat_var_to_sel_var_;
     std::unordered_map<std::vector<uint32_t>, int32_t, VecU32Hash> orig_to_sel_;
     std::vector<std::pair<int32_t, const std::vector<uint32_t>*>> sel_list_;
+    std::vector<std::pair<int32_t, size_t>> clause_sels_;
     size_t clauses_added_ = 0;
     bool unsat_ = false;
+    bool has_proof_ids_ = false;
 };
 
 // Discount / Otter-hybrid saturation engine instance (one per saturation pass).
@@ -849,8 +986,16 @@ class SaturationEngine {
 public:
     SaturationEngine(FoTermArena& arena, const FoConfig& cfg, FoStats& stats,
                      const FoTheoryContext* tctx,
+                     FoArithContext* arith_ctx,
+                     std::span<Term* const> orig_assertions,
+                     InprocInductState* induct_state,
+                     FoProofRecorder* proof,
+                     const std::unordered_map<uint32_t, uint32_t>* orig_assert_to_pid,
                      TimeoutHandler* timeout, TimeoutHandler* parent_timeout = nullptr)
         : arena_(arena), cfg_(cfg), stats_(stats), tctx_(tctx),
+          arith_ctx_(arith_ctx), orig_assertions_(orig_assertions),
+          induct_state_(induct_state), proof_(proof),
+          orig_assert_to_pid_(orig_assert_to_pid),
           timeout_(timeout), parent_timeout_(parent_timeout),
           lrs_weight_limit_(cfg.max_clause_weight),
           active_multi_by_sym_(arena.num_syms()),
@@ -869,12 +1014,19 @@ public:
         if (timeout && timeout->has_timeout()) {
             slice_budget_ms_ = timeout->remaining_ms();
         }
+        for (Term* a : orig_assertions_) {
+            if (a && term_contains_quantifier(a)) {
+                has_quant_axioms_ = true;
+                break;
+            }
+        }
         slice_start_ = std::chrono::steady_clock::now();
     }
 
     bool init(const std::vector<std::vector<FoLit>>& init_clauses,
               const std::vector<std::vector<uint32_t>>& init_origins,
-              const std::unordered_set<uint32_t>& seed_set) {
+              const std::unordered_set<uint32_t>& seed_set,
+              const std::vector<uint32_t>* init_proof_ids = nullptr) {
         stats_.input_clauses = init_clauses.size();
 
         // Collect conjecture / seed symbols for goal-relative weighting (`cfg_.goal_symbol_boost`).
@@ -921,8 +1073,9 @@ public:
             }
             std::vector<FoLit> copy = init_clauses[i];
             std::vector<uint32_t> orig = (i < init_origins.size()) ? init_origins[i] : std::vector<uint32_t>{};
+            uint32_t pid = (init_proof_ids && i < init_proof_ids->size()) ? (*init_proof_ids)[i] : kNoProofStep;
             uint8_t gdist = seed_set.count(static_cast<uint32_t>(i)) ? 0u : 255u;
-            if (ingest_clause(std::move(copy), {}, std::move(orig), true, gdist)) {
+            if (ingest_clause(std::move(copy), {}, std::move(orig), true, gdist, pid, nullptr, nullptr, /*allow_abs=*/false)) {
                 if (has_th) avatar_.set_defer_theory_check(false);
                 stats_.unsat_proved = true;
                 return true;
@@ -935,6 +1088,12 @@ public:
             stats_.avatar_theory_conflicts = avatar_.num_theory_conflicts();
             if (to.sat_unsat) {
                 unsat_origins_ = std::move(to.unsat_origins);
+                if (proof_) {
+                    uint32_t rpid = proof_->record_step(
+                        to.theory_involved ? "avatar_theory_refutation" : "avatar_refutation",
+                        to.unsat_proof_ids, {});
+                    proof_->set_refutation(rpid);
+                }
                 stats_.unsat_proved = true;
                 return true;
             }
@@ -972,6 +1131,14 @@ public:
 
             uint32_t gid = pop_next_passive(picks++);
             if (gid == kNoClause) {
+                // Before declaring saturation on an inductive problem, check queued ground goals!
+                if (!induct_cand_cids_.empty() && check_inproc_induct_candidates()) {
+                    stats_.unsat_proved = true;
+                    return LBool::UNSAT;
+                }
+                if (pop_next_passive(picks) != kNoClause) {
+                    continue;
+                }
                 saturated_ = true;
                 return LBool::UNKNOWN;
             }
@@ -992,6 +1159,7 @@ public:
             simp.lits = g->lits;
             simp.splits = g->splits;
             simp.origins = g->origins;
+            simp.proof_id = g->proof_id;
             bool became_taut = false;
             bool became_subsumed = false;
             bool modified = forward_simplify(simp, became_taut, became_subsumed);
@@ -1000,7 +1168,7 @@ public:
                 continue;
             }
             if (simp.lits.empty()) {
-                if (handle_empty_clause_event(simp.splits, simp.origins)) {
+                if (handle_empty_clause_event(simp.splits, simp.origins, simp.proof_id)) {
                     stats_.unsat_proved = true;
                     return LBool::UNSAT;
                 }
@@ -1011,7 +1179,7 @@ public:
                 uint8_t gd = g->goal_dist;
                 g->is_dead = true;
                 if (ingest_clause(std::move(simp.lits), std::move(simp.splits),
-                                  std::move(simp.origins), true, gd)) {
+                                  std::move(simp.origins), true, gd, simp.proof_id)) {
                     stats_.unsat_proved = true;
                     return LBool::UNSAT;
                 }
@@ -1019,6 +1187,17 @@ public:
             }
 
             ++stats_.given_clauses;
+            maybe_record_induct_candidate(*g);
+
+            // Periodic in-processing induction checkpoints (zero cost on fast non-inductive problems!).
+            const uint64_t given_now = stats_.given_clauses - start_given;
+            if ((given_now == 12 || given_now == 48 || given_now == 160) &&
+                !induct_cand_cids_.empty()) {
+                if (check_inproc_induct_candidates()) {
+                    stats_.unsat_proved = true;
+                    return LBool::UNSAT;
+                }
+            }
 
             if ((stats_.given_clauses & 511u) == 0) {
                 compact_dead_indices();
@@ -1037,7 +1216,8 @@ public:
                 if (is_expired()) return LBool::UNKNOWN;
                 uint8_t ngd = (g->goal_dist < 4) ? static_cast<uint8_t>(g->goal_dist + 1) : 255u;
                 if (ingest_clause(std::move(gc.lits), std::move(gc.splits),
-                                  std::move(gc.origins), true, ngd)) {
+                                  std::move(gc.origins), true, ngd, kNoProofStep,
+                                  gc.rule_name, &gc.parent_pids)) {
                     stats_.unsat_proved = true;
                     return LBool::UNSAT;
                 }
@@ -1055,7 +1235,8 @@ public:
                     return LBool::UNKNOWN;
                 }
                 if (ingest_clause(std::move(gc.lits), std::move(gc.splits),
-                                  std::move(gc.origins), true, child_gd)) {
+                                  std::move(gc.origins), true, child_gd, kNoProofStep,
+                                  gc.rule_name, &gc.parent_pids)) {
                     stats_.unsat_proved = true;
                     return LBool::UNSAT;
                 }
@@ -1146,11 +1327,29 @@ private:
         bucket.push_back(cid);
     }
 
+    bool shield_abs() const noexcept {
+        return cfg_.enable_subterm_abstraction && arith_ctx_ && arith_ctx_->has_uf_and_arith();
+    }
+
+    void sync_sym_tables() {
+        const size_t nsyms = arena_.num_syms();
+        if (nsyms <= active_by_sym_.size()) return;
+        active_multi_by_sym_.resize(nsyms);
+        active_by_sym_.resize(nsyms);
+        unit_pred_by_sym_.resize(nsyms);
+        unit_eq_by_sym_.resize(nsyms);
+        sub_demod_by_sym_.resize(nsyms);
+        sup_into_by_sym_.resize(nsyms);
+        goal_syms_.resize(nsyms, 0u);
+    }
+
     uint32_t alloc_clause(std::vector<FoLit> lits,
                           std::vector<uint32_t> splits,
                           std::vector<uint32_t> origins,
                           bool is_backup = false,
-                          uint8_t goal_dist = 255) {
+                          uint8_t goal_dist = 255,
+                          uint32_t proof_id = kNoProofStep) {
+        sync_sym_tables();
         uint32_t id = static_cast<uint32_t>(clauses_.size());
         auto cl = std::make_unique<FoClause>();
         cl->id = id;
@@ -1158,10 +1357,11 @@ private:
         cl->lits = std::move(lits);
         cl->splits = std::move(splits);
         cl->origins = std::move(origins);
+        cl->proof_id = proof_id;
         cl->is_backup = is_backup;
         cl->goal_dist = goal_dist;
         if (!is_backup) {
-            finalize_clause_meta(arena_, *cl, cfg_.smart_selection);
+            finalize_clause_meta(arena_, *cl, cfg_.smart_selection, arith_ctx_, shield_abs());
             ++stats_.generated_clauses;
         }
         clauses_.push_back(std::move(cl));
@@ -1298,6 +1498,12 @@ private:
         stats_.avatar_theory_conflicts = avatar_.num_theory_conflicts();
         if (so.sat_unsat) {
             unsat_origins_ = so.unsat_origins;
+            if (proof_) {
+                uint32_t rpid = proof_->record_step(
+                    so.theory_involved ? "avatar_theory_refutation" : "avatar_refutation",
+                    so.unsat_proof_ids, {});
+                proof_->set_refutation(rpid);
+            }
             return true;
         }
         if (!so.model_changed) return false;
@@ -1343,9 +1549,17 @@ private:
                 comp_seeded_.insert(acomp);
                 std::vector<FoLit> clits = avatar_.comp_lits(acomp);
                 std::vector<uint32_t> csplits{acomp};
+                uint32_t comp_pid = kNoProofStep;
+                if (proof_) {
+                    uint32_t intro_pid = avatar_.comp_intro_proof_id(acomp);
+                    std::vector<uint32_t> pp;
+                    if (intro_pid != kNoProofStep) pp.push_back(intro_pid);
+                    comp_pid = proof_->record_step("avatar_component", std::move(pp), clits);
+                }
                 // Component assumption `C_j <- {acomp}` carries empty FO origins;
                 // the SAT clause that split into `acomp` holds the assertion origins!
-                if (ingest_clause(std::move(clits), std::move(csplits), {}, /*allow_split=*/false)) {
+                if (ingest_clause(std::move(clits), std::move(csplits), {}, /*allow_split=*/false,
+                                  255, comp_pid)) {
                     return true;
                 }
             }
@@ -1358,7 +1572,7 @@ private:
             c->is_dead = false;
             c->is_active = false;
             c->is_frozen = false;
-            finalize_clause_meta(arena_, *c, cfg_.smart_selection);
+            finalize_clause_meta(arena_, *c, cfg_.smart_selection, arith_ctx_, shield_abs());
             for (uint32_t s : c->splits) {
                 clauses_by_comp_[s].push_back(cid);
             }
@@ -1376,16 +1590,35 @@ private:
     }
 
     bool handle_empty_clause_event(const std::vector<uint32_t>& splits,
-                                   const std::vector<uint32_t>& origins) {
+                                   const std::vector<uint32_t>& origins,
+                                   uint32_t clause_pid = kNoProofStep) {
         if (!cfg_.enable_avatar || splits.empty()) {
             unsat_origins_ = origins;
+            if (proof_) {
+                if (clause_pid != kNoProofStep && proof_->step_is_empty(clause_pid)) {
+                    proof_->set_refutation(clause_pid);
+                } else {
+                    std::vector<uint32_t> pp;
+                    if (clause_pid != kNoProofStep) pp.push_back(clause_pid);
+                    uint32_t rpid = proof_->record_step("equality_resolution", std::move(pp), {});
+                    proof_->set_refutation(rpid);
+                }
+            }
             return true;
         }
-        auto so = avatar_.handle_empty_clause(splits, origins);
+        auto so = avatar_.handle_empty_clause(splits, origins, clause_pid);
         if (so.sat_unsat) {
             stats_.avatar_conflicts = avatar_.num_sat_conflicts();
             stats_.avatar_theory_conflicts = avatar_.num_theory_conflicts();
             unsat_origins_ = std::move(so.unsat_origins);
+            if (proof_) {
+                std::vector<uint32_t> pp = so.unsat_proof_ids;
+                if (pp.empty() && clause_pid != kNoProofStep) pp.push_back(clause_pid);
+                uint32_t rpid = proof_->record_step(
+                    so.theory_involved ? "avatar_theory_refutation" : "avatar_refutation",
+                    std::move(pp), {});
+                proof_->set_refutation(rpid);
+            }
             return true;
         }
         return apply_avatar_diff(so);
@@ -1395,11 +1628,58 @@ private:
                        std::vector<uint32_t> splits,
                        std::vector<uint32_t> origins,
                        bool allow_split = true,
-                       uint8_t goal_dist = 255) {
-        if (normalize_clause_lits(arena_, lits)) return false; // tautology
-        if (lits.empty()) {
-            return handle_empty_clause_event(splits, origins);
+                       uint8_t goal_dist = 255,
+                       uint32_t incoming_pid = kNoProofStep,
+                       const char* rule_name = nullptr,
+                       const std::vector<uint32_t>* parent_pids = nullptr,
+                       bool allow_abs = true) {
+        uint32_t cur_pid = incoming_pid;
+        const bool shield = shield_abs();
+
+        // Normalize lits first; if empty from DER on `t != t`, record the inference directly as `$false`!
+        if (normalize_clause_lits(arena_, lits, arith_ctx_, shield)) return false; // tautology
+        if (proof_ && cur_pid == kNoProofStep && rule_name != nullptr) {
+            cur_pid = proof_->record_step(
+                rule_name, parent_pids ? *parent_pids : std::vector<uint32_t>{}, lits);
         }
+        if (lits.empty()) {
+            return handle_empty_clause_event(splits, origins, cur_pid);
+        }
+
+        // Non-ground Linear Arithmetic constant folding, cancellation & GVE during saturation!
+        if (arith_ctx_ && arith_ctx_->has_arith()) {
+            ArithSimpResult asr = arith_ctx_->simplify_clause_arith(
+                arena_, lits, &stats_.arith_simplifications);
+            sync_sym_tables();
+            if (asr == ArithSimpResult::Tautology) return false;
+            if (asr == ArithSimpResult::Modified) {
+                if (normalize_clause_lits(arena_, lits, arith_ctx_, shield)) return false;
+                if (proof_) cur_pid = proof_->record_step("arith_simplify", {cur_pid}, lits);
+                if (lits.empty()) return handle_empty_clause_event(splits, origins, cur_pid);
+            }
+            if (cfg_.enable_gve) {
+                ArithSimpResult gr = arith_ctx_->apply_gve(
+                    arena_, lits, shield, &stats_.gve_eliminations);
+                sync_sym_tables();
+                if (gr == ArithSimpResult::Tautology) return false;
+                if (gr == ArithSimpResult::Modified) {
+                    if (normalize_clause_lits(arena_, lits, arith_ctx_, shield)) return false;
+                    if (proof_) cur_pid = proof_->record_step("gve", {cur_pid}, lits);
+                    if (lits.empty()) return handle_empty_clause_event(splits, origins, cur_pid);
+                }
+            }
+            // Bounded subterm abstraction on small derived mixed UF + Arith clauses.
+            if (allow_abs && shield && derived_abs_count_ < 64 && lits.size() <= 3) {
+                if (arith_ctx_->abstract_clause_subterms(
+                        arena_, lits, /*max_abs=*/1, /*max_lits=*/5, &stats_.subterm_abstractions)) {
+                    sync_sym_tables();
+                    ++derived_abs_count_;
+                    if (normalize_clause_lits(arena_, lits, arith_ctx_, true)) return false;
+                    if (proof_) cur_pid = proof_->record_step("subterm_abstraction", {cur_pid}, lits);
+                }
+            }
+        }
+
         if (lits.size() > cfg_.max_clause_lits) {
             limit_dropped_any_ = true;
             return false;
@@ -1415,7 +1695,8 @@ private:
         tmp.lits = std::move(lits);
         tmp.splits = std::move(splits);
         tmp.origins = std::move(origins);
-        finalize_clause_meta(arena_, tmp, cfg_.smart_selection);
+        tmp.proof_id = cur_pid;
+        finalize_clause_meta(arena_, tmp, cfg_.smart_selection, arith_ctx_, shield);
         if (tmp.lits.size() > 1) {
             if (tmp.weight > cfg_.max_clause_weight) {
                 limit_dropped_any_ = true;
@@ -1430,18 +1711,30 @@ private:
 
         // Feed unconditional ground units directly into Proof-Producing Ground Congruence Closure!
         if (cfg_.enable_ground_cc && tmp.lits.size() == 1 && tmp.splits.empty()) {
-            if (ground_cc_.assert_unit(arena_, tmp.lits[0], tmp.origins)) {
+            if (ground_cc_.assert_unit(arena_, tmp.lits[0], tmp.origins, tmp.proof_id)) {
                 ++stats_.ground_cc_unsat;
                 unsat_origins_ = ground_cc_.unsat_origins();
+                if (proof_) {
+                    std::vector<uint32_t> cc_pids = ground_cc_.unsat_proof_ids();
+                    if (cc_pids.empty() && tmp.proof_id != kNoProofStep) cc_pids.push_back(tmp.proof_id);
+                    uint32_t rpid = proof_->record_step("ground_cc", std::move(cc_pids), {});
+                    proof_->set_refutation(rpid);
+                }
                 return true;
             }
         }
 
         // Ground Global Subsumption: strengthen/prune ground literals using accumulated ground SAT clauses!
         {
-            int gs_rc = global_sub_.simplify(arena_, tmp.lits, tmp.origins);
+            std::vector<uint32_t> gs_pids;
+            int gs_rc = global_sub_.simplify(arena_, tmp.lits, tmp.origins, proof_ ? &gs_pids : nullptr);
             if (gs_rc == 3) {
                 unsat_origins_ = global_sub_.unsat_origins();
+                if (proof_) {
+                    uint32_t rpid = proof_->record_step(
+                        "global_subsumption", global_sub_.unsat_proof_ids(), {});
+                    proof_->set_refutation(rpid);
+                }
                 return true;
             }
             if (gs_rc == 2) {
@@ -1449,23 +1742,36 @@ private:
                 return false;
             }
             if (gs_rc == 1) {
-                if (normalize_clause_lits(arena_, tmp.lits)) return false;
-                if (tmp.lits.empty()) return handle_empty_clause_event(tmp.splits, tmp.origins);
+                if (normalize_clause_lits(arena_, tmp.lits, arith_ctx_, shield)) return false;
+                if (proof_) {
+                    gs_pids.push_back(tmp.proof_id);
+                    tmp.proof_id = proof_->record_step("global_subsumption", std::move(gs_pids), tmp.lits);
+                }
+                if (tmp.lits.empty()) return handle_empty_clause_event(tmp.splits, tmp.origins, tmp.proof_id);
                 if (is_duplicate_clause(tmp.lits, tmp.splits)) {
                     ++stats_.duplicates_dropped;
                     return false;
                 }
-                finalize_clause_meta(arena_, tmp, cfg_.smart_selection);
+                finalize_clause_meta(arena_, tmp, cfg_.smart_selection, arith_ctx_, shield);
             }
         }
 
         if (cfg_.enable_avatar && allow_split && tmp.lits.size() >= 2) {
-            auto so = avatar_.try_split(arena_, tmp.lits, tmp.splits, tmp.origins);
+            uint32_t split_pid = proof_ ? proof_->record_step("avatar_split", {tmp.proof_id}, tmp.lits) : kNoProofStep;
+            auto so = avatar_.try_split(arena_, tmp.lits, tmp.splits, tmp.origins, split_pid);
             if (so.sat_unsat) {
                 stats_.avatar_splits = avatar_.num_splits();
                 stats_.avatar_conflicts = avatar_.num_sat_conflicts();
                 stats_.avatar_theory_conflicts = avatar_.num_theory_conflicts();
                 unsat_origins_ = std::move(so.unsat_origins);
+                if (proof_) {
+                    std::vector<uint32_t> pp = so.unsat_proof_ids;
+                    if (pp.empty() && split_pid != kNoProofStep) pp.push_back(split_pid);
+                    uint32_t rpid = proof_->record_step(
+                        so.theory_involved ? "avatar_theory_refutation" : "avatar_refutation",
+                        std::move(pp), {});
+                    proof_->set_refutation(rpid);
+                }
                 return true;
             }
             if (so.did_split) {
@@ -1477,18 +1783,27 @@ private:
         bool became_taut = false, became_subsumed = false;
         if (forward_simplify(tmp, became_taut, became_subsumed)) {
             if (became_taut || became_subsumed) return false;
-            if (tmp.lits.empty()) return handle_empty_clause_event(tmp.splits, tmp.origins);
+            if (tmp.lits.empty()) return handle_empty_clause_event(tmp.splits, tmp.origins, tmp.proof_id);
             if (is_duplicate_clause(tmp.lits, tmp.splits)) {
                 ++stats_.duplicates_dropped;
                 return false;
             }
             if (cfg_.enable_avatar && allow_split && tmp.lits.size() >= 2) {
-                auto so = avatar_.try_split(arena_, tmp.lits, tmp.splits, tmp.origins);
+                uint32_t split_pid = proof_ ? proof_->record_step("avatar_split", {tmp.proof_id}, tmp.lits) : kNoProofStep;
+                auto so = avatar_.try_split(arena_, tmp.lits, tmp.splits, tmp.origins, split_pid);
                 if (so.sat_unsat) {
                     stats_.avatar_splits = avatar_.num_splits();
                     stats_.avatar_conflicts = avatar_.num_sat_conflicts();
                     stats_.avatar_theory_conflicts = avatar_.num_theory_conflicts();
                     unsat_origins_ = std::move(so.unsat_origins);
+                    if (proof_) {
+                        std::vector<uint32_t> pp = so.unsat_proof_ids;
+                        if (pp.empty() && split_pid != kNoProofStep) pp.push_back(split_pid);
+                        uint32_t rpid = proof_->record_step(
+                            so.theory_involved ? "avatar_theory_refutation" : "avatar_refutation",
+                            std::move(pp), {});
+                        proof_->set_refutation(rpid);
+                    }
                     return true;
                 }
                 if (so.did_split) return apply_avatar_diff(so);
@@ -1498,34 +1813,55 @@ private:
         }
 
         if (cfg_.enable_ground_cc && tmp.lits.size() == 1 && tmp.splits.empty()) {
-            if (ground_cc_.assert_unit(arena_, tmp.lits[0], tmp.origins)) {
+            if (ground_cc_.assert_unit(arena_, tmp.lits[0], tmp.origins, tmp.proof_id)) {
                 ++stats_.ground_cc_unsat;
                 unsat_origins_ = ground_cc_.unsat_origins();
+                if (proof_) {
+                    std::vector<uint32_t> cc_pids = ground_cc_.unsat_proof_ids();
+                    if (cc_pids.empty() && tmp.proof_id != kNoProofStep) cc_pids.push_back(tmp.proof_id);
+                    uint32_t rpid = proof_->record_step("ground_cc", std::move(cc_pids), {});
+                    proof_->set_refutation(rpid);
+                }
                 return true;
             }
         }
         if (tmp.splits.empty() && tmp.lits.size() <= 12) {
-            if (global_sub_.add_ground_clause(arena_, tmp.lits, tmp.origins)) {
+            if (global_sub_.add_ground_clause(arena_, tmp.lits, tmp.origins, tmp.proof_id)) {
                 unsat_origins_ = global_sub_.unsat_origins();
+                if (proof_) {
+                    uint32_t rpid = proof_->record_step(
+                        "global_subsumption", global_sub_.unsat_proof_ids(), {});
+                    proof_->set_refutation(rpid);
+                }
                 return true;
             }
         }
         if (cfg_.enable_avatar && tmp.lits.size() == 1) {
             const bool intern_th = (tctx_ && tctx_->has_theory);
             auto po = avatar_.propagate_unit_ground(
-                arena_, tmp.lits[0], tmp.splits, tmp.origins, intern_th);
+                arena_, tmp.lits[0], tmp.splits, tmp.origins, intern_th, tmp.proof_id);
             if (po.sat_unsat) {
                 stats_.avatar_conflicts = avatar_.num_sat_conflicts();
                 stats_.avatar_theory_conflicts = avatar_.num_theory_conflicts();
                 unsat_origins_ = std::move(po.unsat_origins);
+                if (proof_) {
+                    std::vector<uint32_t> pp = po.unsat_proof_ids;
+                    if (pp.empty() && tmp.proof_id != kNoProofStep) pp.push_back(tmp.proof_id);
+                    uint32_t rpid = proof_->record_step(
+                        po.theory_involved ? "avatar_theory_refutation" : "avatar_refutation",
+                        std::move(pp), {});
+                    proof_->set_refutation(rpid);
+                }
                 return true;
             }
             if (po.model_changed && apply_avatar_diff(po)) return true;
         }
 
         uint32_t cid = alloc_clause(
-            std::move(tmp.lits), std::move(tmp.splits), std::move(tmp.origins), false, goal_dist);
+            std::move(tmp.lits), std::move(tmp.splits), std::move(tmp.origins),
+            false, goal_dist, tmp.proof_id);
         record_seen_clause(cid);
+        maybe_record_induct_candidate(*clauses_[cid]);
         for (uint32_t comp : clauses_[cid]->splits) {
             clauses_by_comp_[comp].push_back(cid);
         }
@@ -1545,6 +1881,7 @@ private:
                              uint32_t target_cid,
                              std::vector<uint32_t>& used_splits,
                              std::vector<uint32_t>& used_origins,
+                             std::vector<uint32_t>* used_pids,
                              bool& changed,
                              uint32_t& steps) {
         if (steps == 0 || is_var(t)) return t;
@@ -1564,7 +1901,7 @@ private:
             bool arg_changed = false;
             for (uint16_t i = 0; i < ar; ++i) {
                 FoTermId a = arena_.arg_at(off, i);
-                FoTermId na = demodulate_term(a, target_cid, used_splits, used_origins, arg_changed, steps);
+                FoTermId na = demodulate_term(a, target_cid, used_splits, used_origins, used_pids, arg_changed, steps);
                 dst[i] = na;
             }
             if (arg_changed) {
@@ -1591,7 +1928,8 @@ private:
                     changed = true;
                     used_splits = merge_splits(used_splits, dc->splits);
                     used_origins = merge_origins(used_origins, dc->origins);
-                    return demodulate_term(rhs_inst, target_cid, used_splits, used_origins, changed, steps);
+                    if (used_pids && dc->proof_id != kNoProofStep) used_pids->push_back(dc->proof_id);
+                    return demodulate_term(rhs_inst, target_cid, used_splits, used_origins, used_pids, changed, steps);
                 }
             }
         }
@@ -1622,6 +1960,7 @@ private:
 
     FoTermId sub_demod_term(FoTermId t, const FoClause& cl, size_t lit_idx,
                             std::vector<uint32_t>& used_origins,
+                            std::vector<uint32_t>* used_pids,
                             bool& changed, uint32_t& steps) {
         if (steps == 0 || is_var(t)) return t;
         const FoSymId sym = arena_.sym_of(t);
@@ -1640,7 +1979,7 @@ private:
             bool ach = false;
             for (uint16_t i = 0; i < ar; ++i) {
                 FoTermId a = arena_.arg_at(off, i);
-                FoTermId na = sub_demod_term(a, cl, lit_idx, used_origins, ach, steps);
+                FoTermId na = sub_demod_term(a, cl, lit_idx, used_origins, used_pids, ach, steps);
                 dst[i] = na;
             }
             if (ach) {
@@ -1679,6 +2018,7 @@ private:
                 ++stats_.demodulations;
                 changed = true;
                 used_origins = merge_origins(used_origins, ac->origins);
+                if (used_pids && ac->proof_id != kNoProofStep) used_pids->push_back(ac->proof_id);
                 return rhs_inst;
             }
         }
@@ -1689,26 +2029,32 @@ private:
         out_taut = false;
         out_subsumed = false;
         bool any_changed = false;
+        const bool shield = shield_abs();
         std::vector<uint32_t> orig_splits = cl.splits;
         std::vector<uint32_t> orig_origins = cl.origins;
         std::vector<FoLit> orig_lits = cl.lits;
+        const uint32_t orig_pid = cl.proof_id;
 
         // 1. Forward Demodulation
         uint32_t steps = 128;
         std::vector<uint32_t> demod_splits = cl.splits;
         std::vector<uint32_t> demod_origins = cl.origins;
+        std::vector<uint32_t> demod_pids;
+        if (proof_ && cl.proof_id != kNoProofStep) demod_pids.push_back(cl.proof_id);
         bool demod_changed = false;
         for (FoLit& l : cl.lits) {
-            l.lhs = demodulate_term(l.lhs, cl.id, demod_splits, demod_origins, demod_changed, steps);
+            l.lhs = demodulate_term(l.lhs, cl.id, demod_splits, demod_origins,
+                                    proof_ ? &demod_pids : nullptr, demod_changed, steps);
             if (l.is_eq) {
-                l.rhs = demodulate_term(l.rhs, cl.id, demod_splits, demod_origins, demod_changed, steps);
+                l.rhs = demodulate_term(l.rhs, cl.id, demod_splits, demod_origins,
+                                        proof_ ? &demod_pids : nullptr, demod_changed, steps);
             }
         }
         if (demod_changed) {
             any_changed = true;
             if (cfg_.enable_avatar && !splits_subset(demod_splits, orig_splits)) {
                 uint32_t backup_id = alloc_clause(
-                    orig_lits, orig_splits, orig_origins, /*is_backup=*/true);
+                    orig_lits, orig_splits, orig_origins, /*is_backup=*/true, 255, orig_pid);
                 clauses_[backup_id]->is_dead = true;
                 for (uint32_t s : demod_splits) {
                     if (!std::binary_search(orig_splits.begin(), orig_splits.end(), s)) {
@@ -1718,29 +2064,58 @@ private:
             }
             cl.splits = std::move(demod_splits);
             cl.origins = std::move(demod_origins);
-            if (normalize_clause_lits(arena_, cl.lits)) {
+            if (normalize_clause_lits(arena_, cl.lits, arith_ctx_, shield)) {
                 out_taut = true;
                 return true;
             }
+            if (proof_) cl.proof_id = proof_->record_step("demodulation", demod_pids, cl.lits);
             if (cl.lits.empty()) return true;
+            // Re-run arithmetic folding & GVE after demodulation exposes numeric terms!
+            if (arith_ctx_ && arith_ctx_->has_arith()) {
+                ArithSimpResult asr = arith_ctx_->simplify_clause_arith(
+                    arena_, cl.lits, &stats_.arith_simplifications);
+                sync_sym_tables();
+                if (asr == ArithSimpResult::Tautology) { out_taut = true; return true; }
+                if (asr == ArithSimpResult::Modified) {
+                    if (normalize_clause_lits(arena_, cl.lits, arith_ctx_, shield)) { out_taut = true; return true; }
+                    if (proof_) cl.proof_id = proof_->record_step("arith_simplify", {cl.proof_id}, cl.lits);
+                    if (cl.lits.empty()) return true;
+                }
+                if (cfg_.enable_gve) {
+                    ArithSimpResult gr = arith_ctx_->apply_gve(
+                        arena_, cl.lits, shield, &stats_.gve_eliminations);
+                    sync_sym_tables();
+                    if (gr == ArithSimpResult::Tautology) { out_taut = true; return true; }
+                    if (gr == ArithSimpResult::Modified) {
+                        if (normalize_clause_lits(arena_, cl.lits, arith_ctx_, shield)) { out_taut = true; return true; }
+                        if (proof_) cl.proof_id = proof_->record_step("gve", {cl.proof_id}, cl.lits);
+                        if (cl.lits.empty()) return true;
+                    }
+                }
+            }
         }
 
         // 1b. Forward Subsumption Demodulation (2-literal conditional rewrite rules, splits_subset only!)
         if (cl.lits.size() >= 2 && has_sub_demod_rules_) {
             uint32_t sd_steps = 16;
             bool sd_changed = false;
+            std::vector<uint32_t> sd_pids;
+            if (proof_ && cl.proof_id != kNoProofStep) sd_pids.push_back(cl.proof_id);
             for (size_t li = 0; li < cl.lits.size() && sd_steps > 0; ++li) {
-                cl.lits[li].lhs = sub_demod_term(cl.lits[li].lhs, cl, li, cl.origins, sd_changed, sd_steps);
+                cl.lits[li].lhs = sub_demod_term(cl.lits[li].lhs, cl, li, cl.origins,
+                                                 proof_ ? &sd_pids : nullptr, sd_changed, sd_steps);
                 if (cl.lits[li].is_eq && sd_steps > 0) {
-                    cl.lits[li].rhs = sub_demod_term(cl.lits[li].rhs, cl, li, cl.origins, sd_changed, sd_steps);
+                    cl.lits[li].rhs = sub_demod_term(cl.lits[li].rhs, cl, li, cl.origins,
+                                                     proof_ ? &sd_pids : nullptr, sd_changed, sd_steps);
                 }
             }
             if (sd_changed) {
                 any_changed = true;
-                if (normalize_clause_lits(arena_, cl.lits)) {
+                if (normalize_clause_lits(arena_, cl.lits, arith_ctx_, shield)) {
                     out_taut = true;
                     return true;
                 }
+                if (proof_) cl.proof_id = proof_->record_step("subsumption_demodulation", sd_pids, cl.lits);
                 if (cl.lits.empty()) return true;
             }
         }
@@ -1755,7 +2130,6 @@ private:
                 if (!ac || ac->is_dead || ac->is_frozen) continue;
                 if (!ac->is_active) {
                     if (!cfg_.otter_passive_units) continue;
-                    // Strictly prevent mutual passive subsumption!
                     if (cl.id != kNoClause && aid >= cl.id) continue;
                 }
                 if (!splits_subset(ac->splits, cl.splits)) continue;
@@ -1768,6 +2142,9 @@ private:
             return 0;
         };
 
+        std::vector<uint32_t> ur_pids;
+        bool unit_res_changed = false;
+        if (proof_ && cl.proof_id != kNoProofStep) ur_pids.push_back(cl.proof_id);
         for (size_t i = 0; i < cl.lits.size(); ) {
             const FoLit& tl = cl.lits[i];
             const FoClause* hit_unit = nullptr;
@@ -1793,12 +2170,22 @@ private:
             }
             if (res == -1) {
                 cl.lits.erase(cl.lits.begin() + static_cast<std::ptrdiff_t>(i));
-                if (hit_unit) cl.origins = merge_origins(cl.origins, hit_unit->origins);
+                if (hit_unit) {
+                    cl.origins = merge_origins(cl.origins, hit_unit->origins);
+                    if (proof_ && hit_unit->proof_id != kNoProofStep) ur_pids.push_back(hit_unit->proof_id);
+                }
                 any_changed = true;
-                if (cl.lits.empty()) return true;
+                unit_res_changed = true;
+                if (cl.lits.empty()) {
+                    if (proof_) cl.proof_id = proof_->record_step("unit_resolution", ur_pids, {});
+                    return true;
+                }
                 continue;
             }
             ++i;
+        }
+        if (unit_res_changed && proof_) {
+            cl.proof_id = proof_->record_step("unit_resolution", ur_pids, cl.lits);
         }
 
         // 3. Feature-Vector & Rarest-Symbol Indexed Multi-Literal Forward Subsumption (lengths 2..6).
@@ -1858,7 +2245,7 @@ private:
         }
 
         if (any_changed) {
-            if (normalize_clause_lits(arena_, cl.lits)) {
+            if (normalize_clause_lits(arena_, cl.lits, arith_ctx_, shield)) {
                 out_taut = true;
                 return true;
             }
@@ -1945,8 +2332,11 @@ private:
                     ++stats_.subsumptions;
                     ac->is_dead = true;
                     ac->is_active = false;
+                    std::vector<uint32_t> pp;
+                    if (proof_) pp = {ac->proof_id, given.proof_id};
                     requeue.push_back(GenClause{
-                        std::move(kept), ac->splits, merge_origins(ac->origins, given.origins)});
+                        std::move(kept), ac->splits, merge_origins(ac->origins, given.origins),
+                        "unit_resolution", std::move(pp)});
                     return;
                 }
             }
@@ -1966,8 +2356,11 @@ private:
                 if (rewritten) {
                     ac->is_dead = true;
                     ac->is_active = false;
+                    std::vector<uint32_t> pp;
+                    if (proof_) pp = {ac->proof_id, given.proof_id};
                     requeue.push_back(GenClause{
-                        std::move(nlits), ac->splits, merge_origins(ac->origins, given.origins)});
+                        std::move(nlits), ac->splits, merge_origins(ac->origins, given.origins),
+                        "demodulation", std::move(pp)});
                 }
             }
         };
@@ -2304,9 +2697,12 @@ private:
             if (check_into_max && lit_kbo_compare(arena_, il, into_lit_inst) == KboOrd::GT) return;
             nlits.push_back(il);
         }
+        std::vector<uint32_t> pp;
+        if (proof_) pp = {from_c.proof_id, into_c->proof_id};
         out.push_back(GenClause{std::move(nlits),
                                 merge_splits(from_c.splits, into_c->splits),
-                                merge_origins(from_c.origins, into_c->origins)});
+                                merge_origins(from_c.origins, into_c->origins),
+                                "superposition", std::move(pp)});
     }
 
     // Sound Extensionality Resolution: resolve `X = Y ∨ C` with `s != t ∨ D`
@@ -2337,9 +2733,12 @@ private:
                 if (i == neq_idx) continue;
                 nlits.push_back(neq_c.lits[i]);
             }
+            std::vector<uint32_t> pp;
+            if (proof_) pp = {ext_c.proof_id, neq_c.proof_id};
             out.push_back(GenClause{std::move(nlits),
                                     merge_splits(ext_c.splits, neq_c.splits),
-                                    merge_origins(ext_c.origins, neq_c.origins)});
+                                    merge_origins(ext_c.origins, neq_c.origins),
+                                    "extensionality", std::move(pp)});
             ++stats_.ext_resolutions;
         };
         emit_dir(nql.lhs, nql.rhs);
@@ -2447,6 +2846,8 @@ private:
             });
 
             FoSubst subst;
+            std::vector<uint32_t> ur_pids;
+            if (proof_ && c.proof_id != kNoProofStep) ur_pids.push_back(c.proof_id);
             auto dfs = [&](auto& self, size_t pos,
                            const std::vector<uint32_t>& cur_splits,
                            const std::vector<uint32_t>& cur_origins) -> void {
@@ -2455,7 +2856,10 @@ private:
                     FoLit res = c.lits[keep_idx];
                     res.lhs = fo_apply_subst(arena_, res.lhs, subst);
                     if (res.is_eq) res.rhs = fo_apply_subst(arena_, res.rhs, subst);
-                    out.push_back(GenClause{std::vector<FoLit>{res}, cur_splits, cur_origins});
+                    std::vector<uint32_t> pp;
+                    if (proof_) pp = ur_pids;
+                    out.push_back(GenClause{std::vector<FoLit>{res}, cur_splits, cur_origins,
+                                            "ur_resolution", std::move(pp)});
                     ++stats_.ur_resolutions;
                     return;
                 }
@@ -2469,6 +2873,8 @@ private:
                     --steps_left;
                     const FoLit& ul = uc.lits[0];
                     if (ul.is_eq != clit.is_eq || ul.positive == clit.positive) return;
+                    const size_t pid_saved = ur_pids.size();
+                    if (proof_ && uc.proof_id != kNoProofStep) ur_pids.push_back(uc.proof_id);
                     if (!clit.is_eq) {
                         FoTermId ul_s = arena_.shift_vars(ul.lhs, bank);
                         if (fo_unify(arena_, clit.lhs, ul_s, subst)) {
@@ -2497,6 +2903,7 @@ private:
                             subst.truncate(saved);
                         }
                     }
+                    ur_pids.resize(pid_saved);
                 };
 
                 if (static_cast<int>(li) == pinned_lit) {
@@ -2614,7 +3021,10 @@ private:
                     if (ol.is_eq) ol.rhs = fo_apply_subst(arena_, ol.rhs, subst);
                     nlits.push_back(ol);
                 }
-                out.push_back(GenClause{std::move(nlits), g.splits, g.origins});
+                std::vector<uint32_t> pp;
+                if (proof_) pp = {g.proof_id};
+                out.push_back(GenClause{std::move(nlits), g.splits, g.origins,
+                                        "equality_resolution", std::move(pp)});
             }
         };
         if (g.lits.size() == 2) {
@@ -2647,7 +3057,10 @@ private:
                             if (ol.is_eq) ol.rhs = fo_apply_subst(arena_, ol.rhs, subst);
                             nlits.push_back(ol);
                         }
-                        out.push_back(GenClause{std::move(nlits), g.splits, g.origins});
+                        std::vector<uint32_t> pp;
+                        if (proof_) pp = {g.proof_id};
+                        out.push_back(GenClause{std::move(nlits), g.splits, g.origins,
+                                                "predicate_factoring", std::move(pp)});
                     }
                     continue;
                 }
@@ -2673,7 +3086,10 @@ private:
                             if (ol.is_eq) ol.rhs = fo_apply_subst(arena_, ol.rhs, subst);
                             nlits.push_back(ol);
                         }
-                        out.push_back(GenClause{std::move(nlits), g.splits, g.origins});
+                        std::vector<uint32_t> pp;
+                        if (proof_) pp = {g.proof_id};
+                        out.push_back(GenClause{std::move(nlits), g.splits, g.origins,
+                                                "equality_factoring", std::move(pp)});
                     };
                     if (o1 != KboOrd::LT) {
                         try_ef(l1.lhs, l1.rhs, l2.lhs, l2.rhs);
@@ -2719,9 +3135,12 @@ private:
                     if (ol.is_eq) ol.rhs = fo_apply_subst(arena_, ol.rhs, subst);
                     nlits.push_back(ol);
                 }
+                std::vector<uint32_t> pp;
+                if (proof_) pp = {g.proof_id, pc->proof_id};
                 out.push_back(GenClause{std::move(nlits),
                                         merge_splits(g.splits, pc->splits),
-                                        merge_origins(g.origins, pc->origins)});
+                                        merge_origins(g.origins, pc->origins),
+                                        "resolution", std::move(pp)});
                 if (out.size() >= kMaxOutFrom) break;
             }
         }
@@ -2834,13 +3253,636 @@ private:
         }
     }
 
+    // =========================================================================
+    // In-Processing Induction (guarded by `cfg_.enable_inproc_induct` AND
+    // `thread_local g_in_inproc_induct` RAII guard — zero circular recursion!).
+    // =========================================================================
+
+    bool is_reconstructible_term(FoTermId t) const noexcept {
+        if (is_var(t) || t == kNullTerm) return false;
+        const FoSymId sid = arena_.sym_of(t);
+        const FoSymInfo& si = arena_.sym_info(sid);
+        if (si.is_aux_def) return false;
+        if (!tctx_) return false;
+        const bool known_const = (sid < tctx_->sym_to_helix_const.size() && tctx_->sym_to_helix_const[sid] != nullptr);
+        const bool known_fn = (sid < tctx_->sym_to_helix_fn.size() && tctx_->sym_to_helix_fn[sid] != nullptr);
+        const bool bool_c = (sid == tctx_->bool_true_sym || sid == tctx_->bool_false_sym);
+        if (!known_const && !known_fn && !bool_c && !si.is_skolem) return false;
+        const uint32_t off = arena_.node(t).args_offset;
+        const uint16_t ar = arena_.arity_of(t);
+        for (uint16_t i = 0; i < ar; ++i) {
+            if (!is_reconstructible_term(arena_.arg_at(off, i))) return false;
+        }
+        return true;
+    }
+
+    bool is_inproc_induct_candidate(const FoClause& cl) const noexcept {
+        if (!cfg_.enable_inproc_induct || g_in_inproc_induct) return false;
+        if (!induct_state_ || induct_state_->triggers_used >= InprocInductState::kMaxTriggersPerSolve) {
+            return false;
+        }
+        if (!tctx_ || !tctx_->has_inductive_sort || !tctx_->src_theory) return false;
+        if (!has_quant_axioms_ || orig_assertions_.empty() || orig_assertions_.size() > 80) return false;
+        if (!cl.splits.empty()) return false;
+        if (cl.lits.empty() || cl.lits.size() > 2) return false;
+
+        bool has_neg_or_lt = false;
+        bool has_non_ctor_app = false;
+        bool has_ind_nullary = false;
+
+        auto inspect_term = [&](auto& self, FoTermId t) noexcept -> void {
+            if (is_var(t) || t == kNullTerm) return;
+            const FoSymId sid = arena_.sym_of(t);
+            const FoSymInfo& si = arena_.sym_info(sid);
+            const uint16_t ar = arena_.arity_of(t);
+            if (ar == 0) {
+                const bool is_num_const =
+                    (sid < tctx_->sym_to_helix_const.size() && tctx_->sym_to_helix_const[sid] != nullptr);
+                if (!si.is_ctor && !si.is_dt_builtin && !is_num_const && !si.is_theory) {
+                    const FoSortId so = arena_.sort_of(t);
+                    if (so < tctx_->sort_to_helix.size() && tctx_->sort_to_helix[so]) {
+                        Sort* rs = tctx_->sort_to_helix[so]->real_sort();
+                        if (rs->is_int_sort() || fo_is_inductive_adt_sort(rs)) {
+                            has_ind_nullary = true;
+                        }
+                    }
+                }
+                return;
+            }
+            if (!si.is_ctor && !si.is_dt_builtin && !si.is_aux_def && !si.is_theory) {
+                has_non_ctor_app = true;
+            }
+            const uint32_t off = arena_.node(t).args_offset;
+            for (uint16_t i = 0; i < ar; ++i) {
+                self(self, arena_.arg_at(off, i));
+            }
+        };
+
+        for (const FoLit& l : cl.lits) {
+            if (!arena_.is_ground(l.lhs) || (l.is_eq && !arena_.is_ground(l.rhs))) return false;
+            if (!is_reconstructible_term(l.lhs)) return false;
+            if (l.is_eq && !is_reconstructible_term(l.rhs)) return false;
+            if (!l.positive) {
+                has_neg_or_lt = true;
+            } else if (!l.is_eq) {
+                const FoSymId ps = arena_.sym_of(l.lhs);
+                if (ps < tctx_->sym_to_helix_fn.size() && tctx_->sym_to_helix_fn[ps]) {
+                    const std::string_view nm = tctx_->sym_to_helix_fn[ps]->name();
+                    if (nm == smtlib::LT || nm == smtlib::LEQ || nm == smtlib::GT || nm == smtlib::GEQ) {
+                        has_neg_or_lt = true;
+                    }
+                }
+            }
+            inspect_term(inspect_term, l.lhs);
+            if (l.is_eq) inspect_term(inspect_term, l.rhs);
+        }
+        return has_neg_or_lt && has_non_ctor_app && has_ind_nullary;
+    }
+
+    void maybe_record_induct_candidate(const FoClause& cl) {
+        if (induct_cand_cids_.size() >= 24) return;
+        if (!is_inproc_induct_candidate(cl)) return;
+        const uint64_t h = hash_clause_lits(cl.lits);
+        if (induct_state_->tried_hashes.count(h)) return;
+        for (uint32_t existing : induct_cand_cids_) {
+            if (existing == cl.id) return;
+        }
+        induct_cand_cids_.push_back(cl.id);
+    }
+
+    // Attempt to translate a closed universal lemma `forall x... Body` from an isolated
+    // InductSolver `Theory` directly into FO clause(s) in `arena_` (Case A: lemma injection).
+    bool translate_induct_lemma_to_fo(const Term* lemma,
+                                      std::vector<FoLit>& out_lits) {
+        out_lits.clear();
+        if (!lemma || !tctx_) return false;
+        const Term* cur = fo_unwrap_annot(const_cast<Term*>(lemma));
+        if (!cur || !cur->is_quantified() || !cur->as_quant()->is_forall()) return false;
+
+        // Build lightweight name-based maps from `tctx_` for matching sorts & functions.
+        std::unordered_map<std::string, FoSortId> sort_by_name;
+        for (size_t s = 0; s < tctx_->sort_to_helix.size(); ++s) {
+            if (tctx_->sort_to_helix[s]) {
+                sort_by_name[tctx_->sort_to_helix[s]->real_sort()->to_string()] = static_cast<FoSortId>(s);
+            }
+        }
+        std::unordered_map<std::string, FoSymId> fn_by_sig;
+        auto sig_key = [](std::string_view name, std::span<Sort* const> ps, Sort* ret) {
+            std::string k(name);
+            k.push_back('|');
+            for (Sort* s : ps) {
+                k += s->real_sort()->to_string();
+                k.push_back(',');
+            }
+            k.push_back('>');
+            k += ret->real_sort()->to_string();
+            return k;
+        };
+        for (size_t sid = 0; sid < tctx_->sym_to_helix_fn.size(); ++sid) {
+            FunctionSymbol* fn = tctx_->sym_to_helix_fn[sid];
+            if (!fn) continue;
+            fn_by_sig[sig_key(fn->indexed_name(), fn->param_sorts(), fn->return_sort())] =
+                static_cast<FoSymId>(sid);
+        }
+
+        std::unordered_map<const TermVariable*, FoTermId> vmap;
+        uint16_t next_v = 0;
+        const auto* q = cur->as_quant();
+        for (TermVariable* tv : q->variables()) {
+            auto sit = sort_by_name.find(tv->sort()->real_sort()->to_string());
+            if (sit == sort_by_name.end()) return false;
+            vmap[tv] = make_var(sit->second, next_v++);
+        }
+
+        std::function<bool(const Term*, FoTermId&)> xlat_term = [&](const Term* t, FoTermId& out) -> bool {
+            t = fo_unwrap_annot(const_cast<Term*>(t));
+            if (!t) return false;
+            if (t->is_variable()) {
+                auto it = vmap.find(t->as_var());
+                if (it == vmap.end()) return false;
+                out = it->second;
+                return true;
+            }
+            if (t->is_constant()) {
+                const auto* c = t->as_const();
+                const auto ck = c->const_kind();
+                if ((ck == ConstantKind::Numeral || ck == ConstantKind::Decimal ||
+                     ck == ConstantKind::RationalVal) &&
+                    c->rational().is_rational()) {
+                    const Sort* rs = c->sort()->real_sort();
+                    for (size_t sid = 0; sid < tctx_->sym_to_helix_const.size(); ++sid) {
+                        Term* hc = tctx_->sym_to_helix_const[sid];
+                        if (hc && hc->is_constant() &&
+                            hc->sort()->real_sort()->to_string() == rs->to_string() &&
+                            hc->as_const()->rational() == c->rational()) {
+                            out = arena_.mk_const(static_cast<FoSymId>(sid));
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+            if (t->is_application()) {
+                const auto* app = t->as_app();
+                FunctionSymbol* fn = app->function();
+                std::string k = sig_key(fn->indexed_name(), fn->param_sorts(), fn->return_sort());
+                auto fit = fn_by_sig.find(k);
+                if (fit == fn_by_sig.end()) return false;
+                std::vector<FoTermId> args;
+                args.reserve(app->num_params());
+                for (Term* p : app->parameters()) {
+                    FoTermId a = kNullTerm;
+                    if (!xlat_term(p, a)) return false;
+                    args.push_back(a);
+                }
+                out = arena_.mk_app(fit->second, args);
+                return true;
+            }
+            return false;
+        };
+
+        std::function<bool(const Term*, bool)> xlat_clause = [&](const Term* f, bool pol) -> bool {
+            f = fo_unwrap_annot(const_cast<Term*>(f));
+            if (!f || !f->is_application()) return false;
+            const auto* app = f->as_app();
+            FunctionSymbol* fn = app->function();
+            const std::string_view nm = fn->name();
+            if (nm == smtlib::NOT && app->num_params() == 1) {
+                return xlat_clause(app->parameters()[0], !pol);
+            }
+            if (pol && nm == smtlib::OR) {
+                for (Term* p : app->parameters()) {
+                    if (!xlat_clause(p, true)) return false;
+                }
+                return true;
+            }
+            if (pol && nm == smtlib::IMPLIES && app->num_params() == 2) {
+                return xlat_clause(app->parameters()[0], false) &&
+                       xlat_clause(app->parameters()[1], true);
+            }
+            if (nm == smtlib::EQUALS && app->num_params() == 2 &&
+                !app->parameters()[0]->sort()->real_sort()->is_bool_sort()) {
+                FoTermId lt = kNullTerm, rt = kNullTerm;
+                if (!xlat_term(app->parameters()[0], lt) || !xlat_term(app->parameters()[1], rt)) return false;
+                out_lits.push_back(FoLit{pol, true, lt, rt});
+                return true;
+            }
+            if (fn->is_intern() && app->num_params() == 2 &&
+                (nm == smtlib::LT || nm == smtlib::LEQ || nm == smtlib::GT || nm == smtlib::GEQ)) {
+                FoTermId a = kNullTerm, b = kNullTerm;
+                if (!xlat_term(app->parameters()[0], a) || !xlat_term(app->parameters()[1], b)) return false;
+                // Normalize to `<` using `fn_by_sig`!
+                Sort* s0 = app->parameters()[0]->sort()->real_sort();
+                std::array<Sort*, 2> ps{s0, s0};
+                std::string ltk = sig_key(smtlib::LT, ps, fn->return_sort());
+                auto fit = fn_by_sig.find(ltk);
+                if (fit == fn_by_sig.end()) return false;
+                FoTermId la = a, lb = b;
+                bool ep = pol;
+                if (nm == smtlib::LEQ) { std::swap(la, lb); ep = !ep; }
+                else if (nm == smtlib::GT) { std::swap(la, lb); }
+                else if (nm == smtlib::GEQ) { ep = !ep; }
+                out_lits.push_back(FoLit{ep, false, arena_.mk_app(fit->second, std::array<FoTermId, 2>{la, lb}), kNullTerm});
+                return true;
+            }
+            if (!fn->is_intern() || fn->is_tester()) {
+                std::string k = sig_key(fn->indexed_name(), fn->param_sorts(), fn->return_sort());
+                auto fit = fn_by_sig.find(k);
+                if (fit == fn_by_sig.end()) return false;
+                std::vector<FoTermId> args;
+                args.reserve(app->num_params());
+                for (Term* p : app->parameters()) {
+                    FoTermId a = kNullTerm;
+                    if (!xlat_term(p, a)) return false;
+                    args.push_back(a);
+                }
+                out_lits.push_back(FoLit{pol, false, arena_.mk_app(fit->second, args), kNullTerm});
+                return true;
+            }
+            return false;
+        };
+
+        return xlat_clause(q->subformula(), true) && !out_lits.empty();
+    }
+
+    // Returns true iff UNSAT was proved!
+    bool run_inproc_induction(const FoClause& cand) {
+        if (!cfg_.enable_inproc_induct || g_in_inproc_induct) return false;
+        if (!tctx_ || !tctx_->src_theory || !cand.splits.empty()) return false;
+
+        int64_t budget_ms = 130;
+        if (parent_timeout_ && parent_timeout_->has_timeout()) {
+            int64_t rem = parent_timeout_->remaining_ms();
+            if (rem < 100) return false;
+            budget_ms = std::min<int64_t>(budget_ms, std::max<int64_t>(50, rem / 4));
+        }
+        if (timeout_ && timeout_->has_timeout()) {
+            int64_t rem = timeout_->remaining_ms();
+            if (rem < 60) return false;
+            budget_ms = std::min<int64_t>(budget_ms, std::max<int64_t>(50, rem / 3));
+        }
+
+        // Layer 2 recursion guard: strictly prevents any nested FoSolver -> Induct -> FoSolver cycle!
+        InprocInductGuard rec_guard;
+
+        try {
+            DefaultLogger logger;
+            logger.set_loglevel(LogProxy::LOGLEVEL_OFF);
+            OptionMap opts(logger, false);
+            opts.set(smtlib::PRODUCE_MODELS, false);
+            opts.set(smtlib::PRODUCE_PROOFS, false);
+            opts.set(smtlib::PRODUCE_UNSAT_CORES, false);
+            opts.set(smtlib::PRODUCE_INTERPOLANTS, false);
+            opts.set(smtlib::MODEL_CHECK_MODE, false);
+            opts.set(smtlib::PROOF_CHECK_MODE, false);
+            opts.set(smtlib::STRICT_LOGIC_CHECK, false);
+            opts.set(smtlib::SYGUS_INFERENCE, std::string("off"));
+            opts.set(smtlib::INDUCT_MODE, std::string("off"));
+            opts.set(smtlib::FMB_MODE, std::string("off"));
+            opts.set(smtlib::FO_SUP_MODE, std::string("off"));
+
+            HelixSolver ind_hs(opts);
+            clone_theory_decls_for_fo(*tctx_->src_theory, ind_hs);
+
+            Theory& dst = ind_hs.theory();
+            induct::TermCloner cloner(dst);
+            std::unordered_map<FoSymId, FunctionSymbol*> sk_funs;
+            std::unordered_map<FoTermId, Term*> recon_cache;
+
+            auto sort_for_fo = [&](FoSortId sid) -> Sort* {
+                if (sid == kBoolSortId || sid == tctx_->bool_proxy_sort) return dst.bool_sort();
+                if (sid >= tctx_->sort_to_helix.size() || !tctx_->sort_to_helix[sid]) return nullptr;
+                return cloner.clone_sort(tctx_->sort_to_helix[sid]);
+            };
+
+            std::function<Term*(FoTermId)> recon_term = [&](FoTermId t) -> Term* {
+                if (is_var(t) || t == kNullTerm) return nullptr;
+                if (auto it = recon_cache.find(t); it != recon_cache.end()) return it->second;
+                const FoSymId sid = arena_.sym_of(t);
+                const FoSymInfo& si = arena_.sym_info(sid);
+                if (si.is_aux_def) { recon_cache[t] = nullptr; return nullptr; }
+
+                Term* res = nullptr;
+                if (sid == tctx_->bool_true_sym) {
+                    res = dst.true_term();
+                } else if (sid == tctx_->bool_false_sym) {
+                    res = dst.false_term();
+                } else if (sid < tctx_->sym_to_helix_const.size() && tctx_->sym_to_helix_const[sid]) {
+                    res = cloner.clone_term(tctx_->sym_to_helix_const[sid]);
+                } else {
+                    std::vector<Term*> cargs;
+                    auto fargs = arena_.args(t);
+                    cargs.reserve(fargs.size());
+                    for (FoTermId a : fargs) {
+                        Term* ca = recon_term(a);
+                        if (!ca) { recon_cache[t] = nullptr; return nullptr; }
+                        cargs.push_back(ca);
+                    }
+                    if (sid < tctx_->sym_to_helix_fn.size() && tctx_->sym_to_helix_fn[sid]) {
+                        FunctionSymbol* cfn = cloner.clone_fun(tctx_->sym_to_helix_fn[sid]);
+                        if (cfn) res = dst.term(cfn, cargs);
+                    } else if (si.is_skolem) {
+                        FunctionSymbol* sk_fn = nullptr;
+                        if (auto sit = sk_funs.find(sid); sit != sk_funs.end()) {
+                            sk_fn = sit->second;
+                        } else {
+                            std::vector<Sort*> ps;
+                            ps.reserve(si.arg_sorts.size());
+                            bool ok = true;
+                            for (FoSortId as : si.arg_sorts) {
+                                Sort* hs = sort_for_fo(as);
+                                if (!hs) { ok = false; break; }
+                                ps.push_back(hs);
+                            }
+                            Sort* rs = sort_for_fo(si.ret_sort);
+                            if (ok && rs) {
+                                std::string sk_name = "@fo_ind_sk_" + std::to_string(sid);
+                                uint32_t salt = 0;
+                                while (dst.get_function(sk_name, ps) != nullptr) {
+                                    sk_name = "@fo_ind_sk_" + std::to_string(sid) + "_" + std::to_string(++salt);
+                                }
+                                sk_fn = dst.declare_fun(sk_name, ps, rs);
+                                sk_funs[sid] = sk_fn;
+                            }
+                        }
+                        if (sk_fn) res = dst.term(sk_fn, cargs);
+                    }
+                }
+                recon_cache[t] = res;
+                return res;
+            };
+
+            // Reconstruct the candidate ground clause `cand` into `goal_term` in `dst`.
+            std::vector<Term*> lit_terms;
+            lit_terms.reserve(cand.lits.size());
+            for (const FoLit& l : cand.lits) {
+                Term* hl = nullptr;
+                if (l.is_eq) {
+                    Term* lt = recon_term(l.lhs);
+                    Term* rt = recon_term(l.rhs);
+                    if (!lt || !rt) return false;
+                    Term* eq = dst.mk_eq(lt, rt);
+                    hl = l.positive ? eq : dst.mk_not(eq);
+                } else {
+                    Term* at = recon_term(l.lhs);
+                    if (!at) return false;
+                    hl = l.positive ? at : dst.mk_not(at);
+                }
+                lit_terms.push_back(hl);
+            }
+            Term* goal_term = (lit_terms.size() == 1) ? lit_terms[0] : dst.mk_or(lit_terms);
+            if (!goal_term) return false;
+
+            // Collect nullary constants appearing in `goal_term` so we also pull in relevant
+            // ground hypotheses (e.g. `(>= n 0)`, `(P sk)`) from `orig_assertions_`.
+            std::unordered_set<Term*, TermPtrHash, TermPtrEq> goal_consts;
+            {
+                std::vector<const Term*> stk{goal_term};
+                std::unordered_set<const Term*> vis;
+                while (!stk.empty()) {
+                    const Term* t = stk.back();
+                    stk.pop_back();
+                    if (!t || !vis.insert(t).second) continue;
+                    if (t->is_application()) {
+                        const auto* app = t->as_app();
+                        if (app->num_params() == 0 && !app->function()->is_constructor()) {
+                            goal_consts.insert(const_cast<Term*>(t));
+                        }
+                        for (Term* p : app->parameters()) stk.push_back(p);
+                    }
+                }
+            }
+
+            // Collect sound subset of original input assertions into `ind_asserts`,
+            // tracking exact 0-based `ind_to_orig` index mapping for UNSAT-core soundness!
+            std::vector<Term*> ind_asserts;
+            std::vector<uint32_t> ind_to_orig;
+            ind_asserts.reserve(orig_assertions_.size() + 1);
+            ind_to_orig.reserve(orig_assertions_.size());
+
+            auto mentions_goal_const = [&](const Term* root) -> bool {
+                std::vector<const Term*> stk{root};
+                std::unordered_set<const Term*> vis;
+                while (!stk.empty()) {
+                    const Term* t = stk.back();
+                    stk.pop_back();
+                    if (!t || !vis.insert(t).second) continue;
+                    if (goal_consts.count(const_cast<Term*>(t))) return true;
+                    if (t->is_application()) {
+                        for (Term* p : t->as_app()->parameters()) stk.push_back(p);
+                    } else if (t->is_annotated()) {
+                        stk.push_back(t->as_annot()->subterm());
+                    }
+                }
+                return false;
+            };
+
+            auto is_int_order_guard = [](const Term* t) noexcept {
+                t = fo_unwrap_annot(const_cast<Term*>(t));
+                if (!t || !t->is_application()) return false;
+                const auto* app = t->as_app();
+                if (app->function()->name() == smtlib::NOT && app->num_params() == 1) {
+                    t = fo_unwrap_annot(app->parameters()[0]);
+                    if (!t || !t->is_application()) return false;
+                    app = t->as_app();
+                }
+                if (!app->function()->is_intern() || app->num_params() != 2) return false;
+                const std::string_view nm = app->function()->name();
+                if (nm != smtlib::LT && nm != smtlib::LEQ && nm != smtlib::GT && nm != smtlib::GEQ) {
+                    return false;
+                }
+                return app->parameters()[0]->sort()->real_sort()->is_int_sort();
+            };
+
+            for (size_t i = 0; i < orig_assertions_.size() && ind_asserts.size() < 64; ++i) {
+                Term* a = orig_assertions_[i];
+                if (!a) continue;
+                Term* ua = fo_unwrap_annot(a);
+                if (!ua) continue;
+                if (is_top_negated_universal_or_exists(ua)) continue;
+                const bool is_q = term_contains_quantifier(ua);
+                Term* cloned = cloner.clone_term(ua);
+                if (!cloned || cloned == goal_term) continue;
+                if (is_q) {
+                    ind_asserts.push_back(cloned);
+                    ind_to_orig.push_back(static_cast<uint32_t>(i));
+                } else if (is_int_order_guard(cloned) && mentions_goal_const(cloned)) {
+                    // Pull in Int lower/upper bound hints on goal constants (e.g. `(>= k 0)`),
+                    // without polluting ADT goals with uninterpreted predicates like `(Tag a)` or `(= a b)`!
+                    ind_asserts.push_back(cloned);
+                    ind_to_orig.push_back(static_cast<uint32_t>(i));
+                } else if (!mentions_goal_const(cloned) &&
+                           cloned->is_application() &&
+                           cloned->as_app()->function()->name() == smtlib::EQUALS) {
+                    // Pull in ground recursive base-case equations like `(= (sum 0) 0)`!
+                    ind_asserts.push_back(cloned);
+                    ind_to_orig.push_back(static_cast<uint32_t>(i));
+                }
+            }
+            if (ind_asserts.empty()) return false;
+
+            const uint32_t goal_idx = static_cast<uint32_t>(ind_asserts.size());
+            ind_asserts.push_back(goal_term);
+
+            induct::InductConfig icfg;
+            icfg.subgoal_timeout_ms = 55;
+            icfg.deep_subgoal_timeout_ms = 55;
+            icfg.max_depth = 1;
+            icfg.max_candidates = 6;
+            icfg.max_subgoal_calls = 32;
+            icfg.enable_quickcheck = true;
+            induct::InductSolver ind_solver(icfg);
+
+            TimeoutHandler ind_to;
+            ind_to.set_timeout_ms(budget_ms);
+            LBool ind_res = ind_solver.solve(ind_hs, ind_asserts, {}, {}, &ind_to);
+
+            // Case B: InductSolver proved `Axioms ∧ C => UNSAT`!
+            if (ind_res == LBool::UNSAT) {
+                ++stats_.inproc_induct_refutations;
+                stats_.inproc_induct_lemmas += ind_solver.proved_lemmas().size();
+
+                std::vector<uint32_t> remapped_ax;
+                bool used_goal = false;
+                for (uint32_t u : ind_solver.used_assertion_indices()) {
+                    if (u < goal_idx) {
+                        remapped_ax.push_back(ind_to_orig[u]);
+                    } else if (u == goal_idx) {
+                        used_goal = true;
+                    }
+                }
+                std::sort(remapped_ax.begin(), remapped_ax.end());
+                remapped_ax.erase(std::unique(remapped_ax.begin(), remapped_ax.end()), remapped_ax.end());
+
+                // 100% sound UNSAT core: union(remapped induct axioms, C.origins when goal used).
+                unsat_origins_ = remapped_ax;
+                if (used_goal || unsat_origins_.empty()) {
+                    unsat_origins_ = merge_origins(unsat_origins_, cand.origins);
+                }
+
+                if (proof_) {
+                    std::vector<uint32_t> ax_pids;
+                    for (uint32_t oi : remapped_ax) {
+                        if (orig_assert_to_pid_) {
+                            if (auto pit = orig_assert_to_pid_->find(oi); pit != orig_assert_to_pid_->end()) {
+                                ax_pids.push_back(pit->second);
+                                continue;
+                            }
+                        }
+                        ax_pids.push_back(proof_->record_custom_step(
+                            "axiom", {}, "$true", oi));
+                    }
+                    std::vector<uint32_t> ref_parents = ax_pids;
+                    if (!ind_solver.proved_lemmas().empty()) {
+                        std::vector<FoLit> llits;
+                        uint32_t lpid = kNoProofStep;
+                        if (translate_induct_lemma_to_fo(ind_solver.proved_lemmas().back(), llits)) {
+                            lpid = proof_->record_step("inproc_induction_lemma", ax_pids, llits);
+                        } else {
+                            lpid = proof_->record_custom_step(
+                                "inproc_induction_lemma", ax_pids, "$true");
+                        }
+                        ref_parents = {lpid};
+                    }
+                    if (cand.proof_id != kNoProofStep) ref_parents.push_back(cand.proof_id);
+                    uint32_t rpid = proof_->record_step("inproc_induction", std::move(ref_parents), {});
+                    proof_->set_refutation(rpid);
+                }
+                return true;
+            }
+
+            // Case A: InductSolver proved reusable closed universal lemma(s) from `ind_asserts`!
+            // Clausify/translate each lemma and inject it into FoSolver with exact sound origins
+            // (union of `ind_to_orig` and `cand.origins` so UNSAT cores & proof DAGs stay 100% sound!).
+            if (!ind_solver.proved_lemmas().empty()) {
+                std::vector<uint32_t> ax_origins = merge_origins(ind_to_orig, cand.origins);
+
+                std::vector<uint32_t> ax_pids;
+                if (proof_) {
+                    for (uint32_t oi : ind_to_orig) {
+                        if (orig_assert_to_pid_) {
+                            if (auto pit = orig_assert_to_pid_->find(oi); pit != orig_assert_to_pid_->end()) {
+                                ax_pids.push_back(pit->second);
+                            }
+                        }
+                    }
+                    if (cand.proof_id != kNoProofStep) {
+                        ax_pids.push_back(cand.proof_id);
+                    }
+                }
+
+                const size_t max_inj = std::min<size_t>(ind_solver.proved_lemmas().size(), 4);
+                for (size_t li = 0; li < max_inj; ++li) {
+                    std::vector<FoLit> lemma_lits;
+                    if (translate_induct_lemma_to_fo(ind_solver.proved_lemmas()[li], lemma_lits)) {
+                        ++stats_.inproc_induct_lemmas;
+                        if (ingest_clause(std::move(lemma_lits), {}, ax_origins, /*allow_split=*/true,
+                                          /*goal_dist=*/0, kNoProofStep, "inproc_induction_lemma",
+                                          proof_ ? &ax_pids : nullptr)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        } catch (const std::exception&) {
+            return false;
+        }
+        return false;
+    }
+
+    bool check_inproc_induct_candidates() {
+        if (!cfg_.enable_inproc_induct || g_in_inproc_induct) return false;
+        if (!induct_state_ || induct_state_->triggers_used >= InprocInductState::kMaxTriggersPerSolve) {
+            return false;
+        }
+
+        // Pick best untried live candidate (prefer derived unit clauses with smallest weight!).
+        uint32_t best_cid = kNoClause;
+        bool best_derived = false;
+        size_t best_lits = 99;
+        uint32_t best_w = UINT32_MAX;
+        uint64_t best_hash = 0;
+
+        for (uint32_t cid : induct_cand_cids_) {
+            const FoClause* c = clauses_[cid].get();
+            if (!c || c->is_dead || c->is_backup || !c->splits.empty()) continue;
+            const uint64_t h = hash_clause_lits(c->lits);
+            if (induct_state_->tried_hashes.count(h)) continue;
+            const bool is_der = (c->age >= stats_.input_clauses);
+            if (best_cid == kNoClause ||
+                (is_der && !best_derived) ||
+                (is_der == best_derived && c->lits.size() < best_lits) ||
+                (is_der == best_derived && c->lits.size() == best_lits && c->weight < best_w)) {
+                best_cid = cid;
+                best_derived = is_der;
+                best_lits = c->lits.size();
+                best_w = c->weight;
+                best_hash = h;
+            }
+        }
+        if (best_cid == kNoClause) return false;
+
+        induct_state_->tried_hashes.insert(best_hash);
+        ++induct_state_->triggers_used;
+        ++stats_.inproc_induct_triggers;
+        return run_inproc_induction(*clauses_[best_cid]);
+    }
+
     FoTermArena& arena_;
     const FoConfig& cfg_;
     FoStats& stats_;
     const FoTheoryContext* tctx_;
+    FoArithContext* arith_ctx_ = nullptr;
+    std::span<Term* const> orig_assertions_;
+    InprocInductState* induct_state_ = nullptr;
+    FoProofRecorder* proof_ = nullptr;
+    const std::unordered_map<uint32_t, uint32_t>* orig_assert_to_pid_ = nullptr;
     TimeoutHandler* timeout_;
     TimeoutHandler* parent_timeout_;
     FoAvatar avatar_;
+    bool has_quant_axioms_ = false;
+    uint32_t derived_abs_count_ = 0;
+    std::vector<uint32_t> induct_cand_cids_;
 
     std::vector<std::unique_ptr<FoClause>> clauses_;
     std::vector<uint32_t> age_q_;
@@ -2920,11 +3962,28 @@ LBool FoSolver::solve(Theory& th,
                       TimeoutHandler* timeout) {
     stats_ = FoStats{};
     used_assertion_indices_.clear();
+    proof_trace_.clear();
     if (assertions.empty()) return LBool::UNKNOWN;
 
     FoTermArena arena;
-    FoClausifyResult cr = clausify_for_fo(th, assertions, arena, timeout);
+    std::unique_ptr<FoProofRecorder> proof_rec;
+    if (cfg_.enable_proof_trace) {
+        proof_rec = std::make_unique<FoProofRecorder>();
+    }
+
+    FoClausifyOptions copts;
+    copts.enable_gve = cfg_.enable_gve;
+    copts.enable_subterm_abstraction = cfg_.enable_subterm_abstraction;
+
+    FoClausifyResult cr = clausify_for_fo(th, assertions, arena, timeout, copts, proof_rec.get());
     if (!cr.eligible) return LBool::UNKNOWN;
+
+    stats_.arith_simplifications += cr.arith_simplifications;
+    stats_.gve_eliminations += cr.gve_eliminations;
+    stats_.subterm_abstractions += cr.subterm_abstractions;
+
+    const FoTheoryContext* tctx = (cr.has_theory || cr.has_inductive_sort) ? &cr.theory_ctx : nullptr;
+
     if (cr.trivially_unsat) {
         stats_.unsat_proved = true;
         used_assertion_indices_ = std::move(cr.unsat_origins);
@@ -2932,20 +3991,50 @@ LBool FoSolver::solve(Theory& th,
         used_assertion_indices_.erase(
             std::unique(used_assertion_indices_.begin(), used_assertion_indices_.end()),
             used_assertion_indices_.end());
+        if (proof_rec) {
+            if (cr.unsat_proof_id != kNoProofStep) {
+                proof_rec->set_refutation(cr.unsat_proof_id);
+            } else {
+                uint32_t rpid = proof_rec->record_step("clausify", {}, {});
+                proof_rec->set_refutation(rpid);
+            }
+            proof_trace_ = proof_rec->finalize_reachable(arena, tctx);
+        }
         return LBool::UNSAT;
     }
     if (cr.clauses.empty()) return LBool::UNKNOWN;
 
     FoConfig eff_cfg = cfg_;
     if (enable_sine) eff_cfg.enable_sine = true;
-    const FoTheoryContext* tctx = cr.has_theory ? &cr.theory_ctx : nullptr;
 
-    auto record_unsat_origins = [&](const std::vector<uint32_t>& orig) {
+    FoArithContext arith_ctx;
+    FoArithContext* arith_ptr = nullptr;
+    if (cr.has_theory) {
+        arith_ctx.init(th, arena, cr.theory_ctx);
+        if (arith_ctx.has_arith()) arith_ptr = &arith_ctx;
+    }
+
+    InprocInductState induct_state;
+
+    std::unordered_map<uint32_t, uint32_t> orig_assert_to_pid;
+    if (proof_rec) {
+        for (size_t i = 0; i < cr.clause_origins.size() && i < cr.clause_proof_ids.size(); ++i) {
+            if (cr.clause_origins[i].size() == 1 && cr.clause_proof_ids[i] != kNoProofStep) {
+                orig_assert_to_pid.emplace(cr.clause_origins[i][0], cr.clause_proof_ids[i]);
+            }
+        }
+    }
+    const size_t base_proof_ckpt = proof_rec ? proof_rec->checkpoint() : 0;
+
+    auto record_unsat_and_proof = [&](const std::vector<uint32_t>& orig) {
         used_assertion_indices_ = orig;
         std::sort(used_assertion_indices_.begin(), used_assertion_indices_.end());
         used_assertion_indices_.erase(
             std::unique(used_assertion_indices_.begin(), used_assertion_indices_.end()),
             used_assertion_indices_.end());
+        if (proof_rec && proof_rec->refutation_id() != kNoProofStep) {
+            proof_trace_ = proof_rec->finalize_reachable(arena, tctx);
+        }
     };
 
     std::unordered_set<uint32_t> seed_set(cr.seed_clauses.begin(), cr.seed_clauses.end());
@@ -2969,8 +4058,11 @@ LBool FoSolver::solve(Theory& th,
             std::vector<std::vector<FoLit>> sine_clauses;
             std::vector<std::vector<uint32_t>> sine_origins;
             std::vector<uint32_t> sine_seed_vec;
+            std::vector<uint32_t> sine_pids;
             if (apply_sine_filter(arena, cr.clauses, cr.clause_origins, cr.seed_clauses,
-                                  sine_clauses, sine_origins, sine_seed_vec, st.tol, st.depth)) {
+                                  sine_clauses, sine_origins, sine_seed_vec, st.tol, st.depth,
+                                  proof_rec ? &cr.clause_proof_ids : nullptr,
+                                  proof_rec ? &sine_pids : nullptr)) {
                 if (sine_clauses.size() == prev_filtered_size) continue;
                 prev_filtered_size = sine_clauses.size();
                 std::unordered_set<uint32_t> sine_seeds(sine_seed_vec.begin(), sine_seed_vec.end());
@@ -2982,10 +4074,14 @@ LBool FoSolver::solve(Theory& th,
                 } else {
                     stage_to.set_timeout_ms(st.max_ms);
                 }
-                SaturationEngine sine_eng(arena, eff_cfg, stats_, tctx, &stage_to, timeout);
-                if (sine_eng.init(sine_clauses, sine_origins, sine_seeds) ||
+                if (proof_rec) proof_rec->truncate(base_proof_ckpt);
+                SaturationEngine sine_eng(arena, eff_cfg, stats_, tctx, arith_ptr,
+                                          assertions, &induct_state, proof_rec.get(),
+                                          proof_rec ? &orig_assert_to_pid : nullptr,
+                                          &stage_to, timeout);
+                if (sine_eng.init(sine_clauses, sine_origins, sine_seeds, proof_rec ? &sine_pids : nullptr) ||
                     sine_eng.run(st.given_cap) == LBool::UNSAT) {
-                    record_unsat_origins(sine_eng.unsat_origins());
+                    record_unsat_and_proof(sine_eng.unsat_origins());
                     return LBool::UNSAT;
                 }
             }
@@ -2998,6 +4094,7 @@ LBool FoSolver::solve(Theory& th,
     auto run_slice = [&](const FoConfig& scfg,
                          const std::vector<std::vector<FoLit>>& cl_vec,
                          const std::vector<std::vector<uint32_t>>& orig_vec,
+                         const std::vector<uint32_t>* pid_vec,
                          const std::unordered_set<uint32_t>& sset,
                          PrecOrder prec_mode,
                          TermOrdering ord_mode,
@@ -3006,6 +4103,7 @@ LBool FoSolver::solve(Theory& th,
                          bool& out_saturated) -> LBool {
         arena.set_ordering(ord_mode);
         arena.assign_kbo_precedences(prec_mode);
+        if (proof_rec) proof_rec->truncate(base_proof_ckpt);
         TimeoutHandler slice_to;
         TimeoutHandler* use_to = timeout;
         TimeoutHandler* parent_to = nullptr;
@@ -3014,20 +4112,25 @@ LBool FoSolver::solve(Theory& th,
             use_to = &slice_to;
             parent_to = timeout;
         }
-        SaturationEngine eng(arena, scfg, stats_, tctx, use_to, parent_to);
-        if (eng.init(cl_vec, orig_vec, sset)) {
-            record_unsat_origins(eng.unsat_origins());
+        SaturationEngine eng(arena, scfg, stats_, tctx, arith_ptr,
+                             assertions, &induct_state, proof_rec.get(),
+                             proof_rec ? &orig_assert_to_pid : nullptr,
+                             use_to, parent_to);
+        if (eng.init(cl_vec, orig_vec, sset, pid_vec)) {
+            record_unsat_and_proof(eng.unsat_origins());
             return LBool::UNSAT;
         }
         LBool r = eng.run(given_cap);
         if (r == LBool::UNSAT) {
-            record_unsat_origins(eng.unsat_origins());
+            record_unsat_and_proof(eng.unsat_origins());
             return LBool::UNSAT;
         }
         // Only treat full saturation as terminal on pure FO/UFDT (never skip theory slices!).
-        out_saturated = eng.saturated() && !cr.has_theory;
+        out_saturated = eng.saturated() && !cr.has_theory && !cr.has_inductive_sort;
         return r;
     };
+
+    const std::vector<uint32_t>* base_pids = proof_rec ? &cr.clause_proof_ids : nullptr;
 
     // Expanded Vampire-style multi-strategy schedule:
     //   Slice 1 (30%): Classic negative selection + InvFreq KBO (fastest on Horn/SMT UF)
@@ -3047,7 +4150,7 @@ LBool FoSolver::solve(Theory& th,
             c1.age_weight_ratio = 5;
             bool sat1 = false;
             int64_t ms1 = std::max<int64_t>(75, (total_rem * 30) / 100);
-            if (run_slice(c1, cr.clauses, cr.clause_origins, seed_set,
+            if (run_slice(c1, cr.clauses, cr.clause_origins, base_pids, seed_set,
                           PrecOrder::InvFreq, TermOrdering::KBO,
                           eff_cfg.max_given_clauses, ms1, sat1) == LBool::UNSAT) {
                 return LBool::UNSAT;
@@ -3067,7 +4170,7 @@ LBool FoSolver::solve(Theory& th,
             bool sat2 = false;
             int64_t ms2 = std::min<int64_t>(rem - 10, std::max<int64_t>(75, (total_rem * 24) / 100));
             if (ms2 > 15 &&
-                run_slice(c2, cr.clauses, cr.clause_origins, seed_set,
+                run_slice(c2, cr.clauses, cr.clause_origins, base_pids, seed_set,
                           PrecOrder::InvFreq, TermOrdering::KBO,
                           eff_cfg.max_given_clauses, ms2, sat2) == LBool::UNSAT) {
                 return LBool::UNSAT;
@@ -3087,7 +4190,7 @@ LBool FoSolver::solve(Theory& th,
             bool sat3 = false;
             int64_t ms3 = std::min<int64_t>(rem - 10, std::max<int64_t>(65, (total_rem * 18) / 100));
             if (ms3 > 15 &&
-                run_slice(c3, cr.clauses, cr.clause_origins, seed_set,
+                run_slice(c3, cr.clauses, cr.clause_origins, base_pids, seed_set,
                           PrecOrder::InvFreq, TermOrdering::KBO,
                           eff_cfg.max_given_clauses, ms3, sat3) == LBool::UNSAT) {
                 return LBool::UNSAT;
@@ -3102,8 +4205,11 @@ LBool FoSolver::solve(Theory& th,
                 std::vector<std::vector<FoLit>> sine_clauses;
                 std::vector<std::vector<uint32_t>> sine_origins;
                 std::vector<uint32_t> sine_seed_vec;
+                std::vector<uint32_t> sine_pids;
                 if (apply_sine_filter(arena, cr.clauses, cr.clause_origins, cr.seed_clauses,
-                                      sine_clauses, sine_origins, sine_seed_vec, 1.5, 5u)) {
+                                      sine_clauses, sine_origins, sine_seed_vec, 1.5, 5u,
+                                      proof_rec ? &cr.clause_proof_ids : nullptr,
+                                      proof_rec ? &sine_pids : nullptr)) {
                     std::unordered_set<uint32_t> sine_seeds(sine_seed_vec.begin(), sine_seed_vec.end());
                     FoConfig cs = eff_cfg;
                     cs.smart_selection = true;
@@ -3111,8 +4217,8 @@ LBool FoSolver::solve(Theory& th,
                     cs.otter_passive_units = true;
                     cs.age_weight_ratio = 3;
                     bool sats = false;
-                    if (run_slice(cs, sine_clauses, sine_origins, sine_seeds,
-                                  PrecOrder::InvFreq, TermOrdering::KBO,
+                    if (run_slice(cs, sine_clauses, sine_origins, proof_rec ? &sine_pids : nullptr,
+                                  sine_seeds, PrecOrder::InvFreq, TermOrdering::KBO,
                                   eff_cfg.max_given_clauses / 3, rem / 2, sats) == LBool::UNSAT) {
                         return LBool::UNSAT;
                     }
@@ -3132,7 +4238,7 @@ LBool FoSolver::solve(Theory& th,
             c5.age_weight_ratio = 2;
             bool sat5 = false;
             const TermOrdering ord5 = (cr.clauses.size() <= 400) ? TermOrdering::LPO : TermOrdering::KBO;
-            return run_slice(c5, cr.clauses, cr.clause_origins, seed_set,
+            return run_slice(c5, cr.clauses, cr.clause_origins, base_pids, seed_set,
                              PrecOrder::ReverseArity, ord5,
                              eff_cfg.max_given_clauses, 0, sat5);
         }
@@ -3143,7 +4249,7 @@ LBool FoSolver::solve(Theory& th,
         bool sat1 = false;
         FoConfig c1 = eff_cfg;
         c1.smart_selection = false;
-        if (run_slice(c1, cr.clauses, cr.clause_origins, seed_set,
+        if (run_slice(c1, cr.clauses, cr.clause_origins, base_pids, seed_set,
                       PrecOrder::InvFreq, TermOrdering::KBO,
                       eff_cfg.max_given_clauses / 2, 0, sat1) == LBool::UNSAT) {
             return LBool::UNSAT;
@@ -3156,7 +4262,7 @@ LBool FoSolver::solve(Theory& th,
         c2.goal_symbol_boost = true;
         c2.otter_passive_units = true;
         c2.age_weight_ratio = 3;
-        if (run_slice(c2, cr.clauses, cr.clause_origins, seed_set,
+        if (run_slice(c2, cr.clauses, cr.clause_origins, base_pids, seed_set,
                       PrecOrder::InvFreq, TermOrdering::KBO,
                       eff_cfg.max_given_clauses / 3, 0, sat2) == LBool::UNSAT) {
             return LBool::UNSAT;
@@ -3166,7 +4272,7 @@ LBool FoSolver::solve(Theory& th,
         bool sat3 = false;
         FoConfig c3 = eff_cfg;
         c3.smart_selection = true;
-        if (run_slice(c3, cr.clauses, cr.clause_origins, seed_set,
+        if (run_slice(c3, cr.clauses, cr.clause_origins, base_pids, seed_set,
                       PrecOrder::InvFreq, TermOrdering::KBO,
                       eff_cfg.max_given_clauses / 4, 0, sat3) == LBool::UNSAT) {
             return LBool::UNSAT;
@@ -3176,7 +4282,7 @@ LBool FoSolver::solve(Theory& th,
         bool sat4 = false;
         FoConfig c4 = eff_cfg;
         c4.smart_selection = false;
-        return run_slice(c4, cr.clauses, cr.clause_origins, seed_set,
+        return run_slice(c4, cr.clauses, cr.clause_origins, base_pids, seed_set,
                          PrecOrder::ReverseArity, TermOrdering::LPO,
                          eff_cfg.max_given_clauses / 4, 0, sat4);
     }

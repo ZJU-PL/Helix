@@ -2,6 +2,7 @@
 
 #include "fo/fo_avatar.hpp"
 #include "fo/fo_clause.hpp"
+#include "fo/fo_proof.hpp"
 #include "fo/fo_term.hpp"
 #include "logic/script.hpp"
 #include "logic/theory.hpp"
@@ -9,6 +10,8 @@
 
 #include <cstdint>
 #include <span>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace helix::fo {
@@ -27,6 +30,10 @@ struct FoConfig {
     bool enable_lrs = true;           // Limited Resource Strategy passive weight frontier pruning
     bool goal_symbol_boost = false;   // Conjecture-relative symbol weighting toward seed symbols
     bool otter_passive_units = false; // Otter-like immediate demodulation/subsumption from passive units
+    bool enable_gve = true;           // Gaussian Variable Elimination on linear Int/Real disequalities
+    bool enable_subterm_abstraction = true; // Bounded subterm abstraction on mixed UF + arithmetic
+    bool enable_inproc_induct = true; // In-processing induction on derived ground ADT/Int goals
+    bool enable_proof_trace = false;  // Lightweight derivation DAG / TSTP proof recording (OFF by default)
     double sine_tolerance = 1.8;
     uint32_t sine_depth = 5;
 };
@@ -45,6 +52,12 @@ struct FoStats {
     uint64_t avatar_splits = 0;
     uint64_t avatar_conflicts = 0;
     uint64_t avatar_theory_conflicts = 0;
+    uint64_t arith_simplifications = 0;
+    uint64_t gve_eliminations = 0;
+    uint64_t subterm_abstractions = 0;
+    uint64_t inproc_induct_triggers = 0;
+    uint64_t inproc_induct_lemmas = 0;
+    uint64_t inproc_induct_refutations = 0;
     bool unsat_proved = false;
 };
 
@@ -70,10 +83,17 @@ public:
     FoConfig& config() noexcept { return cfg_; }
     const FoConfig& config() const noexcept { return cfg_; }
 
+    // Proof trace API (populated iff `cfg_.enable_proof_trace == true` and last `solve()` proved UNSAT).
+    bool has_proof_trace() const noexcept { return !proof_trace_.empty(); }
+    std::string format_tstp_proof(std::string_view problem_name = "helix_problem") const {
+        return proof_trace_.format_tstp(problem_name);
+    }
+
 private:
     FoConfig cfg_;
     FoStats stats_;
     std::vector<uint32_t> used_assertion_indices_;
+    FoProofTrace proof_trace_;
 };
 
 } // namespace helix::fo

@@ -1,5 +1,7 @@
 #include "fo/fo_clause.hpp"
 
+#include "fo/fo_arith.hpp"
+
 #include <algorithm>
 #include <array>
 #include <sstream>
@@ -186,7 +188,10 @@ void condense_clause_lits(FoTermArena& arena, std::vector<FoLit>& lits) {
 
 } // namespace
 
-bool normalize_clause_lits(FoTermArena& arena, std::vector<FoLit>& lits) {
+bool normalize_clause_lits(FoTermArena& arena,
+                           std::vector<FoLit>& lits,
+                           const FoArithContext* arith,
+                           bool shield_abstraction) {
     // 1. Destructive Equality Resolution (DER):
     //    `X != t ∨ C(X)` (where X does not occur in t)  <==>  `C(t)`!
     //    Bounded loop so nested chains `X != Y ∨ Y != c ∨ P(X)` collapse completely.
@@ -202,6 +207,9 @@ bool normalize_clause_lits(FoTermArena& arena, std::vector<FoLit>& lits) {
                 lits.erase(lits.begin() + static_cast<std::ptrdiff_t>(i));
                 der_changed = true;
                 break;
+            }
+            if (arith && shield_abstraction && arith->is_shielded_abstraction_lit(arena, lits, i)) {
+                continue;
             }
             FoTermId var_side = kNullTerm;
             FoTermId term_side = kNullTerm;
@@ -306,7 +314,11 @@ ClauseFV compute_clause_fv(const FoTermArena& arena, const std::vector<FoLit>& l
     return fv;
 }
 
-void finalize_clause_meta(const FoTermArena& arena, FoClause& cl, bool smart_selection) {
+void finalize_clause_meta(const FoTermArena& arena,
+                          FoClause& cl,
+                          bool smart_selection,
+                          const FoArithContext* arith,
+                          bool shield_abstraction) {
     uint32_t w = 0;
     for (const FoLit& l : cl.lits) {
         w += arena.weight_of(l.lhs);
@@ -345,6 +357,9 @@ void finalize_clause_meta(const FoTermArena& arena, FoClause& cl, bool smart_sel
     for (size_t i = 0; i < cl.lits.size(); ++i) {
         const FoLit& l = cl.lits[i];
         if (!l.positive) {
+            if (arith && shield_abstraction && arith->is_shielded_abstraction_lit(arena, cl.lits, i)) {
+                continue;
+            }
             const bool ground = arena.is_ground(l.lhs) && (!l.is_eq || arena.is_ground(l.rhs));
             if (smart_selection && !ground && (l.is_eq || is_all_var_args(l.lhs))) {
                 bool dominated_by_pos = false;

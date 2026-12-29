@@ -12,7 +12,16 @@
 #include <unordered_set>
 #include <vector>
 
+namespace helix {
+class HelixSolver;
+class Theory;
+} // namespace helix
+
 namespace helix::fo {
+
+// Clone all user sorts, datatypes, defined sorts, and uninterpreted function declarations
+// from `src` Theory into a fresh isolated `HelixSolver`.
+void clone_theory_decls_for_fo(const Theory& src, HelixSolver& dst);
 
 // AVATAR propositional splitting engine backed by Helix's CadicalSolver
 // (inspired by Vampire Saturation/Splitter), with optional AVATAR-modulo-Helix
@@ -46,13 +55,17 @@ public:
         std::vector<uint32_t> removed_comps;
         // Populated iff `sat_unsat` is true: sorted unique input assertion indices.
         std::vector<uint32_t> unsat_origins;
+        // Populated iff `sat_unsat` is true and proof IDs were supplied.
+        std::vector<uint32_t> unsat_proof_ids;
+        bool theory_involved = false;
     };
 
     // Split a clause `lits ← parent_splits` into variable-disjoint components if it has >= 2 components.
     SplitOutcome try_split(FoTermArena& arena,
                            const std::vector<FoLit>& lits,
                            const std::vector<uint32_t>& parent_splits,
-                           const std::vector<uint32_t>& clause_origins);
+                           const std::vector<uint32_t>& clause_origins,
+                           uint32_t clause_proof_id = 0);
 
     // Feed a derived unit ground literal `lit ← parent_splits` into CaDiCaL if its atom is
     // already tracked as an AVATAR ground component (or when `intern_if_theory` is true and
@@ -62,11 +75,13 @@ public:
                                        const FoLit& lit,
                                        const std::vector<uint32_t>& parent_splits,
                                        const std::vector<uint32_t>& clause_origins,
-                                       bool intern_if_theory = false);
+                                       bool intern_if_theory = false,
+                                       uint32_t clause_proof_id = 0);
 
     // Assert empty-clause conflict `⊥ ← splits` into CaDiCaL and sync model.
     SplitOutcome handle_empty_clause(const std::vector<uint32_t>& splits,
-                                     const std::vector<uint32_t>& clause_origins);
+                                     const std::vector<uint32_t>& clause_origins,
+                                     uint32_t clause_proof_id = 0);
 
     // Explicitly run the AVATAR-modulo-Helix check on the current SAT model (e.g. after batch init).
     SplitOutcome check_theory_model();
@@ -80,6 +95,12 @@ public:
         return comp_lits_.at(comp_id);
     }
 
+    // Proof step ID of the split that first introduced `comp_id` (0 if not tracked).
+    uint32_t comp_intro_proof_id(uint32_t comp_id) const noexcept {
+        auto it = comp_intro_proof_id_.find(comp_id);
+        return (it != comp_intro_proof_id_.end()) ? it->second : 0u;
+    }
+
     uint64_t num_splits() const noexcept { return num_splits_; }
     uint64_t num_sat_conflicts() const noexcept { return num_sat_conflicts_; }
     uint64_t num_theory_conflicts() const noexcept { return num_theory_conflicts_; }
@@ -88,10 +109,13 @@ private:
     struct SatClauseRec {
         std::vector<int32_t> lits;
         std::vector<uint32_t> origins;
+        uint32_t proof_id = 0;
+        bool is_theory_conflict = false;
     };
     struct UnitFactRec {
         int8_t sign = 0;
         std::vector<uint32_t> origins;
+        uint32_t proof_id = 0;
     };
     struct TheoryOracle;
 
@@ -100,8 +124,12 @@ private:
         return (comp_id & 1u) ? -v : v;
     }
 
-    void add_sat_clause(std::vector<int32_t> lits, const std::vector<uint32_t>& origins);
-    std::vector<uint32_t> extract_sat_unsat_origins() const;
+    void add_sat_clause(std::vector<int32_t> lits,
+                        const std::vector<uint32_t>& origins,
+                        uint32_t proof_id = 0,
+                        bool is_theory_conflict = false);
+    std::vector<uint32_t> extract_sat_unsat_origins(std::vector<uint32_t>* out_proof_ids = nullptr,
+                                                    bool* out_theory_involved = nullptr) const;
 
     // Canonicalize a component and return its component ID (allocating a SAT var if new).
     uint32_t intern_component(FoTermArena& arena, std::vector<FoLit> comp_lits);
@@ -128,6 +156,8 @@ private:
     std::unordered_map<std::string, UnitFactRec> unit_ground_facts_;
     // comp_id -> canonical literals
     std::unordered_map<uint32_t, std::vector<FoLit>> comp_lits_;
+    std::unordered_map<uint32_t, uint32_t> comp_intro_proof_id_;
+    bool has_proof_ids_ = false;
     // Track which comp_ids actually have clauses associated (positive & negative ground twins)
     std::vector<uint32_t> known_comps_;
     // Track ground SAT variables for AVATAR-modulo-Helix (populated ONLY when `tctx_->has_theory`)
