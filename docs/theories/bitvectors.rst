@@ -7,7 +7,8 @@ Components
 ----------
 
 * ``fast_bv.hpp``: Zero-heap-allocation 64-bit inline bit-vector representation with transparent GMP fallback for widths > 64.
-* ``bv_rewriter.{hpp,cpp}`` & ``bv_preproc.{hpp,cpp}``: DAG-preserving BV/Core/Array rewriting, native SMT-LIB 2.6 overflow predicates, ``flatten_and``, embedded constraints, and propositional-skeleton preprocessing.
+* ``bv_rewriter*.cpp`` & ``bv_preproc.{hpp,cpp}``: Modular DAG-preserving BV/Core/Array rewriting (``core``, ``arith``, ``bitops``), native SMT-LIB 2.6 overflow predicates, ``flatten_and``, embedded constraints, and propositional-skeleton preprocessing.
+* ``bv_theory*.cpp``: Modular solver driver split across ``bv_theory.cpp``, ``bv_theory_encode.cpp``, ``bv_theory_refine.cpp``, and ``bv_theory_model.cpp`` (sharing extensional value equality & finite-domain enumeration via ``src/logic/model_value_utils.{hpp,cpp}``).
 * ``aig.{hpp,cpp}`` & ``bitblaster.{hpp,cpp}``: Compact linear-probing AIG unique table, incremental ``LevelMode`` Tseitin CNF encoder, barrel shifters, shared restoring division circuits, and native overflow circuits.
 * ``bv_fun_solver.{hpp,cpp}`` & ``bv_array_solver.{hpp,cpp}``: Modular lemmas-on-demand UF and Array refinement with zero-string-alloc ``BvValKey`` hashing, store-chain jumping, and canonical lemma deduplication.
 * ``bv_sls.{hpp,cpp}``: Verified propagation-based stochastic local search for pure ``QF_BV``.

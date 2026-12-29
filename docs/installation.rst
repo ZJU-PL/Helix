@@ -69,6 +69,8 @@ Built executables in ``build/<preset>/src/``:
 * ``helix_proofcheck`` — Standalone proof checker (``--resolute``, ``--alethe``, ``--legacy``, ``--lrat``)
 * ``libhelix.{dylib,so,dll}`` — Shared library for C/Python FFI (when ``HELIX_BUILD_SHARED=ON``)
 
+Note that ``src/CMakeLists.txt`` is modularized into per-directory ``CMakeLists.txt`` files and compiles ``helix_core`` as an umbrella over 10 strictly-acyclic static sub-libraries (``helix_cdcl``, ``helix_fmb``, ``helix_ef``, ``helix_opt``, ``helix_chc``, ``helix_sygus``, ``helix_induct``, ``helix_fo``, ``helix_tptp``, ``helix_dimacs``).
+
 Custom Dependency Prefixes & Offline Builds
 -------------------------------------------
 
@@ -103,6 +105,9 @@ All options are declared in ``CMakeLists.txt``:
    * - ``HELIX_ENABLE_LTO_CACHE``
      - ``ON``
      - Enable ThinLTO linker cache for fast incremental Release links
+   * - ``HELIX_ENABLE_LTO_TESTS``
+     - ``OFF``
+     - Enable LTO compilation on unit/API test sources when ``HELIX_ENABLE_LTO=ON``
    * - ``HELIX_ENABLE_PCH``
      - ``ON``
      - Use precompiled C++20 STL headers to speed up builds

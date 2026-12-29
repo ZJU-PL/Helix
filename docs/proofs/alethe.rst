@@ -7,7 +7,7 @@ Helix can export its native Resolute (``ProofMode::FULL``) proof DAGs into the s
 * `lean-smt <https://github.com/ufmg-smite/lean-smt>`_ (Lean 4 proof replay)
 * Isabelle/HOL and SMTCoq conventions
 
-Implementation lives in ``src/proof/alethe_proof.{hpp,cpp}``.
+Implementation lives in ``src/proof/alethe_proof.{hpp,cpp}`` (split into ``alethe_proof_core.cpp``, ``alethe_proof_deriv.cpp``, ``alethe_proof_bridges.cpp``, and ``alethe_proof_check.cpp``).
 
 Generating & Checking Alethe Proofs
 -----------------------------------

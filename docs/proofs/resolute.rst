@@ -1,7 +1,7 @@
 Native Resolute Proofs
 ======================
 
-Helix's native proof calculus is **Resolute** (implemented in ``src/proof/resolute_rules.{hpp,cpp}``), inspired by `SMTInterpol <https://github.com/ultimate-pa/smtinterpol>`_'s Resolute format.
+Helix's native proof calculus is **Resolute** (implemented in ``src/proof/resolute_rules.{hpp,cpp}``, split into ``resolute_rules_prop.cpp``, ``resolute_rules_arith.cpp``, and ``resolute_rules_theory.cpp``), inspired by `SMTInterpol <https://github.com/ultimate-pa/smtinterpol>`_'s Resolute format.
 
 Generating & Checking
 ---------------------
@@ -21,7 +21,7 @@ In strict mode (``--no-oracle``), ``ResoluteChecker``:
 Rule Categories
 ---------------
 
-Exact rule names registered in ``src/proof/resolute_rules.cpp``:
+Exact rule names registered in ``src/proof/resolute_rules*.cpp``:
 
 Structural Rules
 ^^^^^^^^^^^^^^^^

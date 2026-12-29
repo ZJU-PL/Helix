@@ -9,7 +9,7 @@ Helix options can be configured in three ways:
 
       ./build/release/src/helix -o sat-solver=cadical -o core.minimize=true input.smt2
 
-   Shorthand flags also exist for common options (e.g. ``-t`` → ``:timeout``, ``-l`` → ``:reproducible-resource-limit``, ``-r`` → ``:random-seed``, ``-no-success`` → ``:print-success false``, ``--check-models``, ``--strings-fmf``, ``--strings-sat-bmc``).
+   Shorthand flags also exist for common options (e.g. ``-t`` → ``:timeout``, ``-l`` → ``:reproducible-resource-limit``, ``-r`` → ``:random-seed``, ``-no-success`` → ``:print-success false``, ``--check-models``, ``--model-cores``, ``--strings-fmf``, ``--strings-sat-bmc``, ``--sygus-inst``, ``--sygus-inference``, ``--sygus-enum``, ``--check-synth-sol``, ``--produce-abducts``, ``--check-abducts``, ``--induct``, ``--fmb``, ``--fo-sup``, ``--fo-sine``).
 2. **SMT-LIB 2 command**: ``(set-option :<name> <value>)`` and ``(get-option :<name>)``.
 3. **C / C++ / Python APIs**: via ``Helix_set_param_value``, ``context::set_param``, ``solver::set_params``, ``hx.set_param(...)``, or ``hx.Context(...)``. Underscores are normalized to hyphens (e.g. ``produce_interpolants`` → ``:produce-interpolants``), and Z3-style aliases are accepted:
 
@@ -102,6 +102,18 @@ Production, Verification & Interactive Modes
      - bool
      - ``false``
      - Allow partial models (omit unconstrained symbols)
+   * - ``:model-cores``
+     - enum
+     - ``"none"``
+     - Restrict ``(get-model)`` output to a model core: ``none``, ``simple``, or ``non-implied``
+   * - ``:timeout-core-timeout``
+     - int
+     - ``1000``
+     - Per-subsolver timeout in ms for ``(get-timeout-core)`` (≥ 0)
+   * - ``:print-cores-full``
+     - bool
+     - ``false``
+     - Print full assertion terms instead of ``:named`` labels in timeout cores
    * - ``:model-check-mode``
      - bool
      - ``false``
@@ -562,3 +574,125 @@ Constrained Horn Clauses (CHC / Horn)
      - int
      - ``6``
      - Maximum escalation rounds for CHC portfolio (``0`` = single round only)
+
+SyGuS, Abduction & SyGuS-Inst
+-----------------------------
+
+.. list-table::
+   :header-rows: 1
+
+   * - Option
+     - Type
+     - Default
+     - Description
+   * - ``:sygus-add-const-grammar``
+     - bool
+     - ``true``
+     - Allow constants in synthesized grammars
+   * - ``:sygus-min-grammar``
+     - bool
+     - ``true``
+     - Minimize default grammars before synthesis
+   * - ``:sygus-rewriter``
+     - enum
+     - ``"extended"``
+     - Rewriter level used in SyGuS/abduction/``find-synth``: ``extended``, ``basic``, or ``none``
+   * - ``:sygus-repair-const``
+     - bool
+     - ``true``
+     - Repair integer/real/BV constants during CEGIS
+   * - ``:sygus-stream``
+     - bool
+     - ``false``
+     - Stream multiple solutions during synthesis
+   * - ``:sygus-max-size``
+     - int
+     - ``0``
+     - Maximum AST size for enumerative synthesis (``0`` = unlimited, ≥ 0)
+   * - ``:sygus-pbe``
+     - bool
+     - ``true``
+     - Enable Programming-by-Examples (PBE) unification solver
+   * - ``:sygus-unif``
+     - bool
+     - ``true``
+     - Enable divide-and-conquer unification (``CegisUnif``)
+   * - ``:sygus-si``
+     - bool
+     - ``true``
+     - Enable single-invocation (``SingleInvSolver``) fast path
+   * - ``:sygus-inv-chc``
+     - bool
+     - ``true``
+     - Try the CHC invariant bridge for ``inv-constraint`` problems
+   * - ``:sygus-grammar-use-disj``
+     - bool
+     - ``true``
+     - Include disjunctions in generated abduction grammars
+   * - ``:sygus-filter-sol``
+     - enum
+     - ``"none"``
+     - Filter redundant solutions: ``none``, ``strong``, or ``weak``
+   * - ``:sygus-enum``
+     - enum
+     - ``"auto"``
+     - AST enumerator backend: ``auto``, ``fast``, or ``smart``
+   * - ``:check-synth-sol``
+     - bool
+     - ``false``
+     - Independently verify every synthesized SyGuS solution
+   * - ``:produce-abducts``
+     - bool
+     - ``false``
+     - Enable ``(get-abduct)`` / ``(get-abduct-next)``
+   * - ``:check-abducts``
+     - bool
+     - ``false``
+     - Independently verify every produced abduct
+   * - ``:sygus-inst``
+     - enum
+     - ``"auto"``
+     - SyGuS-driven quantifier instantiation: ``off``, ``auto``, ``on``, or ``only``
+   * - ``:sygus-inst-mode``
+     - enum
+     - ``"priority-inst"``
+     - Scheduling mode for ``sygus-inst``: ``priority-inst``, ``priority-eval``, or ``interleave``
+   * - ``:sygus-inst-scope``
+     - enum
+     - ``"in"``
+     - Active quantifier scope: ``in``, ``out``, or ``both``
+   * - ``:sygus-inst-term-sel``
+     - enum
+     - ``"min"``
+     - Candidate term selection policy: ``min``, ``max``, or ``both``
+   * - ``:sygus-inference``
+     - enum
+     - ``"off"``
+     - Function inference mode for quantified/UF problems: ``off``, ``try``, or ``on``
+
+Standalone Quantified & First-Order Engines
+-------------------------------------------
+
+.. list-table::
+   :header-rows: 1
+
+   * - Option
+     - Type
+     - Default
+     - Description
+   * - ``:induct-mode``
+     - enum
+     - ``"off"``
+     - Black-box structural/functional/integer induction engine: ``off``, ``try``, or ``only`` (aliases: ``false``, ``true``, ``on``)
+   * - ``:fmb-mode``
+     - enum
+     - ``"off"``
+     - Standalone Finite Model Builder: ``off``, ``try``, or ``only`` (aliases: ``false``, ``true``, ``on``)
+   * - ``:fo-sup-mode``
+     - enum
+     - ``"off"``
+     - Standalone First-Order Superposition + AVATAR engine: ``off``, ``try``, or ``only`` (aliases: ``false``, ``true``, ``on``)
+   * - ``:fo-sine``
+     - bool
+     - ``false``
+     - Enable SInE premise filtering inside ``:fo-sup-mode``

@@ -141,6 +141,52 @@ Constrained Horn Clauses (CHC)
 
 Run with ``./build/release/src/helix -horn chc.smt2`` or ``-o chc.engine=spacer``.
 
+Finite Fields (``QF_FF``)
+^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. code-block:: lisp
+
+   (set-logic QF_FF)
+   (set-option :produce-models true)
+   (declare-const x (_ FiniteField 7))
+   (assert (= (ff.add (ff.mul x x) (as ff1 (_ FiniteField 7))) (as ff0 (_ FiniteField 7))))
+   (check-sat)
+
+SyGuS Synthesis
+^^^^^^^^^^^^^^^
+
+.. code-block:: lisp
+
+   (set-logic LIA)
+   (synth-fun max2 ((x Int) (y Int)) Int)
+   (declare-var x Int)
+   (declare-var y Int)
+   (constraint (>= (max2 x y) x))
+   (constraint (>= (max2 x y) y))
+   (constraint (or (= (max2 x y) x) (= (max2 x y) y)))
+   (check-synth)
+
+Run with ``./build/release/src/helix -sygus --check-synth-sol synth.sl``.
+
+Abduction & ``find-synth``
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. code-block:: lisp
+
+   (set-logic QF_LIA)
+   (set-option :produce-abducts true)
+   (declare-const x Int)
+   (assert (>= x 0))
+   (get-abduct A (>= x 5))
+
+TPTP (CNF / FOF / TFF / TF1)
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. code-block:: bash
+
+   ./build/release/src/helix --tptp-print-proof problem.p
+   ./build/release/src/helix --tptp-print-model sat_problem.p
+
 Craig Interpolation & Proofs
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
@@ -167,6 +213,6 @@ Verify proofs using ``helix_proofcheck``:
 API Examples
 ------------
 
-* **C++ API**: :doc:`docs/api/cpp.md </api/cpp>` and ``tests/api/test_cpp_api.cpp``
-* **C API**: :doc:`docs/api/c.md </api/c>` and ``tests/api/test_c_api.c``
-* **Python API**: :doc:`docs/api/python.md </api/python>` and ``tests/api/test_python_api_*.py``
+* **C++ API**: :doc:`C++ API </api/cpp>` and ``tests/api/test_cpp_api.cpp``
+* **C API**: :doc:`C API </api/c>` and ``tests/api/test_c_api.c``
+* **Python API**: :doc:`Python API </api/python>` and ``tests/api/test_python_api_*.py``

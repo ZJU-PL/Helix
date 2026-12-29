@@ -11,6 +11,7 @@ Upstream Projects & Algorithmic Inspirations
 3. **`Yices 2 <https://github.com/SRI-CSL/yices2>`_** (GPL-3.0) — Architectural inspiration for Helix's independent MCSAT engine for nonlinear real and integer arithmetic.
 4. **`cvc5 <https://github.com/cvc5/cvc5>`_** (BSD-3-Clause) — Inspiration for the stratified string theory pipeline, Alethe proof export conventions, and the C++ ``PortfolioDriver``.
 5. **`Z3 <https://github.com/Z3Prover/z3>`_** (MIT) — API compatibility target for C/C++/Python bindings, ``Optimize``, ``Fixedpoint``, and ``UserPropagator``.
+6. **`Vampire <https://vprover.github.io/>`_** & **Paradox** — Architectural inspiration for Helix's standalone Finite Model Builder (``src/fmb/``), Superposition + AVATAR engine (``src/fo/``), SInE premise filtering, and structural/functional induction (``src/induct/``).
 
 Bundled & External Libraries
 ----------------------------

@@ -8,8 +8,8 @@ Architecture
 
 The ``StringTheory`` pipeline combines cvc5's stratified strategy with specialized refutation and word-equation sub-solvers:
 
-* ``base_solver`` & ``core_solver``: Normal forms, word-equation splitting, length reasoning, and model consistency.
-* ``extf_solver`` & ``string_reductions``: Reductions for extended string functions (``str.replace_all``, ``str.indexof``, ``str.to_int``, ``str.from_int``, etc.; gated by ``:strings-exp``).
+* ``base_solver`` & ``core_solver``: Normal forms, word-equation splitting, unary projection, KMP/ground-folding, length reasoning, and model consistency.
+* ``extf_solver`` & ``string_reductions``: Reductions for extended string functions (``str.replace_all``, ``str.indexof``, ``str.to_int``, ``str.from_int``, etc.; gated by ``:strings-exp``) with substr/regex avoidance and general loop reduction.
 * ``regexp_solver`` & ``symbolic_derive``: Regular-expression membership solving via symbolic derivatives.
 * ``regex_length_abs``: Regular-expression length abstraction (``:strings-len-abs``).
 * ``parikh_refuter``: Parikh-image / character-count refutation (``:strings-parikh``).
@@ -58,4 +58,4 @@ Key Options & Portfolio Tips
      - ``false``
      - CaDiCaL bounded SAT solver for word equations
 
-For single-query benchmarks, ``--use-portfolio`` automatically runs a 4-stage string portfolio (``default-fast`` → ``fmf`` → ``sat-bmc`` → ``default-deep`` with ``:strings-split-limit=50000``). See :doc:`Binary Documentation </binary/binary>`.
+For single-query benchmarks, ``--use-portfolio`` automatically runs a two-round, 6-stage string portfolio (fast probe: ``default-fast`` → ``fmf-fast`` → ``sat-bmc-fast``; deep dive: ``fmf-deep`` → ``sat-bmc-deep`` → ``default-deep`` with ``:strings-split-limit=100000``). See :doc:`Binary Documentation </binary/binary>`.

@@ -86,6 +86,9 @@ Helix's Python API exports Z3-compatible constructors and helpers across theorie
 * **Bit-Vectors**: ``BitVec``, ``BitVecs``, ``BitVecVal``, ``Concat``, ``Extract``, ``ZeroExt``, ``SignExt``, ``RotateLeft``, ``RotateRight``, ``ULT``, ``ULE``, ``UGT``, ``UGE``, ``BV2Int``, ``Int2BV``
 * **Arrays & Datatypes**: ``Array``, ``Select``, ``Store``, ``K`` (constant array), ``Datatype``, ``EnumSort``, ``TupleSort``
 * **Floating-Point**: ``FPSort``, ``Float16``, ``Float32``, ``Float64``, ``FP``, ``FPVal``, ``RNE``, ``RNA``, ``RTP``, ``RTN``, ``RTZ``, ``fpAdd``, ``fpSub``, ``fpMul``, ``fpDiv``, ``fpFMA``, ``fpSqrt``
+* **Finite Fields**: ``FiniteFieldSort``, ``FiniteFieldVal``, ``FiniteField``, ``FiniteFields``, ``FiniteFieldVector``, ``FFNeg``, ``FFAdd``, ``FFSub``, ``FFMul``, ``FFBitsum``, ``is_ff_sort``, ``is_ff``, ``is_ff_value``
+* **SyGuS & Abduction**: ``SyGuS``, ``SyGuSGrammar`` (``add_nt``, ``add_rule``, ``add_rules``, ``add_op_rule``, ``add_any_constant``, ``add_any_variable``), ``synth_solution``, ``synth_no_solution``, ``synth_unknown``, ``Solver.abduct``, ``Solver.abduct_next``
+* **Model Cores & Blocking**: ``Solver.block_model``, ``Solver.block_model_values``, ``Solver.model_core_string``, ``Solver.timeout_core``
 * **Quantifiers & Solvers**: ``ForAll``, ``Exists``, ``Solver``, ``SolverFor(logic)``, ``Optimize``, ``Fixedpoint``, ``Tactic``, ``Goal``, ``Probe``
 * **Contexts & Params**: ``Context``, ``main_ctx()``, ``set_param``, ``get_param``, ``reset_params``
 
@@ -101,4 +104,4 @@ Troubleshooting
 
 * **Library not found**: Confirm ``libhelix`` is built (``HELIX_BUILD_SHARED=ON``) or export ``HELIX_LIBRARY_PATH``.
 * **Running Python API tests**: Run ``ctest --preset release -R python`` after building.
-* **API tests reference**: Browse ``tests/api/test_python_api_*.py`` (``core``, ``solver``, ``fp``, ``opt``, ``fixedpoint``, ``parity_and_stress``).
+* **API tests reference**: Browse ``tests/api/test_python_api_*.py`` (``core``, ``solver``, ``ff``, ``fp``, ``opt``, ``fixedpoint``, ``parity_and_stress``).

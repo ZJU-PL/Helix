@@ -1,48 +1,109 @@
 Helix Architecture
 ==================
 
-Helix uses a multi-engine SMT architecture behind a unified SMT-LIB 2.6 front-end (``src/smtlib2/``, plus optional ``PortfolioDriver`` and ``DIMACS``/``WCNF``/``OPB``/``LP`` parsers) and C/C++/Python APIs (``include/helix/``, ``src/api/``, ``src/api/python/helix/``):
+Helix uses a multi-engine SMT, synthesis, and first-order ATP architecture behind unified front-ends (``src/smtlib2/``, ``src/tptp/``, ``src/dimacs/``, ``src/opt/opt_parse.*``, plus the staged C++ ``PortfolioDriver``) and C/C++/Python APIs (``include/helix/``, ``src/api/``, ``src/api/python/helix/``).
+
+Strictly-Acyclic Static Sub-Libraries
+-------------------------------------
+
+``src/CMakeLists.txt`` decomposes the core into 10 strictly-acyclic static sub-libraries linked under the umbrella target ``helix_core`` (``Helix::core``), decoupled through type-erased ``ErasedEngineSlot`` handles and the ``SideEngineHooks`` dispatch table (``src/smtlib2/side_engine_hooks.{hpp,cpp}``, registered by ``src/smtlib2/side_engine_registry.cpp``):
+
+.. list-table::
+   :header-rows: 1
+
+   * - Target
+     - Depends On
+     - Contents
+   * - ``helix_cdcl`` (``Helix::cdcl``)
+     - CaDiCaL, GMP, optional LibPoly/MPFR/Kissat/CMS
+     - ``logic/``, ``option/``, ``dpll/``, ``sat/``, ``convert/``, ``theory/`` (including ``nl/``), ``model/``, ``mcsat/``, ``proof/``, ``interpolate/``, ``util/``, ``smtlib2/``
+   * - ``helix_fmb`` (``Helix::fmb``)
+     - ``helix_cdcl``
+     - Standalone Finite Model Builder (``src/fmb/``)
+   * - ``helix_ef`` (``Helix::ef``)
+     - ``helix_cdcl``
+     - Exists-Forall CEGAR & QSAT solvers (``src/exists_forall/``)
+   * - ``helix_opt`` (``Helix::opt``)
+     - ``helix_cdcl``
+     - MaxSMT / OMT engine and WCNF/OPB/LP parsers (``src/opt/``)
+   * - ``helix_chc`` (``Helix::chc``)
+     - ``helix_cdcl``, ``helix_opt``
+     - Constrained Horn Clause portfolio (``src/chc/``)
+   * - ``helix_sygus`` (``Helix::sygus``)
+     - ``helix_cdcl``, ``helix_chc``
+     - SyGuS-IF 2.1 synthesis, abduction, ``find-synth``, ``:sygus-inference`` (``src/sygus/``)
+   * - ``helix_induct`` (``Helix::induct``)
+     - ``helix_cdcl``
+     - Structural, functional, and integer induction (``src/induct/``)
+   * - ``helix_fo`` (``Helix::fo``)
+     - ``helix_cdcl``
+     - First-order Superposition + AVATAR (``src/fo/``)
+   * - ``helix_tptp`` (``Helix::tptp``)
+     - ``helix_cdcl``, ``helix_fmb``
+     - TPTP CNF/FOF/TFF/TF1 frontend & SZS driver (``src/tptp/``)
+   * - ``helix_dimacs`` (``Helix::dimacs``)
+     - ``helix_cdcl``
+     - DIMACS CNF parser (``src/dimacs/``)
+
+``helix_fo`` and ``helix_induct`` communicate through cross-peer hooks in ``SideEngineHooks`` to avoid circular dependencies.
+
+Major Solver Engines
+--------------------
 
 1. **Core CDCL(T) Engine** (used for ``UF``, ``LIA``/``LRA``/``LIRA``, ``IDL``/``RDL``, ``NIA``/``NRA`` fallback, ``Array``, ``DataType``, ``String``/``RegLan``, quantified formulas, user propagators, and queries requiring Resolute/Alethe proofs or interpolants):
 
+   * ``logic/``: Hash-consed terms, sorts, ``Logics``, ``FormulaFeatures`` scanner, ``TermTranslator``, and unified extensional model value utilities (``model_value_utils.{hpp,cpp}``).
    * ``dpll/``: 2-watched-literal CDCL solver with recursive learnt-clause minimization and decoupled sparse ``core_ids`` tracking for unsat cores / assumptions.
-   * ``theory/cclosure/``: Congruence closure with affine offset classes, lazy two-level trigger network (``cc_triggers``), array weak-congruence paths (``array_theory``, ``weak_congruence_path``), and algebraic datatypes (``datatype_theory``).
+   * ``theory/cclosure/``: Congruence closure with POD arenas, incremental ``FlatSigTable`` backtracking, ``DistinctGroup``, lazy explanation, affine offset classes, lazy two-level trigger network (``cc_triggers``), array weak-congruence paths (``array_theory``, ``weak_congruence_path``), and algebraic datatypes (``datatype_theory``).
    * ``theory/difflogic/``: Dedicated fast path for ``QF_IDL`` / ``QF_RDL``.
-   * ``theory/linar/``: Dual simplex with ``SOIPivoter`` and incremental-linearization ``nonlinear_solve`` (Sturm isolation, Rational Root Theorem, modular UNSAT checks, hyperbolic factoring, ICP).
-   * ``theory/strings/``: Native incremental SMT-LIB 2.6 ``String`` & ``RegLan`` solver (``base_solver``, ``core_solver``, ``extf_solver``, ``regexp_solver``, ``symbolic_derive``, ``regex_length_abs``, ``parikh_refuter``, ``periodic_rewriter``, ``morphism_solver``, ``bounded_sat_weq``, and geometric FMF).
-   * ``theory/quant/``: Conflict-driven hash-consed DAWG + bytecode ``EMatching`` engine + multi-sort MBQI/CEGAR.
+   * ``theory/linar/``: Dual simplex with ``SOIPivoter``, modularized across ``linar_solve.cpp``, ``linar_propagate.cpp``, ``linar_cuts.cpp``, ``diophantine_systems.cpp``, ``integrality_constraints.cpp``, and ``offset_equalities.cpp``.
+   * ``theory/nl/``: Split-out incremental-linearization nonlinear arithmetic solver (``nonlinear_solve``, ``nl_icp``, ``nia_bv_approx``) with Sturm isolation, Rational Root Theorem, modular UNSAT checks, hyperbolic factoring, and Candidate ICP.
+   * ``theory/strings/``: Native incremental SMT-LIB 2.6 ``String`` & ``RegLan`` solver (``base_solver``, ``core_solver``, ``extf_solver``, ``regexp_solver``, ``symbolic_derive``, ``regex_length_abs``, ``parikh_refuter``, ``periodic_rewriter``, ``morphism_solver``, ``bounded_sat_weq``, unary projection, KMP/ground-fold, general loop reduction, and geometric FMF).
+   * ``theory/quant/``: Conflict-driven hash-consed DAWG + bytecode ``EMatching`` engine, UNSAT-only ``CegqiEngine`` (``cegqi.{hpp,cpp}``), ``SygusInstEngine`` (``sygus_inst.{hpp,cpp}``), and multi-sort MBQI/CEGAR.
    * ``theory/user_propagator.{hpp,cpp}``: Callback-based custom theory propagator plugin (``push``, ``pop``, ``fixed``, ``final``, ``eq``, ``diseq``, ``created``, ``decide``, ``next_split``).
    * ``exists_forall/``: ``EfSolver`` (Exists-Forall CEGAR with Model-Based Projection from ``src/model/mbp/``) and optional ``QsatSolver``.
    * ``interpolate/``: Proof-level Craig interpolation (``la_interpolator``, ``eq_interpolator``, ``cc_interpolator``, ``array_interpolator``, ``datatype_interpolator``, ``aux_function_remover``, ``interpolant_purifier``) with symbol-locality and satisfiability self-check.
-   * ``proof/``: Resolute proof emission (``resolute_rules``), ``AletheProof`` exporter & checker, ``ProofSimplifier`` (``RecyclePivots`` + ``LowerUnits`` + DAG CSE), ``ModelProver``, and standalone ``helix_proofcheck``.
+   * ``proof/``: Modularized Resolute proof emission (``resolute_rules_{prop,arith,theory}.cpp``), ``AletheProof`` exporter & checker (``alethe_proof_{core,deriv,bridges,check}.cpp``), ``ProofSimplifier`` (``RecyclePivots`` + ``LowerUnits`` + DAG CSE), ``ModelProver``, and standalone ``helix_proofcheck``.
+   * ``smtlib2/``: Consolidated ``HelixSolver`` backend state (``solver_backend_state.hpp``) split across ``helix_solver.cpp``, ``helix_solver_model.cpp``, ``helix_solver_proof_core.cpp``, and ``helix_solver_side_engines.cpp``, plus ``portfolio_driver.{hpp,cpp}``.
 
 2. **Independent Bit-Vector & Floating-Point Stack** (``src/theory/bv/`` & ``src/theory/fp/``, used for non-Resolute-proof / non-interpolant ``BV``/``QF_BV``/``QF_ABV``/``QF_UFBV``/``QF_AUFBV``/``UFBV`` and ``FP``/``BVFP`` queries, including models, assignments, unsat cores, unsat assumptions, and ``QF_BV`` LRAT proofs):
 
    * ``fast_bv.hpp``: Zero-heap-allocation 64-bit inline bit-vector representation with transparent GMP fallback above 64 bits.
-   * ``bv_rewriter.{hpp,cpp}`` & ``bv_preproc.{hpp,cpp}``: DAG-preserving BV/Core/Array rewriting, native ``bv*o`` overflow ops, ``flatten_and``, embedded constraints, and propositional-skeleton preprocessing.
+   * ``bv_rewriter*.cpp`` & ``bv_preproc.{hpp,cpp}``: Modular DAG-preserving BV/Core/Array rewriting (``core``, ``arith``, ``bitops``), native ``bv*o`` overflow ops, ``flatten_and``, embedded constraints, and propositional-skeleton preprocessing.
    * ``aig.{hpp,cpp}`` & ``bitblaster.{hpp,cpp}``: Compact linear-probing AIG unique table, incremental ``LevelMode`` Tseitin CNF encoder, barrel shifters, shared restoring division circuits, and native overflow predicates.
    * ``bv_fun_solver.{hpp,cpp}`` & ``bv_array_solver.{hpp,cpp}``: Modular lemmas-on-demand UF and Array refinement with zero-string-alloc ``BvValKey`` hashing, store-chain jumping, and canonical lemma deduplication.
    * ``bv_sls.{hpp,cpp}``: Verified propagation-based local search for pure ``QF_BV``.
-   * ``bv_inverter.{hpp,cpp}`` & ``bv_quant.{hpp,cpp}``: Full BV invertibility rules, quantifier body rewriting, generalized DER + exact bijective inverse elimination, connected-component miniscoping, functional Skolemization, ``@bqsk_*`` Skolem term reuse, UF macro templates (mode / projection / affine offset), and recursive nested MBQI.
+   * ``bv_inverter.{hpp,cpp}`` & ``bv_quant.{hpp,cpp}``: Full BV invertibility rules, quantifier body rewriting, generalized DER + exact bijective inverse elimination, connected-component miniscoping, functional Skolemization, ``@bqsk_*`` Skolem term reuse, UF macro templates, and recursive nested MBQI.
+   * ``bv_theory*.cpp``: Split across ``bv_theory.cpp``, ``bv_theory_encode.cpp``, ``bv_theory_refine.cpp``, and ``bv_theory_model.cpp`` (reusing ``logic/model_value_utils``).
    * ``theory/fp/``: Bit-accurate IEEE-754 **SymFPU** word-blasting (``fp_word_blaster``, ``fp_rewriter``, ``symfpu_wrapper``) plus optional **MPFR** concrete evaluation (``fp_value``).
    * ``src/sat/``: Pluggable ``SatSolver`` abstraction supporting **CaDiCaL** (≥ 3.0, with ASCII LRAT tracing via ``lrat_proof``), **Kissat**, and **CryptoMiniSat**.
 
-3. **Independent MCSAT Nonlinear Arithmetic Stack** (``src/mcsat/``, namespace ``helix::mcsat``, powered by **LibPoly**, used by default for non-proof/non-interpolant ``QF_NRA``, ``QF_NIA``, ``QF_NIRA``, and pure nonlinear arithmetic under ``ALL``, controllable via ``:mcsat`` = ``auto``/``on``/``off``):
+3. **Independent MCSAT Engine — Nonlinear Arithmetic & Finite Fields** (``src/mcsat/``, namespace ``helix::mcsat``, powered by **LibPoly**):
 
-   * ``mcsat_types.{hpp,cpp}`` & ``mcsat_term_table.{hpp,cpp}``: Independent signed-``TermId`` hash-consed term manager (``POLY_EQ0``, ``POLY_GE0``, ``ROOT_ATOM``, ``OR``, ``BOOL_EQ``, ``BOOL_ITE``, ``ARITH_ITE``) with canonical primitive integer polynomials, Int GCD / modular UNSAT checks, and RAII ``McsatValue`` over LibPoly algebraic numbers.
-   * ``variable_db.{hpp,cpp}``, ``trail.{hpp,cpp}``, ``var_queue.{hpp,cpp}``, ``watch_list_manager.{hpp,cpp}``: Unified Boolean + Arithmetic model trail with scoped base levels, VSIDS variable heap, two-tier target/best/model value caching, and 2-watched-variable constraint tracking.
-   * ``conflict.{hpp,cpp}`` & ``mcsat_solver.{hpp,cpp}``: Full MCSAT search loop with semantic conflict analysis, propagation resolution + substitution, ``[backjump-learn]`` / ``[backjump-decide]``, Luby partial/full restarts, incremental ``push``/``pop``, and assumption solving with ``unsat_assumption_indices``.
-   * ``bool_plugin.{hpp,cpp}``, ``ite_plugin.{hpp,cpp}``, ``uf_plugin.{hpp,cpp}``: 2-watched-literal Tseitin CNF BCP plugin, arithmetic ITE definition lemmas, and equality/UF graphs (``eq_graph``, ``weak_eq_graph``).
-   * ``na_feasible_set_db.{hpp,cpp}`` & ``na_plugin.{hpp,cpp}``: LibPoly-backed nonlinear arithmetic plugin with exact integer feasibility operations, QuickXplain minimal infeasible core extraction, base-level interval bound inference and learning, single-cell CAD projection (``ProjectionMap`` with reductum, square-free factorization, PSC / optional MGCD, root isolation, root-atom Thom derivative simplification), and ``QF_NIA`` floor/ceil integer branching speculation.
-   * ``preprocessor.{hpp,cpp}`` & ``helix_mcsat_bridge.{hpp,cpp}``: Scoped definitional equality elimination with exact algebraic model reconstruction, and an iterative memoized SMT-LIB 2.6 bridge supporting ``div``/``mod``/``/``/``abs``/``to_int``/``is_int``/``divisible``, exact ``--check-models`` verification, and ``(root-obj ...)`` formatting for irrational algebraic values.
+   * Used by default for non-proof/non-interpolant ``QF_NRA``, ``QF_NIA``, ``QF_NIRA``, ``QF_FF``, and applicable ``ALL`` formulas (controllable via ``:mcsat`` = ``auto``/``on``/``off``).
+   * ``mcsat_types``, ``mcsat_term_table``, ``variable_db``, ``trail``, ``var_queue``, ``watch_list_manager``, ``conflict``, ``mcsat_solver``: Hash-consed term manager, unified Boolean + Arithmetic + FF trail, VSIDS heap, semantic conflict analysis, Luby restarts, incremental ``push``/``pop``, and assumption solving.
+   * ``bool_plugin``, ``ite_plugin``, ``uf_plugin``: 2-watched-literal Tseitin CNF BCP, arithmetic ITE definitions, and equality/UF graphs (``eq_graph``, ``weak_eq_graph``).
+   * ``na_feasible_set_db`` & ``na_plugin``: LibPoly-backed nonlinear arithmetic with QuickXplain cores, interval bound learning, Brown variable ordering, Simplex model patching, single-cell CAD projection, and ``QF_NIA`` floor/ceil branching.
+   * ``ff_poly``, ``ff_feasible_set_db``, ``ff_plugin``: Prime finite-field ``QF_FF`` plugin with Cantor-Zassenhaus root finding (small-prime fast path + arbitrary-precision GMP primes), discrete feasible sets, RegSer/Euclidean conflict explanation, and GC integration.
+   * ``preprocessor`` & ``helix_mcsat_bridge``: Unconstrained simplification, scoped definitional equality elimination with exact algebraic model reconstruction, ``--check-models`` verification, and ``(root-obj ...)`` formatting.
 
-4. **Optimization Modulo Theories** (``src/opt/``):
+4. **Syntax-Guided Synthesis, Abduction & ``find-synth``** (``src/sygus/``):
 
-   * ``OptContext`` manages hard/soft constraints, tracked assertions, ``maximize``/``minimize``, and ``lex``/``box``/``pareto`` priorities.
-   * Backed by ``MaxSmt`` (``maxres``, ``rc2``, ``linear``, ``maxresw``, ``pd-maxres``, ``maxres-bin``, ``rc2bin``), ``OptSmt`` (``basic``, ``symba``), ``lp_relaxation``, ``sat_maxsat``, and ``WCNF``/``OPB``/``LP`` parsers (``opt_parse``).
+   * ``SygusSolver``, ``SygusAbductSolver``, ``FindSynthSolver``, and ``SygusInferenceSolver`` covering SyGuS-IF 2.1/1.0, invariant synthesis (with CHC bridge), PBE/unification divide-and-conquer, single-invocation solving, ``SmartAstEnumerator``, and ``--check-synth-sol`` / ``--check-abducts`` verification. See :doc:`SyGuS & Abduction </theories/sygus>`.
 
-5. **Constrained Horn Clause (CHC) Engine** (``src/chc/``):
+5. **Standalone Quantified & First-Order ATP Engines** (opt-in or auto-scheduled by ``PortfolioDriver``):
 
-   * ``ChcSolver`` orchestrates preprocessing, forward symbolic execution (``chc_symex``), bottom-up CEGAR with tree/template interpolation (``chc_cegar``, ``chc_tree_interp``, ``chc_template_interp``), Spacer-PDR with Inductive Unsat Cores & Global Guidance (``chc_spacer``, ``chc_spacer_iuc``, ``chc_global_guide``), k-Induction (``chc_kind``), TPA (``chc_tpa``), Bit-IC3 (``chc_bit_ic3*``), QuIC3 (``chc_quant_array*``), loop acceleration (``chc_accel``), and independent invariant verification (``chc_verifier``).
+   * ``src/fo/`` (``FoSolver``): Superposition + AVATAR-modulo-Helix saturation engine with SInE, KBO smart selection, UR resolution, ground CC, LRS, GVE/INE linear arithmetic, in-processing induction, sound pure-FO SAT, UNSAT cores, and TSTP proof traces.
+   * ``src/induct/`` (``InductSolver``): Black-box structural, functional, simultaneous-pair, and integer induction with QuickCheck lemma filtering, mandatory final soundness check, UNSAT cores, and TSTP proof skeletons.
+   * ``src/fmb/`` (``FmbSolver``): Paradox/Vampire-inspired Finite Model Builder with SortInference, Claessen monotonicity, symmetry breaking, UNSAT-core-guided multi-sorted search, enum-DT/small-UFBV support, and full model verification.
+   * ``src/tptp/`` (``TptpDriver``): Standalone CNF/FOF/TFF/TF1 parser, monomorphizer, SZS status driver, and FiniteModel/TSTP proof output. See :doc:`TPTP Frontend </theories/tptp>`.
 
-For user-facing documentation, see :doc:`docs/index.md </index>`.
+6. **Optimization Modulo Theories** (``src/opt/``):
+
+   * ``OptContext`` manages hard/soft constraints, tracked assertions, ``maximize``/``minimize``, and ``lex``/``box``/``pareto`` priorities, backed by ``MaxSmt``, ``OptSmt``, ``lp_relaxation``, ``sat_maxsat``, and ``WCNF``/``OPB``/``LP`` parsers (``opt_parse``).
+
+7. **Constrained Horn Clause (CHC) Engine** (``src/chc/``):
+
+   * ``ChcSolver`` orchestrates preprocessing, forward symbolic execution (``chc_symex``), bottom-up CEGAR with tree/template interpolation, Spacer-PDR with Inductive Unsat Cores & Global Guidance, k-Induction, TPA, Bit-IC3 (modularized across ``encode``, ``houdini``, ``reconstruct``), QuIC3, linear TS analysis/interpolation, loop acceleration, and independent invariant verification (``chc_verifier``).
+
+For user-facing documentation, see :doc:`Helix Documentation </index>`.

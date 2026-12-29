@@ -53,7 +53,7 @@ Core Classes
    * - ``helix::ast``
      - Base handle for reference-counted AST nodes
    * - ``helix::sort``
-     - Sorts (``bool_sort``, ``int_sort``, ``real_sort``, ``bv_sort``, ``array_sort``, ``uninterpreted_sort``, datatypes/tuples/enums)
+     - Sorts (``bool_sort``, ``int_sort``, ``real_sort``, ``bv_sort``, ``ff_sort``, ``array_sort``, ``uninterpreted_sort``, datatypes/tuples/enums)
    * - ``helix::func_decl``
      - Function, constant, and constructor declarations
    * - ``helix::expr``
@@ -69,7 +69,9 @@ Core Classes
    * - ``helix::stats``
      - Solver statistics snapshot
    * - ``helix::solver``
-     - Incremental SMT solver with ``add``, ``push``, ``pop``, ``reset``, ``check``, ``get_model``, ``unsat_core``, ``proof``, ``proof_string``, ``interpolants``, ``from_string``, ``interrupt``
+     - Incremental SMT solver with ``add``, ``push``, ``pop``, ``reset``, ``check``, ``get_model``, ``model_core_string``, ``block_model``, ``block_model_values``, ``timeout_core``, ``unsat_core``, ``proof``, ``proof_string``, ``interpolants``, ``get_abduct``, ``get_abduct_next``, ``from_string``, ``interrupt``
+   * - ``helix::sygus`` / ``helix::sygus_grammar``
+     - SyGuS-IF 2.1 synthesis solver (``synth_fun``, ``synth_inv``, ``define_fun``, ``add_constraint``, ``add_assume``, ``add_inv_constraint``, ``check_synth``, ``check_synth_next``, ``num_solutions``, ``solution``, ``solution_string``) and CFG grammars
    * - ``helix::user_propagator_base``
      - Custom theory propagator base class (``push``, ``pop``, ``fixed``, ``final``, ``eq``, ``diseq``, ``created``, ``decide``, ``propagate``, ``conflict``, ``next_split``)
    * - ``helix::optimize``

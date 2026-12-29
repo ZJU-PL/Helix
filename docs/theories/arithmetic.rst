@@ -39,9 +39,9 @@ Key components:
 * ``variable_db``, ``trail``, ``var_queue``, ``watch_list_manager``: unified Boolean + Arithmetic trail, VSIDS variable heap, two-tier target/best/model value caching, and 2-watched-variable constraint tracking.
 * ``conflict`` & ``mcsat_solver``: semantic conflict analysis, propagation resolution + substitution, ``[backjump-learn]`` / ``[backjump-decide]``, Luby restarts, incremental ``push``/``pop``, and assumption solving (``unsat_assumption_indices``).
 * ``bool_plugin`` & ``ite_plugin``: 2-watched-literal Tseitin CNF BCP plugin with blocking literals plus arithmetic ITE definition lemmas.
-* ``na_feasible_set_db`` & ``na_plugin``: LibPoly-backed feasibility sets, QuickXplain minimal infeasible cores, interval bound learning, single-cell CAD projection (reductum, square-free factorization, PSC / optional MGCD, root isolation, Thom derivative simplification), and ``QF_NIA`` floor/ceil integer branching.
+* ``na_feasible_set_db`` & ``na_plugin``: LibPoly-backed feasibility sets, QuickXplain minimal infeasible cores, interval bound learning, Brown variable ordering, Simplex model patching, single-cell CAD projection (reductum, square-free factorization, PSC / optional MGCD, root isolation, Thom derivative simplification), and ``QF_NIA`` floor/ceil integer branching.
 * ``eq_graph``, ``weak_eq_graph``, ``uf_plugin``, ``l2o``: equality/UF support and learning-to-order heuristics.
-* ``preprocessor`` & ``helix_mcsat_bridge``: scoped definitional equality elimination with algebraic model reconstruction, ``--check-models`` verification, and ``(root-obj ...)`` formatting for irrational algebraic values.
+* ``preprocessor`` & ``helix_mcsat_bridge``: unconstrained simplification, scoped definitional equality elimination with exact algebraic model reconstruction, ``--check-models`` verification, and ``(root-obj ...)`` formatting for irrational algebraic values.
 
 Relevant options:
 
@@ -55,4 +55,4 @@ Relevant options:
 Core Incremental-Linearization Engine
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Inside ``src/theory/linar/``: Sturm root isolation, Rational Root Theorem, modular UNSAT checks, hyperbolic factoring, and interval constraint propagation (ICP). Used when ``:mcsat off``, when LibPoly is disabled at build time, or when proofs/interpolants are requested.
+Inside ``src/theory/nl/`` (``nonlinear_solve.{hpp,cpp}``, ``nl_icp.{hpp,cpp}``, ``nia_bv_approx.{hpp,cpp}``): Sturm root isolation, Rational Root Theorem, modular UNSAT checks, hyperbolic factoring, Candidate ICP, and ``QF_NIA`` BV under-approximation. Used when ``:mcsat off``, when LibPoly is disabled at build time, or when proofs/interpolants are requested.

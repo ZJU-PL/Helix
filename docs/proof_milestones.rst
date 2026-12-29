@@ -3,7 +3,7 @@ Proof Milestones
 
 Scope: proof generation and checking only. Reference points are Java SMTInterpol (native Resolute proofs) and cvc5 (Alethe / multi-backend proofs for external checkers).
 
-Out of scope for now: BV migration (deferred), NLA/FP/Strings/FF, and known limitations in external checkers such as Carcara.
+Out of scope for now: NLA/FP/Strings/FF proofs, and known limitations in external checkers such as Carcara.
 
 M0. Non-BV native Resolute parity with SMTInterpol (done)
 ---------------------------------------------------------
@@ -22,7 +22,7 @@ M2. Hole-free non-BV Alethe export
 ----------------------------------
 
 * Eliminate remaining Alethe holes across non-BV categories (primarily ``datatypes``, ``quant``, and non-NLA ``arith``, plus smaller gaps in ``uf_core``, ``arrays``, and ``backtrack``).
-* Over time, thin out ``src/proof/alethe_proof.cpp`` so more translation lives in the native proof producer instead of the exporter.
+* Over time, thin out ``src/proof/alethe_proof*.cpp`` so more translation lives in the native proof producer instead of the exporter.
 
 M3. External checking (Carcara, Lean/Isabelle)
 ----------------------------------------------
@@ -31,10 +31,11 @@ M3. External checking (Carcara, Lean/Isabelle)
 * Replay Alethe proofs end-to-end without ``sorry`` or oracles in Lean 4 (``lean-smt``) or Isabelle on core non-BV logics (``QF_UF``, ``QF_AX``, ``QF_LIA``, ``QF_LRA``, ``QF_UFLIA``, ``QF_UFLRA``).
 * Track external checker limitations separately from Helix bugs.
 
-M4. Bit-vector proof backend (deferred)
----------------------------------------
+M4. Bit-vector proof backend (``QF_BV`` LRAT done; ``ABV``/``UFBV`` open)
+---------------------------------------------------------------------------
 
-* Move BV off internal DPLL onto CaDiCaL bit-blasting (Bitwuzla-style tracer / LRAT) to emit independently checkable ``QF_BV``/``QF_ABV``/``QF_UFBV`` proofs.
+* ``QF_BV`` runs on CaDiCaL bit-blasting with ASCII LRAT tracing and exact RUP/RAT verification (``helix_proofcheck --lrat``).
+* Extending end-to-end checkable proof coverage to ``QF_ABV`` / ``QF_UFBV`` / ``QF_AUFBV`` remains open.
 
 M5. Other theories (long-term)
 ------------------------------
@@ -76,8 +77,8 @@ Summary
      - Open
    * - M4 BV via CaDiCaL / LRAT
      - Beyond main focus
-     - Closes main theory gap
-     - Deferred
+     - ``QF_BV`` done; ``ABV``/``UFBV`` open
+     - Partial
    * - M5 NLA / other theories
      - Beyond main focus
      - Long-tail theories

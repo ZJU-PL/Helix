@@ -1,7 +1,7 @@
-Theories & Logics Overview
-==========================
+Theories, Engines & Frontends Overview
+======================================
 
-Helix supports quantifier-free and quantified combinations of the SMT-LIB 2.6 theories listed below, plus Constrained Horn Clauses (``HORN``), Craig interpolation, and Optimization Modulo Theories.
+Helix supports quantifier-free and quantified combinations of the SMT-LIB 2.6 theories listed below, plus SyGuS-IF 2.1 synthesis/abduction, TPTP (CNF/FOF/TFF/TF1), Constrained Horn Clauses (``HORN``), Craig interpolation, and Optimization Modulo Theories.
 
 Logic Parsing & Feature Flags
 -----------------------------
@@ -13,7 +13,7 @@ Supported logic names are parsed in ``src/logic/logics.cpp``:
 * Theory feature letters (combinable in standard SMT-LIB order): ``A`` (Arrays, or standalone ``AX``), ``UF``, ``BV``, ``FP``, ``DT``, ``S`` (Strings), ``FF`` (Finite Fields)
 * Arithmetic suffix: ``LIA``, ``LRA``, ``LIRA``, ``NIA``, ``NRA``, ``NIRA``, ``IDL``, ``RDL``
 
-Examples: ``QF_UF``, ``QF_LIA``, ``QF_LRA``, ``QF_LIRA``, ``QF_IDL``, ``QF_RDL``, ``QF_NIA``, ``QF_NRA``, ``QF_NIRA``, ``QF_AX``, ``QF_BV``, ``QF_ABV``, ``QF_UFBV``, ``QF_AUFBV``, ``UFBV``, ``QF_FP``, ``QF_BVFP``, ``QF_S``, ``QF_SLIA``, ``QF_SNIA``, ``QF_DT``, ``QF_FF``, ``AUFLIA``, ``AUFLIRA``, ``HORN``, ``ALL``.
+Examples: ``QF_UF``, ``QF_LIA``, ``QF_LRA``, ``QF_LIRA``, ``QF_IDL``, ``QF_RDL``, ``QF_NIA``, ``QF_NRA``, ``QF_NIRA``, ``QF_AX``, ``QF_BV``, ``QF_ABV``, ``QF_UFBV``, ``QF_AUFBV``, ``UFBV``, ``QF_FP``, ``QF_BVFP``, ``QF_S``, ``QF_SLIA``, ``QF_SNIA``, ``QF_DT``, ``QF_FF``, ``AUFLIA``, ``AUFLIRA``, ``UFDT``, ``UFDTLIA``, ``HORN``, ``ALL``.
 
 When ``:strict-logic-check`` is ``true`` (default), sorts and declarations outside the declared logic are rejected.
 
@@ -30,7 +30,7 @@ Engine Dispatch Overview
      - Core CDCL(T) (``LinArSolve``, ``DiffLogicTheory`` fast path)
      - :doc:`Arithmetic & MCSAT </theories/arithmetic>`
    * - ``NIA``, ``NRA``, ``NIRA``
-     - LibPoly-backed MCSAT (``src/mcsat/``) + incremental linearization fallback
+     - LibPoly-backed MCSAT (``src/mcsat/``) + ``src/theory/nl/`` fallback
      - :doc:`Arithmetic & MCSAT </theories/arithmetic>`
    * - ``BV``, ``QF_BV``, ``QF_ABV``, ``QF_UFBV``, ``QF_AUFBV``, ``UFBV``
      - Standalone AIG/bit-blasting stack (``src/theory/bv/``) + CaDiCaL/Kissat/CMS
@@ -42,11 +42,17 @@ Engine Dispatch Overview
      - Native CDCL(T) ``StringTheory`` (``src/theory/strings/``)
      - :doc:`Strings & Regular Languages </theories/strings>`
    * - ``UF``, ``AX``, ``DT``, ``FF``
-     - Congruence closure, weak equivalence paths, datatypes, finite fields
+     - Congruence closure, weak equivalence paths, datatypes, MCSAT ``FfPlugin`` (``QF_FF``)
      - :doc:`UF, Arrays, Datatypes & Finite Fields </theories/arrays-uf-datatypes>`
-   * - Quantifiers, ``EF``, ``QSAT``
-     - Conflict-driven DAWG E-matching, MBQI/CEGAR, ``EfSolver``, ``QsatSolver``, ``BvQuant``
-     - :doc:`Quantifiers, EF & QSAT </theories/quantifiers>`
+   * - Quantifiers, ``EF``, ``QSAT``, FO ATP
+     - DAWG E-matching, ``CegqiEngine``, ``SygusInstEngine``, MBQI/CEGAR, ``EfSolver``, ``QsatSolver``, ``BvQuant``, ``FoSolver``, ``InductSolver``, ``FmbSolver``
+     - :doc:`Quantifiers, EF, QSAT & FO Engines </theories/quantifiers>`
+   * - SyGuS, Abduction & ``find-synth``
+     - ``SygusSolver``, ``SygusAbductSolver``, ``FindSynthSolver``, ``SygusInferenceSolver`` (``src/sygus/``)
+     - :doc:`SyGuS & Abduction </theories/sygus>`
+   * - TPTP (CNF / FOF / TFF / TF1)
+     - ``TptpDriver`` with ``Tf1Monomorphizer`` and SZS/TSTP output (``src/tptp/``)
+     - :doc:`TPTP Frontend </theories/tptp>`
    * - Craig Interpolation
      - Proof-level sequence & tree interpolation (``src/interpolate/``)
      - :doc:`Craig Interpolation </theories/interpolation>`
@@ -66,6 +72,8 @@ Engine Dispatch Overview
    strings
    arrays-uf-datatypes
    quantifiers
+   sygus
+   tptp
    interpolation
    optimization
    chc
