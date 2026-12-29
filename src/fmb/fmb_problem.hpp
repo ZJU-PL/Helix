@@ -2,6 +2,7 @@
 
 #include "fmb/fmb_types.hpp"
 #include "logic/theory.hpp"
+#include "util/timeout.hpp"
 
 #include <span>
 #include <unordered_map>
@@ -13,6 +14,7 @@ namespace helix::fmb {
 struct FmbProblem {
     bool eligible = false;
     bool trivially_unsat = false;
+    bool timed_out = false;
 
     std::vector<FmbSortInfo> sorts;
     std::vector<FmbFunInfo> funs;
@@ -40,6 +42,7 @@ struct FmbProblem {
 // Clausify & flatten SMT-LIB UF / Enum-DT / small-UFBV assertions (with Enum-DT tester &
 // match desugaring, function definition elimination, term-ITE lifting, Bool-arg proxy,
 // minimal-arity Skolemization/Tseitin, and DefinitionIntroduction clause splitting).
-FmbProblem build_fmb_problem(Theory& th, std::span<Term* const> assertions);
+FmbProblem build_fmb_problem(Theory& th, std::span<Term* const> assertions,
+                             TimeoutHandler* timeout = nullptr);
 
 } // namespace helix::fmb

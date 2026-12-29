@@ -124,6 +124,7 @@ struct FmbFlatClause {
 
 // Output of SortInference + Monotonicity analysis.
 struct FmbSignature {
+    bool timed_out = false;
     uint32_t num_subsorts = 0;
     // subsort -> original SortId
     std::vector<SortId> sub_to_orig;

@@ -119,14 +119,16 @@ private:
                    std::unordered_map<TermVariable*, uint32_t>& env_elem,
                    std::unordered_map<TermVariable*, bool>& env_bool,
                    uint64_t& budget,
-                   bool& out_val) const;
+                   bool& out_val,
+                   TimeoutHandler* timeout = nullptr) const;
 
     bool eval_elem(Theory& th,
                    Term* t,
                    std::unordered_map<TermVariable*, uint32_t>& env_elem,
                    std::unordered_map<TermVariable*, bool>& env_bool,
                    uint64_t& budget,
-                   uint32_t& out_elem) const;
+                   uint32_t& out_elem,
+                   TimeoutHandler* timeout = nullptr) const;
 
     FmbConfig cfg_;
     FmbStats stats_;

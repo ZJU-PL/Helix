@@ -103,8 +103,10 @@ bool FmbSolver::eval_elem(Theory& th,
                           std::unordered_map<TermVariable*, uint32_t>& env_elem,
                           std::unordered_map<TermVariable*, bool>& env_bool,
                           uint64_t& budget,
-                          uint32_t& out_elem) const {
+                          uint32_t& out_elem,
+                          TimeoutHandler* timeout) const {
     if (!t || budget == 0) return false;
+    if ((budget & 4095ULL) == 0 && timeout && timeout->is_termination_requested()) return false;
     --budget;
     t = unwrap_annot(t);
     if (t->is_constant()) {
@@ -127,7 +129,7 @@ bool FmbSolver::eval_elem(Theory& th,
         Term* scrut = mt->data_term();
         if (!is_enum_dt_sort(scrut->sort())) return false;
         uint32_t scrut_elem = 0;
-        if (!eval_elem(th, scrut, env_elem, env_bool, budget, scrut_elem)) return false;
+        if (!eval_elem(th, scrut, env_elem, env_bool, budget, scrut_elem, timeout)) return false;
         const auto& ctors = scrut->sort()->real_sort()->symbol()->dt_constructors();
         if (scrut_elem >= ctors.size()) return false;
         const std::string_view matched_name = ctors[scrut_elem].name;
@@ -141,7 +143,7 @@ bool FmbSolver::eval_elem(Theory& th,
                     if (it != env_elem.end()) { had_prev = true; prev_val = it->second; }
                     env_elem[mc.vars[0]] = scrut_elem;
                 }
-                bool ok = eval_elem(th, mc.body, env_elem, env_bool, budget, out_elem);
+                bool ok = eval_elem(th, mc.body, env_elem, env_bool, budget, out_elem, timeout);
                 if (!mc.vars.empty()) {
                     if (had_prev) env_elem[mc.vars[0]] = prev_val;
                     else env_elem.erase(mc.vars[0]);
@@ -149,7 +151,7 @@ bool FmbSolver::eval_elem(Theory& th,
                 return ok;
             }
             if (mc.constructor->name() == matched_name) {
-                return eval_elem(th, mc.body, env_elem, env_bool, budget, out_elem);
+                return eval_elem(th, mc.body, env_elem, env_bool, budget, out_elem, timeout);
             }
         }
         return false;
@@ -164,11 +166,11 @@ bool FmbSolver::eval_elem(Theory& th,
         for (size_t i = 0; i < vars.size(); ++i) {
             if (vars[i]->sort()->real_sort()->is_bool_sort()) {
                 bool bv = false;
-                if (!eval_bool(th, vals[i], env_elem, env_bool, budget, bv)) return false;
+                if (!eval_bool(th, vals[i], env_elem, env_bool, budget, bv, timeout)) return false;
                 new_b.emplace_back(vars[i], bv);
             } else {
                 uint32_t ev = 0;
-                if (!eval_elem(th, vals[i], env_elem, env_bool, budget, ev)) return false;
+                if (!eval_elem(th, vals[i], env_elem, env_bool, budget, ev, timeout)) return false;
                 new_e.emplace_back(vars[i], ev);
             }
         }
@@ -186,7 +188,7 @@ bool FmbSolver::eval_elem(Theory& th,
                                                          : std::make_pair(true, it->second));
             env_bool[v] = bv;
         }
-        bool ok = eval_elem(th, lt->subterm(), env_elem, env_bool, budget, out_elem);
+        bool ok = eval_elem(th, lt->subterm(), env_elem, env_bool, budget, out_elem, timeout);
         for (const auto& [k, pr] : saved_e) {
             if (pr.first) env_elem[k] = pr.second;
             else env_elem.erase(k);
@@ -210,11 +212,11 @@ bool FmbSolver::eval_elem(Theory& th,
             for (size_t i = 0; i < dvars.size() && i < app->num_params(); ++i) {
                 if (dvars[i]->sort()->real_sort()->is_bool_sort()) {
                     bool bv = false;
-                    if (!eval_bool(th, app->parameters()[i], env_elem, env_bool, budget, bv)) return false;
+                    if (!eval_bool(th, app->parameters()[i], env_elem, env_bool, budget, bv, timeout)) return false;
                     new_b.emplace_back(dvars[i], bv);
                 } else {
                     uint32_t ev = 0;
-                    if (!eval_elem(th, app->parameters()[i], env_elem, env_bool, budget, ev)) return false;
+                    if (!eval_elem(th, app->parameters()[i], env_elem, env_bool, budget, ev, timeout)) return false;
                     new_e.emplace_back(dvars[i], ev);
                 }
             }
@@ -230,7 +232,7 @@ bool FmbSolver::eval_elem(Theory& th,
                                                              : std::make_pair(true, it->second));
                 env_bool[v] = bv;
             }
-            bool ok = eval_elem(th, fn->definition(), env_elem, env_bool, budget, out_elem);
+            bool ok = eval_elem(th, fn->definition(), env_elem, env_bool, budget, out_elem, timeout);
             for (const auto& [k, pr] : saved_e) {
                 if (pr.first) env_elem[k] = pr.second;
                 else env_elem.erase(k);
@@ -243,9 +245,9 @@ bool FmbSolver::eval_elem(Theory& th,
         }
         if (fn->name() == smtlib::ITE && app->num_params() == 3) {
             bool cond = false;
-            if (!eval_bool(th, app->parameters()[0], env_elem, env_bool, budget, cond)) return false;
+            if (!eval_bool(th, app->parameters()[0], env_elem, env_bool, budget, cond, timeout)) return false;
             return eval_elem(th, cond ? app->parameters()[1] : app->parameters()[2],
-                             env_elem, env_bool, budget, out_elem);
+                             env_elem, env_bool, budget, out_elem, timeout);
         }
         if (fn->is_constructor() && app->num_params() == 0 && is_enum_dt_sort(app->sort())) {
             const auto& ctors = app->sort()->real_sort()->symbol()->dt_constructors();
@@ -261,7 +263,7 @@ bool FmbSolver::eval_elem(Theory& th,
             std::vector<uint32_t> arg_vals(app->num_params());
             std::vector<uint32_t> arg_widths(app->num_params());
             for (size_t i = 0; i < app->num_params(); ++i) {
-                if (!eval_elem(th, app->parameters()[i], env_elem, env_bool, budget, arg_vals[i])) {
+                if (!eval_elem(th, app->parameters()[i], env_elem, env_bool, budget, arg_vals[i], timeout)) {
                     return false;
                 }
                 arg_widths[i] = app->parameters()[i]->sort()->real_sort()->bitvec_width();
@@ -289,10 +291,10 @@ bool FmbSolver::eval_elem(Theory& th,
         for (size_t i = 0; i < app->num_params(); ++i) {
             if (tbl.arg_is_bool[i]) {
                 bool bv = false;
-                if (!eval_bool(th, app->parameters()[i], env_elem, env_bool, budget, bv)) return false;
+                if (!eval_bool(th, app->parameters()[i], env_elem, env_bool, budget, bv, timeout)) return false;
                 coords[i] = bv ? 1u : 0u;
             } else {
-                if (!eval_elem(th, app->parameters()[i], env_elem, env_bool, budget, coords[i])) {
+                if (!eval_elem(th, app->parameters()[i], env_elem, env_bool, budget, coords[i], timeout)) {
                     return false;
                 }
             }
@@ -310,8 +312,10 @@ bool FmbSolver::eval_bool(Theory& th,
                           std::unordered_map<TermVariable*, uint32_t>& env_elem,
                           std::unordered_map<TermVariable*, bool>& env_bool,
                           uint64_t& budget,
-                          bool& out_val) const {
+                          bool& out_val,
+                          TimeoutHandler* timeout) const {
     if (!t || budget == 0) return false;
+    if ((budget & 4095ULL) == 0 && timeout && timeout->is_termination_requested()) return false;
     --budget;
     t = unwrap_annot(t);
     if (t == th.true_term()) { out_val = true; return true; }
@@ -327,7 +331,7 @@ bool FmbSolver::eval_bool(Theory& th,
         Term* scrut = mt->data_term();
         if (!is_enum_dt_sort(scrut->sort())) return false;
         uint32_t scrut_elem = 0;
-        if (!eval_elem(th, scrut, env_elem, env_bool, budget, scrut_elem)) return false;
+        if (!eval_elem(th, scrut, env_elem, env_bool, budget, scrut_elem, timeout)) return false;
         const auto& ctors = scrut->sort()->real_sort()->symbol()->dt_constructors();
         if (scrut_elem >= ctors.size()) return false;
         const std::string_view matched_name = ctors[scrut_elem].name;
@@ -341,7 +345,7 @@ bool FmbSolver::eval_bool(Theory& th,
                     if (it != env_elem.end()) { had_prev = true; prev_val = it->second; }
                     env_elem[mc.vars[0]] = scrut_elem;
                 }
-                bool ok = eval_bool(th, mc.body, env_elem, env_bool, budget, out_val);
+                bool ok = eval_bool(th, mc.body, env_elem, env_bool, budget, out_val, timeout);
                 if (!mc.vars.empty()) {
                     if (had_prev) env_elem[mc.vars[0]] = prev_val;
                     else env_elem.erase(mc.vars[0]);
@@ -349,7 +353,7 @@ bool FmbSolver::eval_bool(Theory& th,
                 return ok;
             }
             if (mc.constructor->name() == matched_name) {
-                return eval_bool(th, mc.body, env_elem, env_bool, budget, out_val);
+                return eval_bool(th, mc.body, env_elem, env_bool, budget, out_val, timeout);
             }
         }
         return false;
@@ -364,11 +368,11 @@ bool FmbSolver::eval_bool(Theory& th,
         for (size_t i = 0; i < vars.size(); ++i) {
             if (vars[i]->sort()->real_sort()->is_bool_sort()) {
                 bool bv = false;
-                if (!eval_bool(th, vals[i], env_elem, env_bool, budget, bv)) return false;
+                if (!eval_bool(th, vals[i], env_elem, env_bool, budget, bv, timeout)) return false;
                 new_b.emplace_back(vars[i], bv);
             } else {
                 uint32_t ev = 0;
-                if (!eval_elem(th, vals[i], env_elem, env_bool, budget, ev)) return false;
+                if (!eval_elem(th, vals[i], env_elem, env_bool, budget, ev, timeout)) return false;
                 new_e.emplace_back(vars[i], ev);
             }
         }
@@ -386,7 +390,7 @@ bool FmbSolver::eval_bool(Theory& th,
                                                          : std::make_pair(true, it->second));
             env_bool[v] = bv;
         }
-        bool ok = eval_bool(th, lt->subterm(), env_elem, env_bool, budget, out_val);
+        bool ok = eval_bool(th, lt->subterm(), env_elem, env_bool, budget, out_val, timeout);
         for (const auto& [k, pr] : saved_e) {
             if (pr.first) env_elem[k] = pr.second;
             else env_elem.erase(k);
@@ -435,6 +439,10 @@ bool FmbSolver::eval_bool(Theory& th,
         bool ok = true;
         while (true) {
             if (budget == 0) { ok = false; break; }
+            if ((budget & 4095ULL) == 0 && timeout && timeout->is_termination_requested()) {
+                ok = false;
+                break;
+            }
             for (size_t i = 0; i < vars.size(); ++i) {
                 if (vars[i]->sort()->real_sort()->is_bool_sort()) {
                     env_bool[vars[i]] = (tuple[i] != 0);
@@ -443,7 +451,7 @@ bool FmbSolver::eval_bool(Theory& th,
                 }
             }
             bool body_val = false;
-            if (!eval_bool(th, q->subformula(), env_elem, env_bool, budget, body_val)) {
+            if (!eval_bool(th, q->subformula(), env_elem, env_bool, budget, body_val, timeout)) {
                 ok = false;
                 break;
             }
@@ -482,11 +490,11 @@ bool FmbSolver::eval_bool(Theory& th,
             for (size_t i = 0; i < dvars.size() && i < app->num_params(); ++i) {
                 if (dvars[i]->sort()->real_sort()->is_bool_sort()) {
                     bool bv = false;
-                    if (!eval_bool(th, app->parameters()[i], env_elem, env_bool, budget, bv)) return false;
+                    if (!eval_bool(th, app->parameters()[i], env_elem, env_bool, budget, bv, timeout)) return false;
                     new_b.emplace_back(dvars[i], bv);
                 } else {
                     uint32_t ev = 0;
-                    if (!eval_elem(th, app->parameters()[i], env_elem, env_bool, budget, ev)) return false;
+                    if (!eval_elem(th, app->parameters()[i], env_elem, env_bool, budget, ev, timeout)) return false;
                     new_e.emplace_back(dvars[i], ev);
                 }
             }
@@ -502,7 +510,7 @@ bool FmbSolver::eval_bool(Theory& th,
                                                              : std::make_pair(true, it->second));
                 env_bool[v] = bv;
             }
-            bool ok = eval_bool(th, fn->definition(), env_elem, env_bool, budget, out_val);
+            bool ok = eval_bool(th, fn->definition(), env_elem, env_bool, budget, out_val, timeout);
             for (const auto& [k, pr] : saved_e) {
                 if (pr.first) env_elem[k] = pr.second;
                 else env_elem.erase(k);
@@ -516,7 +524,7 @@ bool FmbSolver::eval_bool(Theory& th,
         if (fn->is_tester() && app->num_params() == 1 && fn->indices().size() == 1 &&
             is_enum_dt_sort(app->parameters()[0]->sort())) {
             uint32_t elem = 0;
-            if (!eval_elem(th, app->parameters()[0], env_elem, env_bool, budget, elem)) return false;
+            if (!eval_elem(th, app->parameters()[0], env_elem, env_bool, budget, elem, timeout)) return false;
             const auto& ctors = app->parameters()[0]->sort()->real_sort()->symbol()->dt_constructors();
             for (uint32_t ci = 0; ci < ctors.size(); ++ci) {
                 if (ctors[ci].name == fn->indices()[0]) {
@@ -530,14 +538,14 @@ bool FmbSolver::eval_bool(Theory& th,
         if (fn->is_intern()) {
             if (nm == smtlib::NOT && app->num_params() == 1) {
                 bool v = false;
-                if (!eval_bool(th, app->parameters()[0], env_elem, env_bool, budget, v)) return false;
+                if (!eval_bool(th, app->parameters()[0], env_elem, env_bool, budget, v, timeout)) return false;
                 out_val = !v;
                 return true;
             }
             if (nm == smtlib::AND) {
                 for (Term* p : app->parameters()) {
                     bool v = false;
-                    if (!eval_bool(th, p, env_elem, env_bool, budget, v)) return false;
+                    if (!eval_bool(th, p, env_elem, env_bool, budget, v, timeout)) return false;
                     if (!v) { out_val = false; return true; }
                 }
                 out_val = true;
@@ -546,7 +554,7 @@ bool FmbSolver::eval_bool(Theory& th,
             if (nm == smtlib::OR) {
                 for (Term* p : app->parameters()) {
                     bool v = false;
-                    if (!eval_bool(th, p, env_elem, env_bool, budget, v)) return false;
+                    if (!eval_bool(th, p, env_elem, env_bool, budget, v, timeout)) return false;
                     if (v) { out_val = true; return true; }
                 }
                 out_val = false;
@@ -555,16 +563,16 @@ bool FmbSolver::eval_bool(Theory& th,
             if (nm == smtlib::IMPLIES) {
                 for (size_t i = 0; i + 1 < app->num_params(); ++i) {
                     bool v = false;
-                    if (!eval_bool(th, app->parameters()[i], env_elem, env_bool, budget, v)) return false;
+                    if (!eval_bool(th, app->parameters()[i], env_elem, env_bool, budget, v, timeout)) return false;
                     if (!v) { out_val = true; return true; }
                 }
-                return eval_bool(th, app->parameters()[app->num_params() - 1], env_elem, env_bool, budget, out_val);
+                return eval_bool(th, app->parameters()[app->num_params() - 1], env_elem, env_bool, budget, out_val, timeout);
             }
             if (nm == smtlib::XOR) {
                 bool acc = false;
                 for (Term* p : app->parameters()) {
                     bool v = false;
-                    if (!eval_bool(th, p, env_elem, env_bool, budget, v)) return false;
+                    if (!eval_bool(th, p, env_elem, env_bool, budget, v, timeout)) return false;
                     acc ^= v;
                 }
                 out_val = acc;
@@ -572,27 +580,27 @@ bool FmbSolver::eval_bool(Theory& th,
             }
             if (nm == smtlib::ITE && app->num_params() == 3) {
                 bool cond = false;
-                if (!eval_bool(th, app->parameters()[0], env_elem, env_bool, budget, cond)) return false;
+                if (!eval_bool(th, app->parameters()[0], env_elem, env_bool, budget, cond, timeout)) return false;
                 return eval_bool(th, cond ? app->parameters()[1] : app->parameters()[2],
-                                 env_elem, env_bool, budget, out_val);
+                                 env_elem, env_bool, budget, out_val, timeout);
             }
             if (nm == smtlib::EQUALS && app->num_params() >= 2) {
                 if (app->parameters()[0]->sort()->real_sort()->is_bool_sort()) {
                     bool first = false;
-                    if (!eval_bool(th, app->parameters()[0], env_elem, env_bool, budget, first)) return false;
+                    if (!eval_bool(th, app->parameters()[0], env_elem, env_bool, budget, first, timeout)) return false;
                     for (size_t i = 1; i < app->num_params(); ++i) {
                         bool vi = false;
-                        if (!eval_bool(th, app->parameters()[i], env_elem, env_bool, budget, vi)) return false;
+                        if (!eval_bool(th, app->parameters()[i], env_elem, env_bool, budget, vi, timeout)) return false;
                         if (vi != first) { out_val = false; return true; }
                     }
                     out_val = true;
                     return true;
                 } else {
                     uint32_t first = 0;
-                    if (!eval_elem(th, app->parameters()[0], env_elem, env_bool, budget, first)) return false;
+                    if (!eval_elem(th, app->parameters()[0], env_elem, env_bool, budget, first, timeout)) return false;
                     for (size_t i = 1; i < app->num_params(); ++i) {
                         uint32_t vi = 0;
-                        if (!eval_elem(th, app->parameters()[i], env_elem, env_bool, budget, vi)) return false;
+                        if (!eval_elem(th, app->parameters()[i], env_elem, env_bool, budget, vi, timeout)) return false;
                         if (vi != first) { out_val = false; return true; }
                     }
                     out_val = true;
@@ -604,7 +612,7 @@ bool FmbSolver::eval_bool(Theory& th,
                     std::vector<bool> vals(app->num_params());
                     for (size_t i = 0; i < app->num_params(); ++i) {
                         bool b = false;
-                        if (!eval_bool(th, app->parameters()[i], env_elem, env_bool, budget, b)) return false;
+                        if (!eval_bool(th, app->parameters()[i], env_elem, env_bool, budget, b, timeout)) return false;
                         vals[i] = b;
                     }
                     for (size_t i = 0; i < vals.size(); ++i)
@@ -615,7 +623,7 @@ bool FmbSolver::eval_bool(Theory& th,
                 } else {
                     std::vector<uint32_t> vals(app->num_params());
                     for (size_t i = 0; i < app->num_params(); ++i) {
-                        if (!eval_elem(th, app->parameters()[i], env_elem, env_bool, budget, vals[i])) return false;
+                        if (!eval_elem(th, app->parameters()[i], env_elem, env_bool, budget, vals[i], timeout)) return false;
                     }
                     for (size_t i = 0; i < vals.size(); ++i)
                         for (size_t j = i + 1; j < vals.size(); ++j)
@@ -628,7 +636,7 @@ bool FmbSolver::eval_bool(Theory& th,
                 std::vector<uint32_t> arg_vals(app->num_params());
                 std::vector<uint32_t> arg_widths(app->num_params());
                 for (size_t i = 0; i < app->num_params(); ++i) {
-                    if (!eval_elem(th, app->parameters()[i], env_elem, env_bool, budget, arg_vals[i])) {
+                    if (!eval_elem(th, app->parameters()[i], env_elem, env_bool, budget, arg_vals[i], timeout)) {
                         return false;
                     }
                     arg_widths[i] = app->parameters()[i]->sort()->real_sort()->bitvec_width();
@@ -646,10 +654,10 @@ bool FmbSolver::eval_bool(Theory& th,
         for (size_t i = 0; i < app->num_params(); ++i) {
             if (tbl.arg_is_bool[i]) {
                 bool bv = false;
-                if (!eval_bool(th, app->parameters()[i], env_elem, env_bool, budget, bv)) return false;
+                if (!eval_bool(th, app->parameters()[i], env_elem, env_bool, budget, bv, timeout)) return false;
                 coords[i] = bv ? 1u : 0u;
             } else {
-                if (!eval_elem(th, app->parameters()[i], env_elem, env_bool, budget, coords[i])) {
+                if (!eval_elem(th, app->parameters()[i], env_elem, env_bool, budget, coords[i], timeout)) {
                     return false;
                 }
             }
@@ -672,6 +680,7 @@ bool FmbSolver::extract_and_verify_model(Theory& th,
                                          std::span<Term* const> orig_assertions,
                                          TimeoutHandler* timeout) {
     model_.clear();
+    if (timeout && timeout->is_termination_requested()) return false;
 
     // 1. Determine final cardinality per original SMT sort = max size across all its subsorts
     //    (or exact `fixed_card` for Bool proxy, Enum DT, and small BitVec sorts).
@@ -744,6 +753,10 @@ bool FmbSolver::extract_and_verify_model(Theory& th,
     std::vector<DecodedFun> all_decoded(prob.funs.size());
 
     for (FunId fi = 0; fi < prob.funs.size(); ++fi) {
+        if ((fi & 255u) == 0u && timeout && timeout->is_termination_requested()) {
+            model_.clear();
+            return false;
+        }
         const FmbFunInfo& finfo = prob.funs[fi];
         if (finfo.is_eliminated) continue;
 
@@ -780,6 +793,10 @@ bool FmbSolver::extract_and_verify_model(Theory& th,
 
         std::vector<uint32_t> coords(arity, 0u);
         for (uint64_t idx = 0; idx < total_entries; ++idx) {
+            if ((idx & 4095ULL) == 0 && timeout && timeout->is_termination_requested()) {
+                model_.clear();
+                return false;
+            }
             std::vector<uint32_t> sub_coords(arity);
             for (size_t ai = 0; ai < arity; ++ai) {
                 sub_coords[ai] = (coords[ai] < sub_arg_sizes[ai]) ? coords[ai] : 0u;
@@ -834,6 +851,10 @@ bool FmbSolver::extract_and_verify_model(Theory& th,
     };
 
     for (size_t ei = prob.elim_fun_defs.size(); ei > 0; --ei) {
+        if (timeout && timeout->is_termination_requested()) {
+            model_.clear();
+            return false;
+        }
         const FmbElimFunDef& def = prob.elim_fun_defs[ei - 1];
         const FunId fi = def.fun_id;
         if (fi >= prob.funs.size()) return false;
@@ -855,6 +876,10 @@ bool FmbSolver::extract_and_verify_model(Theory& th,
 
         std::vector<uint32_t> coords(arity, 0u);
         for (uint64_t idx = 0; idx < total_entries; ++idx) {
+            if ((idx & 4095ULL) == 0 && timeout && timeout->is_termination_requested()) {
+                model_.clear();
+                return false;
+            }
             uint32_t rv = 0;
             if (!eval_elim_expr(eval_elim_expr, def.rhs, coords, rv)) return false;
             tbl.values[static_cast<size_t>(idx)] = rv;
@@ -878,6 +903,10 @@ bool FmbSolver::extract_and_verify_model(Theory& th,
 
     // 3. Decode original (non-aux, non-theory) predicates, respecting monotonicity extension policies.
     for (PredId pi = 0; pi < prob.preds.size(); ++pi) {
+        if ((pi & 255u) == 0u && timeout && timeout->is_termination_requested()) {
+            model_.clear();
+            return false;
+        }
         const FmbPredInfo& pinfo = prob.preds[pi];
         if (pinfo.is_aux || pinfo.is_theory_op || !pinfo.orig_sym) continue;
 
@@ -899,6 +928,10 @@ bool FmbSolver::extract_and_verify_model(Theory& th,
 
         std::vector<uint32_t> coords(arity, 0u);
         for (uint64_t idx = 0; idx < total_entries; ++idx) {
+            if ((idx & 4095ULL) == 0 && timeout && timeout->is_termination_requested()) {
+                model_.clear();
+                return false;
+            }
             int8_t forced = 0;
             std::vector<uint32_t> sub_coords(arity);
             for (size_t ai = 0; ai < arity; ++ai) {
@@ -949,7 +982,7 @@ bool FmbSolver::extract_and_verify_model(Theory& th,
         std::unordered_map<TermVariable*, uint32_t> ee;
         std::unordered_map<TermVariable*, bool> eb;
         bool val = false;
-        if (!eval_bool(th, a, ee, eb, budget, val) || !val) {
+        if (!eval_bool(th, a, ee, eb, budget, val, timeout) || !val) {
             model_.clear();
             return false;
         }
@@ -1010,6 +1043,9 @@ FmbSolver::TupleOutcome FmbSolver::try_domain_tuple(Theory& th,
     std::vector<std::vector<int32_t>> fun_vars(prob.funs.size());
     std::vector<std::vector<uint32_t>> fun_arg_sz(prob.funs.size());
     for (FunId fi = 0; fi < prob.funs.size(); ++fi) {
+        if ((fi & 63u) == 0u && timeout && timeout->is_termination_requested()) {
+            return TupleOutcome::AbortedOrCapped;
+        }
         const auto& finfo = prob.funs[fi];
         if (finfo.is_eliminated) continue;
         const auto& arg_subs = sig.fun_arg_subs[fi];
@@ -1034,10 +1070,16 @@ FmbSolver::TupleOutcome FmbSolver::try_domain_tuple(Theory& th,
         }
         fun_vars[fi].resize(static_cast<size_t>(in_count * ret_sz));
         for (size_t k = 0; k < fun_vars[fi].size(); ++k) {
+            if ((k & 4095u) == 0u && timeout && timeout->is_termination_requested()) {
+                return TupleOutcome::AbortedOrCapped;
+            }
             fun_vars[fi][k] = sat.new_var();
         }
         // Totality (ALO, guarded by `alo_act[ret_sub]`) + Functionality (AMO, unconditional).
         for (uint64_t in_idx = 0; in_idx < in_count; ++in_idx) {
+            if ((in_idx & 1023ULL) == 0 && timeout && timeout->is_termination_requested()) {
+                return TupleOutcome::AbortedOrCapped;
+            }
             sat.add(-alo_act[ret_sub]);
             for (uint32_t r = 0; r < ret_sz; ++r) {
                 sat.add(fun_vars[fi][in_idx * ret_sz + r]);
@@ -1050,6 +1092,9 @@ FmbSolver::TupleOutcome FmbSolver::try_domain_tuple(Theory& th,
     std::vector<std::vector<int32_t>> pred_vars(prob.preds.size());
     std::vector<std::vector<uint32_t>> pred_arg_sz(prob.preds.size());
     for (PredId pi = 0; pi < prob.preds.size(); ++pi) {
+        if ((pi & 63u) == 0u && timeout && timeout->is_termination_requested()) {
+            return TupleOutcome::AbortedOrCapped;
+        }
         const auto& arg_subs = sig.pred_arg_subs[pi];
         pred_arg_sz[pi].resize(arg_subs.size());
         for (size_t ai = 0; ai < arg_subs.size(); ++ai) {
@@ -1060,6 +1105,9 @@ FmbSolver::TupleOutcome FmbSolver::try_domain_tuple(Theory& th,
         if (in_count > cfg_.max_ground_clauses) return TupleOutcome::AbortedOrCapped;
         pred_vars[pi].resize(static_cast<size_t>(in_count));
         for (size_t k = 0; k < pred_vars[pi].size(); ++k) {
+            if ((k & 4095u) == 0u && timeout && timeout->is_termination_requested()) {
+                return TupleOutcome::AbortedOrCapped;
+            }
             pred_vars[pi][k] = sat.new_var();
         }
     }
@@ -1069,6 +1117,9 @@ FmbSolver::TupleOutcome FmbSolver::try_domain_tuple(Theory& th,
     //    whose domain elements are distinguishable theory constants!
     if (cfg_.enable_symmetry_breaking) {
         for (SortId sub = 0; sub < sig.num_subsorts; ++sub) {
+            if ((sub & 63u) == 0u && timeout && timeout->is_termination_requested()) {
+                return TupleOutcome::AbortedOrCapped;
+            }
             const uint32_t sz = sub_sizes[sub];
             if (prob.sorts[sig.sub_to_orig[sub]].fixed_card > 0) continue;
             const auto& consts = sig.sub_constants[sub];
@@ -1477,6 +1528,9 @@ FmbSolver::TupleOutcome FmbSolver::try_domain_tuple(Theory& th,
 
         // Decode candidate function/predicate tables ONCE for blazing-fast DFS violation search!
         for (FunId fi = 0; fi < prob.funs.size(); ++fi) {
+            if ((fi & 63u) == 0u && timeout && timeout->is_termination_requested()) {
+                return TupleOutcome::AbortedOrCapped;
+            }
             if (prob.funs[fi].is_eliminated || !prob.funs[fi].pinned_table.empty()) continue;
             const uint32_t ret_sz = sub_sizes[sig.fun_ret_sub[fi]];
             const size_t in_cnt = fun_vars[fi].size() / ret_sz;
@@ -1492,6 +1546,9 @@ FmbSolver::TupleOutcome FmbSolver::try_domain_tuple(Theory& th,
             }
         }
         for (PredId pi = 0; pi < prob.preds.size(); ++pi) {
+            if ((pi & 63u) == 0u && timeout && timeout->is_termination_requested()) {
+                return TupleOutcome::AbortedOrCapped;
+            }
             if (!prob.preds[pi].pinned_table.empty()) continue;
             auto& tbl = cand_pred_val[pi];
             tbl.resize(pred_vars[pi].size());
@@ -1544,6 +1601,10 @@ FmbSolver::TupleOutcome FmbSolver::try_domain_tuple(Theory& th,
             auto dfs = [&](auto& self, size_t depth) -> void {
                 if (cl_viol >= kMaxViolPerClause || total_viol >= kMaxViolPerRound || empty_cl) return;
                 if (++dfs_steps > kMaxDfsStepsPerClause) { hit_dfs_cap = true; return; }
+                if ((dfs_steps & 4095ULL) == 0 && timeout && timeout->is_termination_requested()) {
+                    hit_dfs_cap = true;
+                    return;
+                }
                 if (depth == nreps) {
                     if (emitted < cfg_.max_ground_clauses) {
                         emit_ground_instance(dc.active_lits, dc.var_to_rep_idx, dc.rep_dim,
@@ -1610,14 +1671,18 @@ FmbSolver::TupleOutcome FmbSolver::try_domain_tuple(Theory& th,
 LBool FmbSolver::solve(Theory& th, std::span<Term* const> assertions, TimeoutHandler* timeout) {
     reset();
     if (assertions.empty()) return LBool::UNKNOWN;
+    if (timeout && timeout->is_termination_requested()) return LBool::UNKNOWN;
 
-    FmbProblem prob = build_fmb_problem(th, assertions);
-    if (!prob.eligible || prob.trivially_unsat || prob.sorts.empty()) {
+    FmbProblem prob = build_fmb_problem(th, assertions, timeout);
+    if (prob.timed_out || !prob.eligible || prob.trivially_unsat || prob.sorts.empty()) {
         return LBool::UNKNOWN;
     }
+    if (timeout && timeout->is_termination_requested()) return LBool::UNKNOWN;
 
-    FmbSignature sig = analyze_fmb_signature(prob, cfg_, stats_);
-    if (sig.num_dims == 0) return LBool::UNKNOWN;
+    FmbSignature sig = analyze_fmb_signature(prob, cfg_, stats_, timeout);
+    if (sig.timed_out || sig.num_dims == 0 || (timeout && timeout->is_termination_requested())) {
+        return LBool::UNKNOWN;
+    }
 
     // Collect bounds per dimension.
     std::vector<uint32_t> dim_lo(sig.num_dims, 1u);
@@ -1640,6 +1705,7 @@ LBool FmbSolver::solve(Theory& th, std::span<Term* const> assertions, TimeoutHan
     }
     std::vector<std::vector<int32_t>> ge(sig.num_dims);
     for (uint32_t d = 0; d < sig.num_dims; ++d) {
+        if ((d & 255u) == 0u && timeout && timeout->is_termination_requested()) return LBool::UNKNOWN;
         const uint32_t span = dim_hi[d] - dim_lo[d];
         ge[d].resize(span);
         for (uint32_t i = 0; i < span; ++i) {
@@ -1659,7 +1725,9 @@ LBool FmbSolver::solve(Theory& th, std::span<Term* const> assertions, TimeoutHan
     };
 
     // Enforce `size[d_m] <= size[d_nm]` for all inferred `dim_le_constraints`.
-    for (const auto& [d_m, d_nm] : sig.dim_le_constraints) {
+    for (size_t ei = 0; ei < sig.dim_le_constraints.size(); ++ei) {
+        if ((ei & 255u) == 0u && timeout && timeout->is_termination_requested()) return LBool::UNKNOWN;
+        const auto& [d_m, d_nm] = sig.dim_le_constraints[ei];
         for (uint32_t k = dim_lo[d_m] + 1; k <= dim_hi[d_m]; ++k) {
             if (k <= dim_lo[d_nm]) continue;
             if (k > dim_hi[d_nm]) {
@@ -1694,6 +1762,7 @@ LBool FmbSolver::solve(Theory& th, std::span<Term* const> assertions, TimeoutHan
     clause_dim_profile.reserve(prob.clauses.size());
     std::vector<uint64_t> dim_cost_weight(sig.num_dims, 0u);
     for (size_t ci = 0; ci < prob.clauses.size(); ++ci) {
+        if ((ci & 255u) == 0u && timeout && timeout->is_termination_requested()) return LBool::UNKNOWN;
         const FmbFlatClause& cl = prob.clauses[ci];
         const auto& vsubs = sig.clause_var_subs[ci];
         const size_t nvars = cl.var_sorts.size();
@@ -1816,6 +1885,7 @@ LBool FmbSolver::solve(Theory& th, std::span<Term* const> assertions, TimeoutHan
     }
     std::vector<std::vector<uint32_t>> nonmon_ub_set(sig.num_dims);
     for (uint32_t d = 0; d < sig.num_dims; ++d) {
+        if ((d & 63u) == 0u && timeout && timeout->is_termination_requested()) return LBool::UNKNOWN;
         if (!sig.dim_is_monotonic[d] || dim_lo[d] == dim_hi[d]) continue;
         std::vector<uint8_t> vis(sig.num_dims, 0);
         std::vector<uint32_t> stk{d};
@@ -1858,6 +1928,7 @@ LBool FmbSolver::solve(Theory& th, std::span<Term* const> assertions, TimeoutHan
     //   When Phase 0.5 Collapsed-Monotonic search is active, keep Phase 0 nimble so it never wastes
     //   seconds on ballooned multi-sort contour tuples before Phase 0.5 runs!
     for (int contour_mode = 0; contour_mode < 2; ++contour_mode) {
+        if (timeout && timeout->is_termination_requested()) return LBool::UNKNOWN;
         std::vector<uint32_t> contour = dim_lo;
         if (!propagate_le(contour)) break;
         const uint32_t max_steps = use_phase05 ? (contour_mode == 0 ? 22u : 14u)
@@ -2057,6 +2128,7 @@ LBool FmbSolver::solve(Theory& th, std::span<Term* const> assertions, TimeoutHan
             std::vector<CandTuple> batch;
             auto collect_sum = [&](auto& self, uint32_t idx, uint32_t rem) -> void {
                 if (batch.size() >= kMaxBatchPerSum) return;
+                if (timeout && timeout->is_termination_requested()) return;
                 if (idx + 1 == k_cm) {
                     if (rem < cm_lo[idx] || rem > cm_hi[idx]) return;
                     cm_val[idx] = rem;
@@ -2149,6 +2221,7 @@ LBool FmbSolver::solve(Theory& th, std::span<Term* const> assertions, TimeoutHan
     }
 
     for (size_t ci = 0; ci < caps.size(); ++ci) {
+        if (timeout && timeout->is_termination_requested()) return LBool::UNKNOWN;
         const uint32_t cap = caps[ci];
         const bool is_last_cap = (ci + 1 == caps.size());
         uint32_t cap_fails = 0;
@@ -2199,6 +2272,7 @@ LBool FmbSolver::solve(Theory& th, std::span<Term* const> assertions, TimeoutHan
                 }
             }
             if (meta_sat.solve() != 10) {
+                if (timeout && timeout->is_termination_requested()) return LBool::UNKNOWN;
                 break;
             }
             extract_cur(cur);

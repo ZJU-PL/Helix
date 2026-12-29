@@ -11,6 +11,37 @@ namespace helix::fmb {
 
 namespace {
 
+int analysis_cadical_timeout_cb(void* state) {
+    auto* th = static_cast<TimeoutHandler*>(state);
+    return (th && th->is_termination_requested()) ? 1 : 0;
+}
+
+struct TimeoutPoll {
+    TimeoutHandler* timeout = nullptr;
+    uint64_t ticks = 0;
+    bool aborted = false;
+
+    bool now() noexcept {
+        if (aborted) return true;
+        if (timeout && timeout->is_termination_requested()) {
+            aborted = true;
+            return true;
+        }
+        return false;
+    }
+
+    bool periodic() noexcept {
+        if (aborted) return true;
+        if (!timeout) return false;
+        if ((++ticks & 255u) != 0u) return false;
+        if (timeout->is_termination_requested()) {
+            aborted = true;
+            return true;
+        }
+        return false;
+    }
+};
+
 struct UnionFind {
     std::vector<uint32_t> parent;
     explicit UnionFind(uint32_t n) : parent(n) {
@@ -38,7 +69,9 @@ bool check_subsort_monotonic(const FmbProblem& prob,
                              const FmbSignature& sig,
                              SortId sub,
                              const std::vector<int8_t>& committed_policy,
-                             std::vector<int8_t>& out_pred_policy) {
+                             std::vector<int8_t>& out_pred_policy,
+                             TimeoutPoll& poll) {
+    if (poll.now()) return false;
     const uint32_t num_preds = static_cast<uint32_t>(prob.preds.size());
     out_pred_policy.assign(num_preds, 0);
 
@@ -50,6 +83,7 @@ bool check_subsort_monotonic(const FmbProblem& prob,
 
     bool seen_sub = false;
     for (size_t ci = 0; ci < prob.clauses.size(); ++ci) {
+        if (poll.periodic()) return false;
         for (SortId vs : sig.clause_var_subs[ci]) {
             if (vs == sub) { seen_sub = true; break; }
         }
@@ -58,9 +92,13 @@ bool check_subsort_monotonic(const FmbProblem& prob,
     if (!seen_sub) return true;
 
     CadicalSolver sat;
+    if (poll.timeout) {
+        sat.set_terminate(poll.timeout, analysis_cadical_timeout_cb);
+    }
     std::vector<int32_t> pF(num_preds, 0);
     std::vector<int32_t> pT(num_preds, 0);
     for (uint32_t p = 0; p < num_preds; ++p) {
+        if (poll.periodic()) return false;
         pF[p] = sat.new_var();
         pT[p] = sat.new_var();
         sat.add(-pF[p]);
@@ -119,6 +157,7 @@ bool check_subsort_monotonic(const FmbProblem& prob,
     };
 
     for (size_t ci = 0; ci < prob.clauses.size(); ++ci) {
+        if (poll.periodic()) return false;
         const FmbFlatClause& cl = prob.clauses[ci];
         for (size_t li = 0; li < cl.lits.size(); ++li) {
             const FmbFlatLit& l = cl.lits[li];
@@ -159,6 +198,7 @@ bool check_subsort_monotonic(const FmbProblem& prob,
         }
     }
 
+    if (poll.now()) return false;
     // First try pure copy-extension (all pF=false, pT=false) to minimize extension conflicts!
     for (uint32_t p = 0; p < num_preds; ++p) {
         sat.assume(-pF[p]);
@@ -168,10 +208,12 @@ bool check_subsort_monotonic(const FmbProblem& prob,
         // Pure copy-extension works!
         return true;
     }
+    if (poll.now()) return false;
 
     if (sat.solve() != 10) {
         return false;
     }
+    if (poll.now()) return false;
 
     for (uint32_t p = 0; p < num_preds; ++p) {
         if (sat.value(pT[p]) > 0) out_pred_policy[p] = +1;
@@ -182,11 +224,13 @@ bool check_subsort_monotonic(const FmbProblem& prob,
 }
 
 // Greedy clique lower bound per subsort + reorder `sub_constants[sub]` with maximal clique FIRST!
-void compute_clique_lower_bounds(const FmbProblem& prob, FmbSignature& sig) {
+void compute_clique_lower_bounds(const FmbProblem& prob, FmbSignature& sig, TimeoutPoll& poll) {
+    if (poll.now()) return;
     sig.sub_clique_size.assign(sig.num_subsorts, 0u);
 
     std::unordered_map<FunId, std::unordered_set<FunId>> adj;
     for (const auto& [a, b] : prob.const_diseqs) {
+        if (poll.periodic()) return;
         if (a < prob.funs.size() && b < prob.funs.size() &&
             !prob.funs[a].is_eliminated && !prob.funs[b].is_eliminated &&
             prob.funs[a].pinned_val < 0 && prob.funs[b].pinned_val < 0 &&
@@ -196,6 +240,7 @@ void compute_clique_lower_bounds(const FmbProblem& prob, FmbSignature& sig) {
         }
     }
     for (SortId sub = 0; sub < sig.num_subsorts; ++sub) {
+        if (poll.periodic()) return;
         if (prob.sorts[sig.sub_to_orig[sub]].fixed_card > 0) continue;
         auto& consts = sig.sub_constants[sub];
         if (consts.empty()) continue;
@@ -218,10 +263,12 @@ void compute_clique_lower_bounds(const FmbProblem& prob, FmbSignature& sig) {
         std::vector<FunId> best_clique{ordered[0]};
         const size_t max_seeds = std::min<size_t>(ordered.size(), 24);
         for (size_t si = 0; si < max_seeds; ++si) {
+            if (poll.periodic()) return;
             FunId seed = ordered[si];
             if (adj.find(seed) == adj.end()) break;
             std::vector<FunId> clique{seed};
             for (FunId cand : ordered) {
+                if (poll.periodic()) return;
                 if (cand == seed) continue;
                 bool ok = true;
                 for (FunId m : clique) {
@@ -254,7 +301,18 @@ void compute_clique_lower_bounds(const FmbProblem& prob, FmbSignature& sig) {
 
 } // namespace
 
-FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg, FmbStats& stats) {
+FmbSignature analyze_fmb_signature(const FmbProblem& prob,
+                                   const FmbConfig& cfg,
+                                   FmbStats& stats,
+                                   TimeoutHandler* timeout) {
+    TimeoutPoll poll{timeout, 0, false};
+    auto abort_sig = []() {
+        FmbSignature empty;
+        empty.timed_out = true;
+        return empty;
+    };
+    if (poll.now()) return abort_sig();
+
     FmbSignature sig;
     const uint32_t num_orig = static_cast<uint32_t>(prob.sorts.size());
     stats.orig_sorts = num_orig;
@@ -270,15 +328,18 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
         sig.fun_arg_subs.resize(prob.funs.size());
         sig.fun_ret_sub.resize(prob.funs.size());
         for (size_t fi = 0; fi < prob.funs.size(); ++fi) {
+            if (poll.periodic()) return abort_sig();
             sig.fun_arg_subs[fi] = prob.funs[fi].arg_sorts;
             sig.fun_ret_sub[fi] = prob.funs[fi].ret_sort;
         }
         sig.pred_arg_subs.resize(prob.preds.size());
         for (size_t pi = 0; pi < prob.preds.size(); ++pi) {
+            if (poll.periodic()) return abort_sig();
             sig.pred_arg_subs[pi] = prob.preds[pi].arg_sorts;
         }
         sig.clause_var_subs.resize(prob.clauses.size());
         for (size_t ci = 0; ci < prob.clauses.size(); ++ci) {
+            if (poll.periodic()) return abort_sig();
             sig.clause_var_subs[ci] = prob.clauses[ci].var_sorts;
         }
     } else {
@@ -292,6 +353,7 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
         std::vector<std::vector<uint32_t>> fun_arg_nodes(prob.funs.size());
         std::vector<uint32_t> fun_ret_nodes(prob.funs.size(), UINT32_MAX);
         for (size_t fi = 0; fi < prob.funs.size(); ++fi) {
+            if (poll.periodic()) return abort_sig();
             if (prob.funs[fi].is_eliminated) continue;
             fun_ret_nodes[fi] = alloc_node(prob.funs[fi].ret_sort);
             for (SortId as : prob.funs[fi].arg_sorts) {
@@ -300,12 +362,14 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
         }
         std::vector<std::vector<uint32_t>> pred_arg_nodes(prob.preds.size());
         for (size_t pi = 0; pi < prob.preds.size(); ++pi) {
+            if (poll.periodic()) return abort_sig();
             for (SortId as : prob.preds[pi].arg_sorts) {
                 pred_arg_nodes[pi].push_back(alloc_node(as));
             }
         }
         std::vector<std::vector<uint32_t>> clause_var_nodes(prob.clauses.size());
         for (size_t ci = 0; ci < prob.clauses.size(); ++ci) {
+            if (poll.periodic()) return abort_sig();
             for (SortId vs : prob.clauses[ci].var_sorts) {
                 clause_var_nodes[ci].push_back(alloc_node(vs));
             }
@@ -316,12 +380,14 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
         for (SortId os = 0; os < num_orig; ++os) {
             if (!orig_has_node[os]) alloc_node(os);
         }
+        if (poll.now()) return abort_sig();
 
         UnionFind uf(static_cast<uint32_t>(node_orig.size()));
 
         // Keep fixed-cardinality sorts (Bool proxy, Enum DT, small BitVec) unified into a single subsort!
         std::vector<int32_t> fixed_sort_rep(num_orig, -1);
         for (uint32_t n = 0; n < node_orig.size(); ++n) {
+            if (poll.periodic()) return abort_sig();
             SortId os = node_orig[n];
             if (prob.sorts[os].fixed_card > 0 || prob.sorts[os].is_bool_proxy) {
                 if (fixed_sort_rep[os] < 0) fixed_sort_rep[os] = static_cast<int32_t>(n);
@@ -330,6 +396,7 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
         }
 
         for (size_t ci = 0; ci < prob.clauses.size(); ++ci) {
+            if (poll.periodic()) return abort_sig();
             const FmbFlatClause& cl = prob.clauses[ci];
             const auto& vnodes = clause_var_nodes[ci];
             for (const FmbFlatLit& l : cl.lits) {
@@ -364,12 +431,14 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
         };
 
         for (uint32_t n = 0; n < node_orig.size(); ++n) {
+            if (poll.periodic()) return abort_sig();
             (void)get_sub(n);
         }
 
         sig.fun_arg_subs.resize(prob.funs.size());
         sig.fun_ret_sub.resize(prob.funs.size());
         for (size_t fi = 0; fi < prob.funs.size(); ++fi) {
+            if (poll.periodic()) return abort_sig();
             if (prob.funs[fi].is_eliminated) {
                 sig.fun_ret_sub[fi] = first_sub_for_orig[prob.funs[fi].ret_sort];
                 sig.fun_arg_subs[fi].reserve(prob.funs[fi].arg_sorts.size());
@@ -386,6 +455,7 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
         }
         sig.pred_arg_subs.resize(prob.preds.size());
         for (size_t pi = 0; pi < prob.preds.size(); ++pi) {
+            if (poll.periodic()) return abort_sig();
             sig.pred_arg_subs[pi].reserve(pred_arg_nodes[pi].size());
             for (uint32_t n : pred_arg_nodes[pi]) {
                 sig.pred_arg_subs[pi].push_back(get_sub(n));
@@ -393,6 +463,7 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
         }
         sig.clause_var_subs.resize(prob.clauses.size());
         for (size_t ci = 0; ci < prob.clauses.size(); ++ci) {
+            if (poll.periodic()) return abort_sig();
             sig.clause_var_subs[ci].reserve(clause_var_nodes[ci].size());
             for (uint32_t n : clause_var_nodes[ci]) {
                 sig.clause_var_subs[ci].push_back(get_sub(n));
@@ -400,6 +471,7 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
         }
         sig.num_subsorts = static_cast<uint32_t>(sig.sub_to_orig.size());
     }
+    if (poll.now()) return abort_sig();
 
     stats.inferred_sorts = sig.num_subsorts;
 
@@ -408,6 +480,7 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
     sig.sub_unary_endo.assign(sig.num_subsorts, kInvalidFun);
     sig.sub_binary_endo.assign(sig.num_subsorts, kInvalidFun);
     for (FunId fi = 0; fi < prob.funs.size(); ++fi) {
+        if (poll.periodic()) return abort_sig();
         const auto& finfo = prob.funs[fi];
         if (finfo.is_eliminated || finfo.is_theory_const || finfo.is_theory_op || finfo.pinned_val >= 0) {
             continue;
@@ -431,6 +504,7 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
     // Track which subsorts actually appear in clauses!
     std::vector<bool> sub_used(sig.num_subsorts, false);
     for (size_t ci = 0; ci < prob.clauses.size(); ++ci) {
+        if (poll.periodic()) return abort_sig();
         for (SortId vs : sig.clause_var_subs[ci]) sub_used[vs] = true;
     }
 
@@ -447,7 +521,8 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
             sig.max_size[sub] = 1u;
         }
     }
-    compute_clique_lower_bounds(prob, sig);
+    compute_clique_lower_bounds(prob, sig, poll);
+    if (poll.now()) return abort_sig();
 
     // Monotonicity analysis per subsort (tracking committed predicate policies per original sort).
     sig.is_monotonic.assign(sig.num_subsorts, false);
@@ -456,10 +531,12 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
         num_orig, std::vector<int8_t>(prob.preds.size(), 0));
     stats.monotonic_sorts = 0;
     for (SortId sub = 0; sub < sig.num_subsorts; ++sub) {
+        if (poll.now()) return abort_sig();
         if (cfg.enable_monotonicity && sub_used[sub] && sig.max_size[sub] == 0) {
             const SortId os = sig.sub_to_orig[sub];
-            sig.is_monotonic[sub] =
-                check_subsort_monotonic(prob, sig, sub, orig_committed_pol[os], sig.pred_ext_policy[sub]);
+            sig.is_monotonic[sub] = check_subsort_monotonic(
+                prob, sig, sub, orig_committed_pol[os], sig.pred_ext_policy[sub], poll);
+            if (poll.now()) return abort_sig();
             if (sig.is_monotonic[sub]) {
                 ++stats.monotonic_sorts;
                 for (size_t p = 0; p < prob.preds.size(); ++p) {
@@ -488,6 +565,7 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
     std::vector<uint32_t> ret_non_cse_const_cnt(sig.num_subsorts, 0u);
     std::vector<std::vector<FunId>> ret_nonconst_funs(sig.num_subsorts);
     for (FunId fi = 0; fi < prob.funs.size(); ++fi) {
+        if (poll.periodic()) return abort_sig();
         const auto& finfo = prob.funs[fi];
         if (finfo.is_eliminated) continue;
         SortId rsub = sig.fun_ret_sub[fi];
@@ -569,6 +647,7 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
 
     // FunctionRelationshipInference: Syntactic Injectivity & Surjectivity / Left-Right Inverse.
     for (size_t ci = 0; ci < prob.clauses.size(); ++ci) {
+        if (poll.periodic()) return abort_sig();
         const FmbFlatClause& cl = prob.clauses[ci];
         if (cl.lits.size() == 3) {
             const FmbFlatLit* eq_v = nullptr;
@@ -677,6 +756,7 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
     // (0 non-CSE constants, 0 other non-const functions) and all args of `f` except ONE (`a_pos`)
     // have fixed size 1, then `size(dim(sub)) <= size(dim(a_pos))`!
     for (SortId sub = 0; sub < sig.num_subsorts; ++sub) {
+        if (poll.periodic()) return abort_sig();
         const SortId os = sig.sub_to_orig[sub];
         if (sig.max_size[sub] > 0 && sig.min_size[sub] == sig.max_size[sub]) continue;
         if (!sig.is_monotonic[sub] && orig_sub_count[os] > 1) continue;
@@ -711,9 +791,11 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
     bool lb_changed = true;
     uint32_t lb_rounds = 0;
     while (lb_changed && lb_rounds <= sig.dim_min_size.size()) {
+        if (poll.now()) return abort_sig();
         lb_changed = false;
         ++lb_rounds;
         for (const auto& [d_lo, d_hi] : sig.dim_le_constraints) {
+            if (poll.periodic()) return abort_sig();
             if (sig.dim_min_size[d_lo] > sig.dim_min_size[d_hi]) {
                 sig.dim_min_size[d_hi] = sig.dim_min_size[d_lo];
                 lb_changed = true;
@@ -725,6 +807,7 @@ FmbSignature analyze_fmb_signature(const FmbProblem& prob, const FmbConfig& cfg,
             }
         }
     }
+    if (poll.now()) return abort_sig();
     sig.num_dims = static_cast<uint32_t>(sig.dim_min_size.size());
     return sig;
 }

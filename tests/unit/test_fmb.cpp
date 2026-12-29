@@ -5,9 +5,13 @@
 #include "fmb/fmb_solver.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "logic/theory.hpp"
+#include "util/timeout.hpp"
 
+#include <chrono>
+#include <csignal>
 #include <iostream>
 #include <string>
+#include <thread>
 
 using namespace helix;
 using helix_test::run_smt2;
@@ -865,6 +869,175 @@ static void test_fmb_function_def_elimination_and_soundness() {
     ++g_passed;
 }
 
+static void test_fmb_timeout_prompt_abort() {
+    // Build a sizable infinite-only UF problem (many symbols + quantified clauses + definitions)
+    // to exercise timeout propagation through build_fmb_problem, analyze_fmb_signature, and FmbSolver::solve.
+    Theory th;
+    th.set_logic(Logics::value_of("UF"));
+    th.declare_sort("U", 0);
+    Sort* U = th.get_sort("U");
+
+    FunctionSymbol* inj = th.declare_fun("inj", std::array<Sort*, 1>{U}, U);
+    FunctionSymbol* c0 = th.declare_fun("c0", {}, U);
+    TermVariable* x = th.create_fresh_term_variable("x", U);
+    TermVariable* y = th.create_fresh_term_variable("y", U);
+
+    std::vector<Term*> asserts;
+    asserts.reserve(1600);
+    // Infinite-only core: injective non-surjective `inj` (no finite model exists).
+    asserts.push_back(th.forall(std::array<TermVariable*, 2>{x, y},
+                                th.mk_implies(th.mk_eq(th.term(inj, x), th.term(inj, y)),
+                                              th.mk_eq(x, y))));
+    asserts.push_back(th.forall(std::array<TermVariable*, 1>{x},
+                                th.mk_not(th.mk_eq(th.term(inj, x), th.term(c0)))));
+
+    // Add many auxiliary functions, predicates, definitions, and quantified clauses to make
+    // problem construction and signature/monotonicity analysis non-trivial.
+    constexpr uint32_t kNumSyms = 120;
+    std::vector<FunctionSymbol*> funs;
+    std::vector<FunctionSymbol*> preds;
+    funs.reserve(kNumSyms);
+    preds.reserve(kNumSyms);
+    for (uint32_t i = 0; i < kNumSyms; ++i) {
+        funs.push_back(th.declare_fun("f_" + std::to_string(i), std::array<Sort*, 1>{U}, U));
+        preds.push_back(th.declare_fun("P_" + std::to_string(i), std::array<Sort*, 2>{U, U}, th.bool_sort()));
+    }
+    for (uint32_t i = 0; i < kNumSyms; ++i) {
+        FunctionSymbol* fi = funs[i];
+        FunctionSymbol* fnxt = funs[(i + 1) % kNumSyms];
+        FunctionSymbol* pi = preds[i];
+        FunctionSymbol* pnxt = preds[(i + 1) % kNumSyms];
+        asserts.push_back(th.forall(std::array<TermVariable*, 2>{x, y},
+                                    th.mk_implies(th.term(pi, x, y),
+                                                  th.term(pnxt, th.term(fi, x), th.term(fnxt, y)))));
+        asserts.push_back(th.forall(std::array<TermVariable*, 2>{x, y},
+                                    th.mk_or(th.mk_eq(th.term(fi, x), th.term(fnxt, y)),
+                                             th.term(pi, y, x))));
+        asserts.push_back(th.forall(std::array<TermVariable*, 1>{x},
+                                    th.mk_or(th.term(pi, x, th.term(c0)),
+                                             th.mk_not(th.term(pnxt, th.term(fi, x), x)))));
+    }
+
+    // 1. Already-cancelled TimeoutHandler: immediate abort in build_fmb_problem and FmbSolver::solve.
+    {
+        TimeoutHandler cancelled;
+        cancelled.request_cancel();
+        const auto t0 = std::chrono::steady_clock::now();
+        fmb::FmbProblem prob = fmb::build_fmb_problem(th, asserts, &cancelled);
+        const auto elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(prob.timed_out);
+        CHECK(!prob.eligible);
+        CHECK(!prob.trivially_unsat);
+        CHECK(elapsed_ms < 500);
+
+        fmb::FmbSolver solver;
+        const auto t1 = std::chrono::steady_clock::now();
+        LBool res = solver.solve(th, asserts, &cancelled);
+        const auto solve_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t1).count();
+        CHECK(res == LBool::UNKNOWN);
+        CHECK(solver.stats().tuples_tried == 0);
+        CHECK(solve_ms < 500);
+    }
+
+    // 2. Already-expired deadline (and external timeout flag): immediate abort across build, analysis, and solve.
+    {
+        TimeoutHandler expired;
+        expired.set_timeout_ms(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+        const auto t0 = std::chrono::steady_clock::now();
+        fmb::FmbProblem prob = fmb::build_fmb_problem(th, asserts, &expired);
+        const auto build_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(prob.timed_out);
+        CHECK(!prob.eligible);
+        CHECK(build_ms < 500);
+
+        // Build once without timeout, then verify analyze_fmb_signature aborts immediately on expired timeout.
+        fmb::FmbProblem full_prob = fmb::build_fmb_problem(th, asserts, nullptr);
+        CHECK(full_prob.eligible);
+        CHECK(!full_prob.timed_out);
+
+        volatile std::sig_atomic_t ext_timeout = 1;
+        TimeoutHandler ext_expired;
+        ext_expired.set_external_flags(nullptr, &ext_timeout);
+        fmb::FmbConfig cfg;
+        fmb::FmbStats stats;
+        const auto t1 = std::chrono::steady_clock::now();
+        fmb::FmbSignature sig = fmb::analyze_fmb_signature(full_prob, cfg, stats, &ext_expired);
+        const auto ana_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t1).count();
+        CHECK(sig.timed_out);
+        CHECK(sig.num_dims == 0);
+        CHECK(ana_ms < 500);
+
+        fmb::FmbSolver solver;
+        const auto t2 = std::chrono::steady_clock::now();
+        LBool res = solver.solve(th, asserts, &expired);
+        const auto solve_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t2).count();
+        CHECK(res == LBool::UNKNOWN);
+        CHECK(solver.stats().tuples_tried == 0);
+        CHECK(solve_ms < 500);
+    }
+
+    // 3. Deterministic mid-construction and mid-analysis timeout aborts via virtual TimeoutHandler override.
+    {
+        struct CountingTimeoutHandler final : TimeoutHandler {
+            uint64_t trigger_after = 0;
+            mutable uint64_t polls = 0;
+            explicit CountingTimeoutHandler(uint64_t n) : trigger_after(n) {}
+            bool is_termination_requested() const override {
+                return ++polls > trigger_after;
+            }
+        };
+
+        // Trigger timeout after several assertions inside build_fmb_problem.
+        CountingTimeoutHandler mid_build(10);
+        fmb::FmbProblem prob = fmb::build_fmb_problem(th, asserts, &mid_build);
+        CHECK(prob.timed_out);
+        CHECK(!prob.eligible);
+        CHECK(!prob.trivially_unsat);
+        CHECK(mid_build.polls > 10);
+
+        // Trigger timeout mid-way through analyze_fmb_signature (after entry check passes).
+        fmb::FmbProblem full_prob = fmb::build_fmb_problem(th, asserts, nullptr);
+        CHECK(full_prob.eligible);
+        CountingTimeoutHandler mid_ana(3);
+        fmb::FmbConfig cfg;
+        fmb::FmbStats stats;
+        fmb::FmbSignature sig = fmb::analyze_fmb_signature(full_prob, cfg, stats, &mid_ana);
+        CHECK(sig.timed_out);
+        CHECK(sig.num_dims == 0);
+        CHECK(mid_ana.polls > 3);
+    }
+
+    // 4. Short active wall-clock deadline during FmbSolver::solve: aborts promptly and returns UNKNOWN
+    //    without crashing, and subsequent solve() on a simple SAT problem recovers cleanly.
+    {
+        TimeoutHandler short_to;
+        short_to.set_timeout_ms(50);
+        fmb::FmbSolver solver;
+        const auto t0 = std::chrono::steady_clock::now();
+        LBool res = solver.solve(th, asserts, &short_to);
+        const auto elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(res == LBool::UNKNOWN);
+        CHECK(elapsed_ms < 1500);
+
+        // Clean recovery on a simple finite SAT problem with no timeout.
+        std::vector<Term*> simple{
+            th.forall(std::array<TermVariable*, 1>{x}, th.mk_eq(th.term(funs[0], x), th.term(c0)))
+        };
+        CHECK(solver.solve(th, simple, nullptr) == LBool::SAT);
+    }
+
+    std::cout << "[PASS] test_fmb_timeout_prompt_abort\n";
+    ++g_passed;
+}
+
 int run_fmb_tests() {
     g_passed = 0;
     test_fmb_sort_inference_and_monotonicity();
@@ -881,6 +1054,7 @@ int run_fmb_tests() {
     test_fmb_enum_dt_testers_match_and_model_check();
     test_fmb_small_ufbv_and_ops_model_check();
     test_fmb_function_def_elimination_and_soundness();
+    test_fmb_timeout_prompt_abort();
     std::cout << "All " << g_passed << " fmb unit tests passed!\n";
     return 0;
 }

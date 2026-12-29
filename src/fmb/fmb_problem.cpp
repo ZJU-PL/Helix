@@ -476,13 +476,16 @@ FmbElimFunExpr build_elim_expr(const RawTerm& body,
     return e;
 }
 
-void apply_der_raw_clause(RawClause& rc) {
+void apply_der_raw_clause(RawClause& rc, TimeoutHandler* timeout = nullptr) {
     bool changed = true;
     uint32_t iters = 0;
+    uint64_t ticks = 0;
     while (changed && iters < 32) {
+        if (timeout && timeout->is_termination_requested()) return;
         changed = false;
         ++iters;
         for (size_t i = 0; i < rc.lits.size(); ++i) {
+            if (timeout && ((++ticks & 255u) == 0u) && timeout->is_termination_requested()) return;
             const RawLit& l = rc.lits[i];
             if (l.kind != RawLit::Kind::Eq || l.positive) continue;
             if (raw_term_eq(l.lhs, l.rhs)) {
@@ -521,26 +524,32 @@ void apply_der_raw_clause(RawClause& rc) {
 
 class FmbBuilder {
 public:
-    FmbBuilder(Theory& th, FmbProblem& prob) : th_(th), prob_(prob) {}
+    FmbBuilder(Theory& th, FmbProblem& prob, TimeoutHandler* timeout)
+        : th_(th), prob_(prob), timeout_(timeout) {}
 
     bool run(std::span<Term* const> assertions) {
+        if (check_timeout()) return false;
+
         // 1. Expand user `define-fun` & `let`, strip annotations, check eligibility, and desugar
         //    Enum DT testers `((_ is C) x)` / `is-C` and `match` into equality/ite form.
         std::vector<Term*> clean;
         clean.reserve(assertions.size());
         std::unordered_map<Term*, Term*> desugar_memo;
         for (Term* a : assertions) {
+            if (check_timeout()) return false;
             if (!a) continue;
             Term* t = expand_definitions(th_, formula_unlet(strip_annotations(a)));
+            if (check_timeout()) return false;
             if (!t || !check_eligible(t)) return false;
             Term* d = desugar_enum_dt(t, desugar_memo);
-            if (!d) return false;
+            if (!d || prob_.timed_out) return false;
             clean.push_back(d);
         }
 
         // Register all declared uninterpreted sorts, monomorphic Enum DT sorts, & supported UF symbols
         // so exported models are total.
         for (const auto& entry : th_.declared_sorts()) {
+            if (check_timeout_periodic()) return false;
             SortSymbol* ss = entry.value;
             if (!ss || ss->is_internal() || ss->is_defined() || ss->num_params() != 0) {
                 continue;
@@ -551,6 +560,7 @@ public:
             }
         }
         for (FunctionSymbol* fn : th_.all_declared_funs_order()) {
+            if (check_timeout_periodic()) return false;
             if (!fn || !fn->is_uninterpreted() || fn->is_defined() ||
                 fn->is_constructor() || fn->is_selector() || fn->is_tester() ||
                 fn->is_model_value()) {
@@ -575,6 +585,7 @@ public:
             std::unordered_set<const Term*> vis;
             std::vector<const Term*> stk(clean.begin(), clean.end());
             while (!stk.empty()) {
+                if (check_timeout_periodic()) return false;
                 const Term* t = stk.back();
                 stk.pop_back();
                 if (!t || !vis.insert(t).second) continue;
@@ -599,16 +610,19 @@ public:
         // 1b. Term-level top-level ground constant-equality elimination (`(= c1 c2)` / `(= c Red)`):
         // Simplifies nested `(= (= c1 c2) ...)` and `(=> (= c1 c2) ...)` BEFORE Tseitin/clausification!
         propagate_top_const_eqs(clean);
+        if (check_timeout()) return false;
         if (prob_.trivially_unsat) return true;
 
         // 2. Clausify each assertion into raw FO clauses (NNF + minimal-arity Skolemization + CNF).
         for (Term* a : clean) {
+            if (check_timeout()) return false;
             std::vector<VarId> univ_vars;
             std::vector<SortId> univ_sorts;
             std::unordered_map<TermVariable*, RawTerm> env;
             if (!clausify_top(a, /*pol=*/true, univ_vars, univ_sorts, env, /*split_depth=*/0)) {
                 return false;
             }
+            if (prob_.timed_out) return false;
             if (prob_.trivially_unsat) return true;
         }
 
@@ -618,27 +632,33 @@ public:
 
         // 2b. Apply Destructive Equality Resolution (DER) on every raw clause before flattening!
         for (RawClause& rc : raw_clauses_) {
-            apply_der_raw_clause(rc);
+            if (check_timeout_periodic()) return false;
+            apply_der_raw_clause(rc, timeout_);
+            if (check_timeout_periodic()) return false;
             if (rc.lits.empty()) {
                 prob_.trivially_unsat = true;
                 return true;
             }
         }
+        if (check_timeout()) return false;
 
         // 2b2. Unit ground constant-equality propagation (`c1 = c2`):
         // Substitute redundant constant `c2 -> rep(c2)` in all OTHER clauses while retaining the
         // unit equality `c2 = rep(c2)` (or eliminating `c2` into `elim_fun_defs`).
         propagate_ground_const_equalities();
+        if (check_timeout()) return false;
         if (prob_.trivially_unsat) return true;
 
         // 2b3. Sound non-recursive function definition elimination (`f(x1..xk) = body(x1..xk)`):
         // Eliminates directly defined functions before flattening, shrinking SAT function tables!
         eliminate_function_definitions();
+        if (check_timeout()) return false;
         if (prob_.trivially_unsat) return true;
 
         // 2c. Global Ground Subterm Naming (CSE) + ground small-BV constant folding:
         // collapses shared/nested compound ground terms into 0-ary Skolem constants + unit flat equations.
         name_ground_subterms();
+        if (check_timeout()) return false;
 
         // If Bool proxy sort was used, record `false != true` disequality (pinned 0 and 1 in solver).
         if (prob_.bool_proxy_sort != kInvalidSort) {
@@ -647,6 +667,7 @@ public:
 
         // 3. Extract constant disequality pairs before flattening (for clique lower bounds on uninterpreted sorts).
         for (const RawClause& rc : raw_clauses_) {
+            if (check_timeout_periodic()) return false;
             if (rc.lits.size() == 1 && rc.lits[0].kind == RawLit::Kind::Eq && !rc.lits[0].positive) {
                 const RawTerm& l = rc.lits[0].lhs;
                 const RawTerm& r = rc.lits[0].rhs;
@@ -659,12 +680,16 @@ public:
         // 4. Flatten every raw clause into Vampire FMB normal form + DefinitionIntroduction splitting.
         prob_.clauses.reserve(raw_clauses_.size());
         for (const RawClause& rc : raw_clauses_) {
+            if (check_timeout_periodic()) return false;
             flatten_clause(rc);
+            if (prob_.timed_out) return false;
             if (prob_.trivially_unsat) return true;
         }
+        if (check_timeout()) return false;
 
         // 5. Mark sorts actually referenced by clauses (unused declared uninterpreted sorts stay trivially size 1!).
         for (const FmbFlatClause& fc : prob_.clauses) {
+            if (check_timeout_periodic()) return false;
             for (SortId s : fc.var_sorts) prob_.sorts[s].used_in_clauses = true;
             for (const FmbFlatLit& l : fc.lits) {
                 if (l.kind == FmbFlatLit::Kind::EqFun) {
@@ -675,12 +700,32 @@ public:
                 }
             }
         }
+        if (check_timeout()) return false;
 
         prob_.eligible = true;
         return true;
     }
 
 private:
+    inline bool check_timeout() noexcept {
+        if (prob_.timed_out) return true;
+        if (timeout_ && timeout_->is_termination_requested()) {
+            prob_.timed_out = true;
+            return true;
+        }
+        return false;
+    }
+
+    inline bool check_timeout_periodic() noexcept {
+        if (prob_.timed_out) return true;
+        if (!timeout_) return false;
+        if ((++timeout_ticks_ & 255u) != 0u) return false;
+        if (timeout_->is_termination_requested()) {
+            prob_.timed_out = true;
+            return true;
+        }
+        return false;
+    }
     SortId get_bool_proxy_sort() {
         if (prob_.bool_proxy_sort != kInvalidSort) return prob_.bool_proxy_sort;
         SortId id = static_cast<SortId>(prob_.sorts.size());
@@ -945,6 +990,7 @@ private:
     }
 
     Term* desugar_enum_dt(Term* t, std::unordered_map<Term*, Term*>& memo) {
+        if (check_timeout_periodic()) return nullptr;
         t = unwrap_annot(t);
         if (!t) return nullptr;
         if (auto it = memo.find(t); it != memo.end()) return it->second;
@@ -1098,6 +1144,7 @@ private:
     Term* rewrite_and_simplify_term(Term* t,
                                     const std::unordered_map<Term*, Term*>& const_repl,
                                     std::unordered_map<Term*, Term*>& memo) {
+        if (check_timeout_periodic()) return t;
         t = unwrap_annot(t);
         if (!t) return t;
         if (auto rit = const_repl.find(t); rit != const_repl.end()) return rit->second;
@@ -1195,11 +1242,13 @@ private:
     }
 
     void propagate_top_const_eqs(std::vector<Term*>& clean) {
+        if (check_timeout()) return;
         // Flatten top-level conjunctions first.
         std::vector<Term*> flat;
         std::vector<Term*> stk;
         for (size_t i = clean.size(); i > 0; --i) stk.push_back(clean[i - 1]);
         while (!stk.empty()) {
+            if (check_timeout_periodic()) return;
             Term* t = unwrap_annot(stk.back());
             stk.pop_back();
             if (t->is_application() && t->as_app()->function()->is_intern() &&
@@ -1229,6 +1278,7 @@ private:
         };
 
         for (Term* t : flat) {
+            if (check_timeout_periodic()) return;
             if (!t->is_application()) continue;
             auto* app = t->as_app();
             if (!app->function()->is_intern() || app->function()->name() != smtlib::EQUALS ||
@@ -1265,6 +1315,7 @@ private:
 
         std::unordered_map<Term*, Term*> const_repl;
         for (const auto& [k, _] : uf) {
+            if (check_timeout_periodic()) return;
             Term* r = find_rep(k);
             if (r == k) continue;
             bool pk = false;
@@ -1284,7 +1335,9 @@ private:
         next_clean.reserve(flat.size());
         std::unordered_map<Term*, Term*> memo;
         for (Term* t : flat) {
+            if (check_timeout_periodic()) return;
             Term* nt = rewrite_and_simplify_term(t, const_repl, memo);
+            if (prob_.timed_out) return;
             if (nt == th_.false_term()) {
                 prob_.trivially_unsat = true;
                 return;
@@ -1302,7 +1355,7 @@ private:
                           const std::vector<SortId>& univ_sorts,
                           const std::unordered_map<TermVariable*, RawTerm>& env,
                           std::vector<VarId>& out_vars,
-                          std::vector<SortId>& out_sorts) const {
+                          std::vector<SortId>& out_sorts) {
         out_vars.clear();
         out_sorts.clear();
         if (univ_vars.empty() || !root) return;
@@ -1311,6 +1364,7 @@ private:
         std::unordered_set<const Term*> vis;
         std::vector<const Term*> stk{root};
         while (!stk.empty()) {
+            if (check_timeout_periodic()) return;
             const Term* t = stk.back();
             stk.pop_back();
             if (!t || !vis.insert(t).second) continue;
@@ -1381,6 +1435,7 @@ private:
         std::unordered_set<const Term*> vis;
         std::vector<const Term*> stk{root};
         while (!stk.empty()) {
+            if (check_timeout_periodic()) return false;
             const Term* t = stk.back();
             stk.pop_back();
             if (!t || !vis.insert(t).second) continue;
@@ -1461,6 +1516,7 @@ private:
                         std::vector<SortId>& univ_sorts,
                         std::unordered_map<TermVariable*, RawTerm>& env,
                         RawTerm& out) {
+        if (check_timeout_periodic()) return false;
         t = unwrap_annot(t);
         if (!t) return false;
 
@@ -1618,6 +1674,7 @@ private:
                       std::vector<SortId>& univ_sorts,
                       std::unordered_map<TermVariable*, RawTerm>& env,
                       uint32_t split_depth) {
+        if (check_timeout_periodic()) return false;
         f = unwrap_annot(f);
         if (!f) return false;
 
@@ -1761,6 +1818,7 @@ private:
                 !app->parameters()[0]->sort()->real_sort()->is_bool_sort()) {
                 for (size_t i = 0; i < app->num_params(); ++i) {
                     for (size_t j = i + 1; j < app->num_params(); ++j) {
+                        if (check_timeout_periodic()) return false;
                         Term* eq = th_.mk_eq(app->parameters()[i], app->parameters()[j]);
                         if (!clausify_top(eq, false, univ_vars, univ_sorts, env, split_depth)) return false;
                     }
@@ -1861,6 +1919,7 @@ private:
                                std::vector<VarId>& univ_vars,
                                std::vector<SortId>& univ_sorts,
                                std::unordered_map<TermVariable*, RawTerm>& env) {
+        if (check_timeout_periodic()) return false;
         std::vector<VarId> dep_v;
         std::vector<SortId> dep_s;
         collect_dep_vars(f, univ_vars, univ_sorts, env, dep_v, dep_s);
@@ -1885,6 +1944,7 @@ private:
                           std::vector<SortId>& univ_sorts,
                           std::unordered_map<TermVariable*, RawTerm>& env,
                           uint32_t split_depth) {
+        if (check_timeout_periodic()) return false;
         f = unwrap_annot(f);
         if (!f) return false;
         if (f == th_.true_term()) {
@@ -2076,6 +2136,7 @@ private:
                       std::vector<SortId>& univ_sorts,
                       std::unordered_map<TermVariable*, RawTerm>& env,
                       bool& taut) {
+        if (check_timeout_periodic()) return false;
         f = unwrap_annot(f);
         if (!f) return false;
         if (f == th_.true_term()) {
@@ -2167,6 +2228,7 @@ private:
                 if (!pol) {
                     for (size_t i = 0; i < app->num_params(); ++i) {
                         for (size_t j = i + 1; j < app->num_params(); ++j) {
+                            if (check_timeout_periodic()) return false;
                             RawLit lit;
                             lit.kind = RawLit::Kind::Eq;
                             lit.positive = true;
@@ -2181,6 +2243,7 @@ private:
                 std::vector<Term*> pairs;
                 for (size_t i = 0; i < app->num_params(); ++i) {
                     for (size_t j = i + 1; j < app->num_params(); ++j) {
+                        if (check_timeout_periodic()) return false;
                         pairs.push_back(th_.mk_not(th_.mk_eq(app->parameters()[i], app->parameters()[j])));
                     }
                 }
@@ -2242,6 +2305,7 @@ private:
     }
 
     void propagate_ground_const_equalities() {
+        if (check_timeout()) return;
         std::unordered_map<FunId, FunId> uf;
         auto find_rep = [&](FunId x) {
             FunId r = x;
@@ -2269,6 +2333,7 @@ private:
 
         std::vector<uint8_t> is_unit_const_eq(raw_clauses_.size(), 0);
         for (size_t ci = 0; ci < raw_clauses_.size(); ++ci) {
+            if (check_timeout_periodic()) return;
             const RawClause& rc = raw_clauses_[ci];
             if (rc.lits.size() != 1 || rc.lits[0].kind != RawLit::Kind::Eq || !rc.lits[0].positive) {
                 continue;
@@ -2315,6 +2380,7 @@ private:
         };
 
         for (size_t ci = 0; ci < raw_clauses_.size(); ++ci) {
+            if (check_timeout_periodic()) return;
             if (is_unit_const_eq[ci]) continue; // Keep unit `c1 = c2` intact for model extraction!
             for (RawLit& l : raw_clauses_[ci].lits) {
                 if (l.kind == RawLit::Kind::Eq) {
@@ -2331,6 +2397,7 @@ private:
     // Eliminates directly defined `f(v_1, ..., v_k) = body(v_1, ..., v_k)` (k >= 1) by substituting
     // `f` across all other clauses and recording `FmbElimFunDef` for exact model reconstruction.
     void eliminate_function_definitions() {
+        if (check_timeout()) return;
         constexpr uint32_t kMaxElims = 64u;
         uint32_t elims_done = 0u;
         bool progress = true;
@@ -2374,8 +2441,10 @@ private:
         };
 
         while (progress && elims_done < kMaxElims) {
+            if (check_timeout()) return;
             progress = false;
             for (size_t ci = 0; ci < raw_clauses_.size(); ++ci) {
+                if (check_timeout_periodic()) return;
                 const RawClause& rc = raw_clauses_[ci];
                 if (rc.lits.size() != 1 || rc.lits[0].kind != RawLit::Kind::Eq || !rc.lits[0].positive) {
                     continue;
@@ -2414,24 +2483,35 @@ private:
                     if (bsz > 8u) continue;
                     uint32_t max_p_occ = 0u;
                     for (const auto& [_, c] : param_occ) max_p_occ = std::max(max_p_occ, c);
+                    if (max_p_occ > 1u && bsz > 4u) continue;
 
-                    // Bound expansion size across remaining clauses.
-                    uint32_t total_occ = 0u, max_nest = 0u;
-                    for (size_t oj = 0; oj < raw_clauses_.size(); ++oj) {
-                        if (oj == ci) continue;
-                        for (const RawLit& ol : raw_clauses_[oj].lits) {
-                            if (ol.kind == RawLit::Kind::Eq) {
-                                count_fun_stats(count_fun_stats, ol.lhs, f, 0u, total_occ, max_nest);
-                                count_fun_stats(count_fun_stats, ol.rhs, f, 0u, total_occ, max_nest);
-                            } else {
-                                for (const RawTerm& a : ol.args) {
-                                    count_fun_stats(count_fun_stats, a, f, 0u, total_occ, max_nest);
+                    // Bound expansion size across remaining clauses (only scan when a limit applies,
+                    // and abort early as soon as the limit is exceeded or timeout fires).
+                    const bool need_occ_scan = (max_p_occ > 1u) || (bsz > 4u);
+                    if (need_occ_scan) {
+                        uint32_t total_occ = 0u, max_nest = 0u;
+                        bool over_limit = false;
+                        for (size_t oj = 0; oj < raw_clauses_.size(); ++oj) {
+                            if (check_timeout_periodic()) return;
+                            if (oj == ci) continue;
+                            for (const RawLit& ol : raw_clauses_[oj].lits) {
+                                if (ol.kind == RawLit::Kind::Eq) {
+                                    count_fun_stats(count_fun_stats, ol.lhs, f, 0u, total_occ, max_nest);
+                                    count_fun_stats(count_fun_stats, ol.rhs, f, 0u, total_occ, max_nest);
+                                } else {
+                                    for (const RawTerm& a : ol.args) {
+                                        count_fun_stats(count_fun_stats, a, f, 0u, total_occ, max_nest);
+                                    }
                                 }
                             }
+                            if ((max_p_occ > 1u && (total_occ > 16u || max_nest > 1u)) ||
+                                (bsz > 4u && total_occ > 48u)) {
+                                over_limit = true;
+                                break;
+                            }
                         }
+                        if (over_limit) continue;
                     }
-                    if (max_p_occ > 1u && (bsz > 4u || total_occ > 16u || max_nest > 1u)) continue;
-                    if (bsz > 4u && total_occ > 48u) continue;
 
                     // Record elimination & substitute across all other clauses!
                     RawTerm body_copy = body;
@@ -2444,6 +2524,7 @@ private:
                     std::vector<RawClause> cleaned;
                     cleaned.reserve(raw_clauses_.size());
                     for (RawClause& oc : raw_clauses_) {
+                        if (check_timeout_periodic()) return;
                         bool cl_changed = false;
                         for (RawLit& ol : oc.lits) {
                             if (ol.kind == RawLit::Kind::Eq) {
@@ -2456,7 +2537,8 @@ private:
                             }
                         }
                         if (cl_changed) {
-                            apply_der_raw_clause(oc);
+                            apply_der_raw_clause(oc, timeout_);
+                            if (check_timeout_periodic()) return;
                             bool taut = false;
                             for (const RawLit& ol : oc.lits) {
                                 if (ol.kind == RawLit::Kind::Eq && ol.positive && raw_term_eq(ol.lhs, ol.rhs)) {
@@ -2499,13 +2581,16 @@ private:
     };
 
     void name_ground_subterms() {
+        if (check_timeout()) return;
         std::unordered_map<GroundCseKey, FunId, GroundCseKeyHash> cse_map;
         std::vector<RawClause> cse_defs;
 
         auto rewrite = [&](auto& self, RawTerm& t, bool keep_top) -> void {
+            if (check_timeout_periodic()) return;
             if (t.is_var || t.args.empty()) return;
             for (RawTerm& a : t.args) {
                 self(self, a, false);
+                if (prob_.timed_out) return;
             }
             // Constant-fold ground small-BV theory ops directly into pinned BV constants!
             if (prob_.funs[t.fun_id].is_theory_op && !prob_.funs[t.fun_id].pinned_table.empty()) {
@@ -2557,6 +2642,7 @@ private:
         };
 
         for (RawClause& rc : raw_clauses_) {
+            if (check_timeout_periodic()) return;
             const bool is_unit_pos_eq =
                 (rc.lits.size() == 1 && rc.lits[0].kind == RawLit::Kind::Eq && rc.lits[0].positive);
             for (RawLit& l : rc.lits) {
@@ -2568,9 +2654,11 @@ private:
                 } else {
                     for (RawTerm& a : l.args) rewrite(rewrite, a, false);
                 }
+                if (prob_.timed_out) return;
             }
         }
         for (RawClause& def_cl : cse_defs) {
+            if (check_timeout_periodic()) return;
             raw_clauses_.push_back(std::move(def_cl));
         }
     }
@@ -2672,6 +2760,7 @@ private:
         constexpr size_t kMaxSplitsPerClause = 96;
 
         while (!work.empty()) {
+            if (check_timeout_periodic()) return;
             FmbFlatClause cur = std::move(work.back());
             work.pop_back();
 
@@ -2718,6 +2807,7 @@ private:
                 size_t best_shared_cnt = nv + 1;
                 size_t best_a_vars = nv + 1;
                 for (VarId v = 0; v < nv; ++v) {
+                    if (check_timeout_periodic()) return;
                     if (var_occ[v] == 0 || var_occ[v] == nl) continue;
                     std::vector<uint8_t> va(nv, 0), vb(nv, 0);
                     for (size_t i = 0; i < nl; ++i) {
@@ -2805,6 +2895,7 @@ private:
         std::unordered_map<RawTermKey, VarId, RawTermKeyHash> memo;
 
         for (const RawLit& rl : rc.lits) {
+            if (check_timeout_periodic()) return;
             if (rl.kind == RawLit::Kind::Pred) {
                 // Constant-fold ground small-BV predicates when all args are pinned constants!
                 if (prob_.preds[rl.pred_id].is_theory_op && !prob_.preds[rl.pred_id].pinned_table.empty()) {
@@ -2905,6 +2996,7 @@ private:
         std::vector<FmbFlatLit> dedup_lits;
         dedup_lits.reserve(fc.lits.size());
         for (const FmbFlatLit& lit : fc.lits) {
+            if (check_timeout_periodic()) return;
             bool dup = false;
             for (const FmbFlatLit& ex : dedup_lits) {
                 if (ex.kind == lit.kind && ex.sym == lit.sym &&
@@ -2926,6 +3018,8 @@ private:
 
     Theory& th_;
     FmbProblem& prob_;
+    TimeoutHandler* timeout_ = nullptr;
+    uint64_t timeout_ticks_ = 0;
     std::vector<RawClause> raw_clauses_;
     uint64_t skolem_ctr_ = 0;
     uint64_t aux_pred_ctr_ = 0;
@@ -2933,11 +3027,15 @@ private:
 
 } // namespace
 
-FmbProblem build_fmb_problem(Theory& th, std::span<Term* const> assertions) {
+FmbProblem build_fmb_problem(Theory& th, std::span<Term* const> assertions,
+                             TimeoutHandler* timeout) {
     FmbProblem prob;
-    FmbBuilder builder(th, prob);
-    if (!builder.run(assertions)) {
+    FmbBuilder builder(th, prob, timeout);
+    if (!builder.run(assertions) || prob.timed_out) {
         prob.eligible = false;
+        if (prob.timed_out) {
+            prob.trivially_unsat = false;
+        }
     }
     return prob;
 }
