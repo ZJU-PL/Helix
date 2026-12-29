@@ -1,0 +1,8 @@
+(set-logic QF_AUFNIRA)
+(set-option :produce-models true)
+(set-option :model-check-mode true)
+(declare-fun A () (Array Real Real))
+(declare-fun f (Int) Int)
+(assert (= (store A (to_real (f 0)) 5.0) A))
+(assert (= (select A (/ (select A 0.0) 0.0)) 1.0))
+(check-sat)

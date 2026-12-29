@@ -2777,6 +2777,77 @@ McsatValue HelixMcsatBridge::eval_rp_in_model(const RationalPoly& rp) const {
                 }
             }
         }
+        if (depth < 32 && kind == TermKind::SELECT) {
+            auto find_helix_sort = [&](McsatSortId sid) -> Sort* {
+                for (const auto& [cand_s, msid] : helix_sort_to_mcsat_) {
+                    if (msid == sid) return cand_s;
+                }
+                return nullptr;
+            };
+            auto eval_concrete_rec = [&](auto&& creec, TermId tid, Sort* sort, int d,
+                                         ConcreteVal& out) -> bool {
+                if (!sort || d >= 32) return false;
+                Sort* rs = sort->real_sort();
+                if (rs->is_int_sort() || rs->is_real_sort()) {
+                    out = ConcreteVal::from_scalar(self(self, tid, d));
+                    return out.scalar.is_lp();
+                }
+                if (get_mcsat_concrete_value(tid, rs, out)) return true;
+                if (!rs->is_array_sort()) return false;
+                const TermNode& tn = terms.node(tid);
+                if (tn.kind == TermKind::STORE && tn.children.size() == 3) {
+                    ConcreteVal base, iv, vv;
+                    if (!creec(creec, tn.children[0], rs, d + 1, base) || !base.is_array || !base.arr) {
+                        return false;
+                    }
+                    if (!creec(creec, tn.children[1], rs->args()[0], d + 1, iv)) return false;
+                    if (!creec(creec, tn.children[2], rs->args()[1], d + 1, vv)) return false;
+                    auto copy = std::make_shared<ConcreteArray>(*base.arr);
+                    copy->write(iv, vv);
+                    out = ConcreteVal::from_array(std::move(copy));
+                    return true;
+                }
+                if (tn.kind == TermKind::CONST_ARRAY && tn.children.size() == 1) {
+                    ConcreteVal dv;
+                    if (!creec(creec, tn.children[0], rs->args()[1], d + 1, dv)) return false;
+                    auto ca = std::make_shared<ConcreteArray>();
+                    ca->sort = rs;
+                    ca->default_val = std::move(dv);
+                    out = ConcreteVal::from_array(std::move(ca));
+                    return true;
+                }
+                if (tn.kind == TermKind::SELECT && tn.children.size() == 2) {
+                    Sort* inner_arr_s = find_helix_sort(terms.sort_of(tn.children[0]));
+                    ConcreteVal av, iv;
+                    if (!inner_arr_s || !inner_arr_s->is_array_sort()) return false;
+                    if (!creec(creec, tn.children[0], inner_arr_s, d + 1, av) || !av.is_array || !av.arr) {
+                        return false;
+                    }
+                    if (!creec(creec, tn.children[1], inner_arr_s->args()[0], d + 1, iv)) return false;
+                    out = av.arr->read(iv);
+                    return true;
+                }
+                if (tn.kind == TermKind::UNINTERP_VAR) {
+                    out = default_concrete_val(rs);
+                    return true;
+                }
+                return false;
+            };
+            const TermNode& n = terms.node(vr);
+            if (n.children.size() == 2) {
+                Sort* arr_sort = find_helix_sort(terms.sort_of(n.children[0]));
+                ConcreteVal av, iv;
+                if (arr_sort && arr_sort->is_array_sort() &&
+                    eval_concrete_rec(eval_concrete_rec, n.children[0], arr_sort, depth + 1, av) &&
+                    av.is_array && av.arr &&
+                    eval_concrete_rec(eval_concrete_rec, n.children[1], arr_sort->args()[0], depth + 1, iv)) {
+                    ConcreteVal elem = av.arr->read(iv);
+                    if (!elem.is_array && elem.scalar.is_lp()) {
+                        return elem.scalar;
+                    }
+                }
+            }
+        }
         if (depth < 32 && kind == TermKind::ARITH_ITE) {
             const TermNode& n = solver_.terms().node(vr);
             TermId c = n.children[0];
