@@ -1,0 +1,7 @@
+(set-option :mcsat off)
+(set-option :produce-models true)
+(set-option :model-check-mode true)
+(set-info :status sat)
+(declare-const a (Array Int (_ BitVec 1)))
+(assert (distinct a (store a 0 (bvnor #b1 (select a 1)))))
+(check-sat)

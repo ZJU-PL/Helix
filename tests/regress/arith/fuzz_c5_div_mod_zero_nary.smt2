@@ -1,0 +1,6 @@
+(set-option :mcsat off)
+(set-option :model-check-mode true)
+(set-info :status sat)
+(assert (distinct 0 (mod 0 0)))
+(assert (not (= 0 (div 0 0 0))))
+(check-sat)

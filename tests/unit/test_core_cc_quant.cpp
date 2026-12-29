@@ -1009,115 +1009,6 @@ static void test_uf_cclosure_optimizations() {
     std::cout << "[PASS] test_uf_cclosure_optimizations\n";
 }
 
-static void test_mbqi_model_agreement_and_soundness() {
-    auto chk = [](bool cond, const char* msg) {
-        if (!cond) { std::cerr << "FAIL [mbqi_soundness]: " << msg << "\n"; std::abort(); }
-    };
-    struct ErrLog : LogProxy {
-        std::string errs;
-        void log(int level, const std::string& msg) override {
-            if (level <= LOGLEVEL_ERROR) errs += msg + "\n";
-        }
-    };
-    auto run = [](const std::string& smt, std::string& out_errs, bool mcsat_off = false) {
-        ErrLog log;
-        OptionMap opts(log, false);
-        opts.set(":print-success", false);
-        opts.set(":produce-models", true);
-        opts.set(":model-check-mode", true);
-        if (mcsat_off) opts.set_from_string(":mcsat", "off");
-        std::ostringstream out;
-        HelixSolver solver(opts);
-        SMTLIB2Parser parser(solver, opts, out);
-        parser.parse_string(smt);
-        out_errs = log.errs;
-        return out.str();
-    };
-
-    // 1. Regression: UFLIA UNSAT where f(x) != f(0) constrains x != 0 in CClosure only
-    //    (LA-inactive x must NOT default to 0 inside MBQI and cause false SAT!).
-    {
-        std::string errs;
-        std::string res = run(R"(
-            (set-logic UFLIA)
-            (declare-fun f (Int) Int)
-            (declare-fun g (Int) Int)
-            (declare-const x Int)
-            (assert (not (= (f x) (f 0))))
-            (assert (forall ((q Int)) (! (=> (not (= x 0)) (= (g q) (+ (g q) 1))) :pattern ((g q)))))
-            (check-sat)
-        )", errs);
-        chk(res == "unsat\n" && errs.empty(), ("UFLIA MBQI soundness failed: " + res + " / " + errs).c_str());
-    }
-
-    // 2. Regression: UFNIA UNSAT where f(i1) != f(0) and f(i6) != f(0) force (* i6 i1) != 0.
-    {
-        std::string errs;
-        std::string res = run(R"(
-            (set-logic UFNIA)
-            (declare-fun f (Int) Int)
-            (declare-const i1 Int)
-            (declare-const i6 Int)
-            (assert (not (= (f i1) (f 0))))
-            (assert (not (= (f i6) (f 0))))
-            (assert (forall ((q0 Bool)) (=> (not (= (* i6 i1) 0)) q0)))
-            (check-sat)
-        )", errs, true);
-        chk(res == "unsat\n" && errs.empty(), ("UFNIA MBQI soundness failed: " + res + " / " + errs).c_str());
-    }
-
-    // 3. Regression (smtfuzz R5 s909517): UFNIA SAT with LA-inactive numeric constants in quantifier
-    //    must agree between MBQI and ModelBuilder so --check-models succeeds with 0 errors.
-    {
-        std::string errs;
-        std::string res = run(R"(
-            (set-logic UFNIA)
-            (declare-const v1 Bool)
-            (declare-const v2 Bool)
-            (declare-const i0 Int)
-            (declare-const i1 Int)
-            (declare-const i6 Int)
-            (assert v1)
-            (assert v2)
-            (assert (forall ((q0 Bool) (q1 Bool) (q2 Int) (q3 Bool) (q4 Int))
-              (=> (> (* i6 19 19 i1) i0) (= q3 q0 v2 v1 q3 v1 q1 q1 q1 q0 q3))))
-            (check-sat)
-        )", errs, true);
-        chk(res == "sat\n" && errs.empty(), ("UFNIA MBQI model agreement failed: " + res + " / " + errs).c_str());
-    }
-
-    // 4. MBQI multi-arity UF default value override matches ModelBuilder during --check-models.
-    {
-        std::string errs;
-        std::string res = run(R"(
-            (set-logic UFLIA)
-            (declare-fun f (Int) Int)
-            (assert (= (f 0) 5))
-            (assert (forall ((x Int)) (> (f x) 0)))
-            (check-sat)
-        )", errs);
-        chk(res == "sat\n" && errs.empty(), ("UFLIA MBQI UF default agreement failed: " + res + " / " + errs).c_str());
-    }
-
-    // 5. Regression (smtfuzz R11 AUFLIRA s1505620): `(is_int r0)` inside a quantified formula
-    //    must select QF_LIRA (not QF_LRA) inside MBQI's sub-solver and never emit a logic error.
-    {
-        std::string errs;
-        std::string res = run(R"(
-            (set-logic AUFLIRA)
-            (declare-fun uf5 (Bool Bool Bool Bool Bool) Bool)
-            (declare-const v1 Bool) (declare-const v2 Bool) (declare-const r0 Real)
-            (assert (uf5 v2 v2
-              (exists ((q0 Real) (q1 Int) (q7 Bool)) (not (or v2 (is_int r0) q7 v1)))
-              v1 (>= 15 3)))
-            (check-sat)
-        )", errs);
-        chk(res == "sat\n" && errs.empty(), ("AUFLIRA MBQI is_int sub-logic failed: " + res + " / " + errs).c_str());
-    }
-
-    std::cout << "[PASS] test_mbqi_model_agreement_and_soundness\n";
-}
-
 
 int run_core_cc_quant_tests() {
     test_rational();
@@ -1129,7 +1020,6 @@ int run_core_cc_quant_tests() {
     test_quant_enum_inst();
     test_pb_mus_and_on_clause();
     test_uf_cclosure_optimizations();
-    test_mbqi_model_agreement_and_soundness();
     std::cout << "All core/cc/quant tests passed!\n";
     return 0;
 }

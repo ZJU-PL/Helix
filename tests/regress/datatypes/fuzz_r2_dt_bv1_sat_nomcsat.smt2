@@ -1,0 +1,8 @@
+(set-option :mcsat off)
+(set-option :produce-models true)
+(set-option :model-check-mode true)
+(set-info :status sat)
+(declare-datatypes ((R 0)) (((mk (b (_ BitVec 1))))))
+(declare-fun x () R)
+(assert (not (= x (mk #b0))))
+(check-sat)

@@ -1,0 +1,8 @@
+(set-option :produce-models true)
+(set-option :model-check-mode true)
+(set-logic UFLIA)
+(set-info :status sat)
+(declare-fun f (Int) Int)
+(assert (= (f 0) 5))
+(assert (forall ((x Int)) (> (f x) 0)))
+(check-sat)

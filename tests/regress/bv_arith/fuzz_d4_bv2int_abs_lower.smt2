@@ -1,0 +1,7 @@
+(set-option :mcsat off)
+(set-option :model-check-mode true)
+(set-info :status unsat)
+(declare-const __ (_ BitVec 1))
+(assert (> (ubv_to_int ((_ zero_extend 37) __))
+           (abs (ubv_to_int ((_ zero_extend 37) __)))))
+(check-sat)

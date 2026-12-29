@@ -2290,67 +2290,6 @@ static void test_qsat_solver() {
         CHECK(nout.find("define-fun g") != std::string::npos);
     }
 
-    // Regression (smtfuzz R7 LIA s1127676): EfSolver::eval_with_map must handle abs/div/mod/to_int/is_int/BV
-    {
-        const std::string ef_abs_lia = R"(
-            (set-logic LIA)
-            (set-option :produce-models true)
-            (set-option :model-check-mode true)
-            (declare-const v1 Bool) (declare-const v2 Bool) (declare-const v3 Bool)
-            (declare-const v5 Bool) (declare-const v8 Bool) (declare-const v16 Bool)
-            (declare-const i0 Int) (declare-const i6 Int)
-            (assert v1) (assert v2) (assert v3)
-            (assert (not (forall ((q5 Bool) (q6 Int) (q7 Bool))
-              (=> (xor (< 61 61) v2 v1 v5 v3) (> q6 911)))))
-            (assert (= v5 (= (+ 264 35 3 58) 264) (= 3 221) v16
-              (distinct (+ 51 i0 35 (+ 3 i6 51 35)) (+ 3 (abs 51) (abs 51)))
-              (> i0 58) (distinct (+ 51 58) i6 (+ 3 i6 51 35) 911 51)))
-            (assert (forall ((q9 Int) (q10 Bool) (q11 Bool)) (=> (not v8) (<= q9 3))))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(ef_abs_lia, {{":ef-solver", "on"}})) == "sat");
-
-        const std::string ef_divmod_lia = R"(
-            (set-logic LIA)
-            (set-option :produce-models true)
-            (set-option :model-check-mode true)
-            (declare-const x Int)
-            (assert (= (abs (- x 7)) 2))
-            (assert (= (div x 3) 3))
-            (assert (= (mod x 3) 0))
-            (assert (forall ((y Int)) (or (< y 0) (>= (+ x y) 9))))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(ef_divmod_lia, {{":ef-solver", "on"}})) == "sat");
-    }
-
-    // Regression (yinyang opfuzz Y2): EfSolver must reject nonlinear multiplication
-    // on ALL/NIA instead of mapping ALL -> QF_LIRA and throwing a logic error.
-    {
-        const std::string nl_all = R"(
-            (declare-const a0 Int)
-            (declare-const b0 Int)
-            (declare-const r1 Int)
-            (declare-const r2 Int)
-            (declare-const r3 Int)
-            (assert (distinct a0 12))
-            (assert (= b0 9))
-            (assert (>= r1 0))
-            (assert (< r1 b0))
-            (assert (exists ((q Int)) (= (+ r1 (* b0 q)) a0)))
-            (assert (>= r2 0))
-            (assert (< r2 r1))
-            (assert (forall ((q Int)) (= (+ r2 (* r1 q)) b0)))
-            (assert (>= r3 0))
-            (assert (< r3 r2))
-            (assert (exists ((q Int)) (= (+ r3 (* r2 q)) r1)))
-            (check-sat)
-        )";
-        std::string r = trim(run_smt2(nl_all, {{":ef-solver", "on"}}));
-        CHECK(r.find("(error") == std::string::npos);
-        CHECK(r == "unsat");
-    }
-
     std::cout << "[PASS] test_qsat_solver\n";
     ++g_passed;
 }

@@ -946,6 +946,62 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
                 }
             }
         }
+        // Even when only one distinct const array exists (e.g. equal defaults hash-consed
+        // to the same Term* `C`), propagate store indices from sibling chains sharing `C`
+        // and a base array `a` (e.g. `store(C, i, w) = store(a, i, w)` and
+        // `store(C, j, u) = store(a, j, u)`) so backward model propagation preserves `a[i]`.
+        if (!const_apps_.empty() && !store_apps_.empty() && store_apps_.size() <= 128) {
+            std::unordered_map<Term*, std::vector<Term*>, TermPtrHash, TermPtrEq> active_adj;
+            for (size_t oi : arr_eq_indices) {
+                const TermPairKey pk = ctx.opaque_eq_list()[oi];
+                AigLit el = ctx.opaque_eq_lit(pk);
+                if (el == AIG_TRUE || ctx.sat_value(el)) {
+                    active_adj[pk.a].push_back(pk.b);
+                    active_adj[pk.b].push_back(pk.a);
+                }
+            }
+            for (const auto& ie : ite_apps_) {
+                Term* branch = ctx.sat_value(ie.cond_lit) ? ie.then_term : ie.else_term;
+                active_adj[ie.ite_term].push_back(branch);
+                active_adj[branch].push_back(ie.ite_term);
+            }
+            for (const auto& st : store_apps_) {
+                active_adj[st.store_term].push_back(st.base_term);
+                active_adj[st.base_term].push_back(st.store_term);
+            }
+            std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_const;
+            for (const auto& ce : const_apps_) {
+                if (!seen_const.insert(ce.const_term).second) continue;
+                std::unordered_set<Term*, TermPtrHash, TermPtrEq> comp{ce.const_term};
+                std::deque<Term*> cq{ce.const_term};
+                while (!cq.empty() && comp.size() <= 256) {
+                    Term* u = cq.front();
+                    cq.pop_front();
+                    auto ait = active_adj.find(u);
+                    if (ait == active_adj.end()) continue;
+                    for (Term* v : ait->second) {
+                        if (comp.insert(v).second) cq.push_back(v);
+                    }
+                }
+                std::unordered_set<BvValKey, BvValKeyHash> seen_vals;
+                std::vector<Term*> idxs;
+                for (const auto& st : store_apps_) {
+                    if (!comp.count(st.store_term)) continue;
+                    if (!ce.const_term->sort()->equals_sort(st.store_term->sort())) continue;
+                    if (seen_vals.insert(ctx.val_key(st.idx_term)).second) {
+                        idxs.push_back(st.idx_term);
+                        if (idxs.size() >= 64) break;
+                    }
+                }
+                if (idxs.size() >= 2) {
+                    std::sort(idxs.begin(), idxs.end(),
+                              [](Term* a, Term* b) { return a->id() < b->id(); });
+                    for (Term* ix : idxs) {
+                        run_access_check(ce.const_term, ix, ce.val_term);
+                    }
+                }
+            }
+        }
     }
 
     // 3b. Self-equal store axiom: if (store base idx val) == base in the current model,

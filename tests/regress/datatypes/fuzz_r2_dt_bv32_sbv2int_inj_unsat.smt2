@@ -1,0 +1,7 @@
+(set-option :mcsat off)
+(set-info :status unsat)
+(declare-datatypes ((R 0)) (((mk (b (_ BitVec 32))))))
+(declare-fun x () R)
+(assert (= (sbv_to_int (b x)) 0))
+(assert (not (= x (mk #x00000000))))
+(check-sat)

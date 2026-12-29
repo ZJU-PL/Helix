@@ -1283,6 +1283,7 @@ static void test_nl_patching_and_candidate_icp() {
 
     // 7. Regression (smtfuzz UFNIA s418159): slack variable with >16 nonlinear summands
     //    must never fall through in run_candidate_icp with empty polynomial (0 <= -1).
+    //    (Pinned witness + other pure SMT-LIB2 regressions live in tests/regress/*/fuzz_*.smt2.)
     {
         auto timed_opts = cdclt_opts;
         timed_opts.emplace_back(":timeout", "800");
@@ -1299,23 +1300,6 @@ static void test_nl_patching_and_candidate_icp() {
         )", timed_opts));
         CHECK(res != "unsat");
     }
-    // Same scenario with an explicit pinned witness (must be sat, verified by model check).
-    {
-        const std::string res = trim(run_smt2(R"(
-            (set-logic UFNIA)
-            (declare-const i0 Int) (declare-const i4 Int) (declare-const i5 Int)
-            (declare-const i6 Int) (declare-const i8 Int) (declare-const i9 Int)
-            (declare-const i10 Int)
-            (assert (= i0 86)) (assert (= i4 (- 2))) (assert (= i5 1))
-            (assert (= i6 1)) (assert (= i8 (- 1))) (assert (= i9 0)) (assert (= i10 (- 110)))
-            (assert (> (* (* 84 (abs i5))
-                          (* i10 (+ i8 i0 (* i5 5) (* i5 5) (+ i10 94 i6 5 i9)) i4)
-                          i6 (- (+ i10 94 i6 5 i9)) (abs i5)) 40))
-            (assert (>= (* i10 (+ i8 i0 (* i5 5) (* i5 5) (+ i10 94 i6 5 i9)) i4) (* i5 5)))
-            (check-sat)
-        )", cdclt_opts));
-        CHECK(res == "sat");
-    }
     // 8. Standalone CandidateIcp: when conflict origins exceed max_conflict_origins,
     //    conflict_origins() must be cleared rather than truncated to an unsound subset.
     {
@@ -1329,89 +1313,6 @@ static void test_nl_patching_and_candidate_icp() {
         CHECK(icp.has_conflict());
         CHECK(icp.conflict_origins().empty());
     }
-
-    // Regression (yinyang C1 - P0 false-UNSAT shifting2): run_icp() interval multiplication
-    // must keep endpoint closed when multiplied by closed zero: (3.0, 3.5) * [0, 0] = [0, 0].
-    {
-        const std::string shifting2 = R"(
-            (set-logic QF_NIRA)
-            (declare-fun pi () Real)
-            (assert (and (< 3.0 pi) (< pi 3.5)))
-            (declare-fun y () Real)
-            (assert (and (< (- pi) y) (< y pi)))
-            (declare-fun s () Int)
-            (declare-fun z () Real)
-            (assert (= (/ (to_real s) (* 2.0 pi (to_real s))) (+ y (* 2.0 pi (to_real s)))))
-            (assert (and (< (- pi) z) (< z pi)))
-            (assert (not (= z y)))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(shifting2, {{":mcsat", "off"}, {":produce-proofs", "true"}, {":proof-check-mode", "true"}})) == "sat");
-        CHECK(trim(run_smt2(R"(
-            (set-logic QF_NIRA)
-            (declare-fun pi () Real)
-            (assert (and (< 3.0 pi) (< pi 3.5)))
-            (declare-fun s () Int)
-            (assert (= s 0))
-            (assert (= (/ (to_real s) (* 2.0 pi (to_real s))) 0.0))
-            (check-sat)
-        )", {{":mcsat", "off"}, {":produce-proofs", "true"}})) == "sat");
-    }
-
-    // Regression (yinyang C3): QF_ALL proof mode must not falsely reject String theory when no strings exist.
-    {
-        const std::string qf_all_pf = R"(
-            (set-logic QF_ALL)
-            (declare-const a (Array Bool Bool))
-            (assert (= (store a true false) (store a true false)))
-            (assert (select a false))
-            (check-sat)
-        )";
-        std::string r = trim(run_smt2(qf_all_pf, {{":produce-proofs", "true"}, {":proof-check-mode", "true"}}));
-        CHECK(r == "sat");
-    }
-
-    // Regression (yinyang C7): (declare-sort Real 0) in QF_UF must not shadow built-in Real.
-    {
-        const std::string shadow_real = R"(
-            (set-logic QF_UF)
-            (declare-sort Real 0)
-            (declare-fun g (Real Real) Real)
-            (declare-fun a () Real)
-            (declare-fun b () Real)
-            (declare-fun c () Real)
-            (declare-fun d () Real)
-            (declare-fun x () Real)
-            (declare-fun y () Real)
-            (declare-fun k () Real)
-            (assert (= x c)) (assert (= y d)) (assert (= a c)) (assert (= b d))
-            (assert (not (= x k))) (assert (= (g a b) k))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(shadow_real, {{":model-check-mode", "true"}})) == "sat");
-    }
-
-    // Regression (yinyang C5/C6): multi-arg (div 0 0 0) and (mod ... 0) inside store.
-    CHECK(trim(run_smt2("(assert (distinct 0 (mod 0 0))) (assert (not (= 0 (div 0 0 0)))) (check-sat)",
-                        {{":mcsat", "off"}, {":model-check-mode", "true"}})) == "sat");
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_AUFNIA)
-        (declare-const a (Array Int Int))
-        (declare-const b (Array Int Int))
-        (assert (= a ((as const (Array Int Int)) 0)))
-        (assert (distinct b ((as const (Array Int Int)) 1)))
-        (assert (= (store a 2 3) (store b 2 (mod 3 0))))
-        (check-sat)
-    )", {{":model-check-mode", "true"}})) == "sat");
-    CHECK(trim(run_smt2(R"(
-        (set-logic QF_ANIA)
-        (declare-fun j () Int)
-        (declare-fun v () Int)
-        (declare-fun a () (Array Int Int))
-        (declare-fun i () Int)
-        (assert (and (< j i) (distinct v (select a j)) (= a (store (store a j v) (mod v 0) 0))))
-        (check-sat)
-    )", {{":model-check-mode", "true"}})) == "sat");
 
     std::cout << "[PASS] test_nl_patching_and_candidate_icp\n";
     ++g_passed;

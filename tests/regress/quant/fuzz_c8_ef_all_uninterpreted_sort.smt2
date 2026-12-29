@@ -1,0 +1,8 @@
+(set-option :mcsat off)
+(set-option :ef-solver on)
+(set-info :status unsat)
+(declare-sort T 0)
+(declare-fun S (T Int) Int)
+(declare-fun R (T Int Int) T)
+(assert (forall ((z T) (x Int)) (= x (* 0 0))))
+(check-sat)

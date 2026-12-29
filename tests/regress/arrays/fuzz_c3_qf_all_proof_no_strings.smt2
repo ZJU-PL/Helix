@@ -1,0 +1,8 @@
+(set-logic QF_ALL)
+(set-option :produce-proofs true)
+(set-option :proof-check-mode true)
+(set-info :status sat)
+(declare-const a (Array Bool Bool))
+(assert (= (store a true false) (store a true false)))
+(assert (select a false))
+(check-sat)

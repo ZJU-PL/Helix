@@ -1,0 +1,10 @@
+(set-option :produce-models true)
+(set-option :model-check-mode true)
+(set-logic AUFLIRA)
+(set-info :status sat)
+(declare-fun uf5 (Bool Bool Bool Bool Bool) Bool)
+(declare-const v1 Bool) (declare-const v2 Bool) (declare-const r0 Real)
+(assert (uf5 v2 v2
+  (exists ((q0 Real) (q1 Int) (q7 Bool)) (not (or v2 (is_int r0) q7 v1)))
+  v1 (>= 15 3)))
+(check-sat)
