@@ -714,46 +714,54 @@ void InductOracle::collect_rec_ctor_axioms(
                 Term* simp_body = simplify_dt_and_int(th, inst_body);
                 if (!simp_body) continue;
 
-                // If `simp_body` is a nested `match` on another ADT parameter (multi-arg match),
-                // expand the second parameter's constructors too so zero `match` terms remain!
+                // If `simp_body` is a nested `match` on another ADT variable in `qvars`
+                // (either another ADT parameter OR a constructor-field pattern variable),
+                // expand that variable's constructors too so zero `match` terms remain!
                 bool expanded_inner = false;
                 if (simp_body->is_match()) {
                     Term* scrut2 = unwrap_annot(simp_body->as_match()->data_term());
-                    for (size_t pi2 = 0; pi2 < def.params.size(); ++pi2) {
-                        if (static_cast<int>(pi2) == match_param || def.params[pi2] != scrut2) continue;
-                        Sort* rs2 = def.params[pi2]->sort()->real_sort();
-                        if (!rs2->is_datatype_sort() || rs2->symbol()->dt_constructors().size() > 6) break;
-                        SortSymbol* sym2 = rs2->symbol();
-                        auto dt_args2 = rs2->args();
-                        const auto& ctors2 = sym2->dt_constructors();
-                        for (size_t ci2 = 0; ci2 < ctors2.size(); ++ci2) {
-                            FunctionSymbol* cfn2 = th.instantiate_dt_constructor(sym2, ci2, dt_args2);
-                            std::vector<TermVariable*> qvars2;
-                            for (TermVariable* qv : qvars) {
-                                if (qv != def.params[pi2]) qvars2.push_back(qv);
+                    TermVariable* inner_qv = nullptr;
+                    for (TermVariable* qv : qvars) {
+                        if (qv == scrut2) { inner_qv = qv; break; }
+                    }
+                    if (inner_qv) {
+                        Sort* rs2 = inner_qv->sort()->real_sort();
+                        if (rs2->is_datatype_sort() && !rs2->symbol()->dt_constructors().empty() &&
+                            rs2->symbol()->dt_constructors().size() <= 6) {
+                            SortSymbol* sym2 = rs2->symbol();
+                            auto dt_args2 = rs2->args();
+                            const auto& ctors2 = sym2->dt_constructors();
+                            for (size_t ci2 = 0; ci2 < ctors2.size(); ++ci2) {
+                                FunctionSymbol* cfn2 = th.instantiate_dt_constructor(sym2, ci2, dt_args2);
+                                std::vector<TermVariable*> qvars2;
+                                for (TermVariable* qv : qvars) {
+                                    if (qv != inner_qv) qvars2.push_back(qv);
+                                }
+                                std::vector<Term*> cargs2;
+                                for (Sort* ss2 : ctors2[ci2].selector_sorts) {
+                                    Sort* is2 = (sym2->num_params() > 0) ? ss2->map_sort(dt_args2)->real_sort()
+                                                                         : ss2->real_sort();
+                                    TermVariable* cv2 = th.create_fresh_term_variable("mc2", is2);
+                                    qvars2.push_back(cv2);
+                                    cargs2.push_back(cv2);
+                                }
+                                Term* ctor2 = cargs2.empty() ? static_cast<Term*>(th.term(cfn2))
+                                                             : static_cast<Term*>(th.term(cfn2, cargs2));
+                                std::unordered_map<TermVariable*, Term*> sub2{{inner_qv, ctor2}};
+                                std::vector<Term*> call_args2;
+                                call_args2.reserve(call_args.size());
+                                for (Term* ca : call_args) {
+                                    call_args2.push_back(substitute_term(th, ca, sub2));
+                                }
+                                Term* sb2 = simplify_dt_and_int(th, substitute_term(th, simp_body, sub2));
+                                if (!sb2) continue;
+                                Term* lhs2 = th.term(def.fn, call_args2);
+                                Term* eq2 = th.mk_eq(lhs2, sb2);
+                                Term* ax2 = qvars2.empty() ? eq2 : static_cast<Term*>(th.forall(qvars2, eq2));
+                                out_axioms.push_back(TrackedHint{ax2, src_idx, -1});
                             }
-                            std::vector<Term*> cargs2;
-                            for (Sort* ss2 : ctors2[ci2].selector_sorts) {
-                                Sort* is2 = (sym2->num_params() > 0) ? ss2->map_sort(dt_args2)->real_sort()
-                                                                     : ss2->real_sort();
-                                TermVariable* cv2 = th.create_fresh_term_variable("mc2", is2);
-                                qvars2.push_back(cv2);
-                                cargs2.push_back(cv2);
-                            }
-                            Term* ctor2 = cargs2.empty() ? static_cast<Term*>(th.term(cfn2))
-                                                         : static_cast<Term*>(th.term(cfn2, cargs2));
-                            std::vector<Term*> call_args2 = call_args;
-                            call_args2[pi2] = ctor2;
-                            std::unordered_map<TermVariable*, Term*> sub2{{def.params[pi2], ctor2}};
-                            Term* sb2 = simplify_dt_and_int(th, substitute_term(th, simp_body, sub2));
-                            if (!sb2) continue;
-                            Term* lhs2 = th.term(def.fn, call_args2);
-                            Term* eq2 = th.mk_eq(lhs2, sb2);
-                            Term* ax2 = qvars2.empty() ? eq2 : static_cast<Term*>(th.forall(qvars2, eq2));
-                            out_axioms.push_back(TrackedHint{ax2, src_idx, -1});
+                            expanded_inner = true;
                         }
-                        expanded_inner = true;
-                        break;
                     }
                 }
                 if (!expanded_inner) {
@@ -861,7 +869,16 @@ void InductOracle::collect_quant_ctor_axioms(
             scan_side(unwrap_annot(app->parameters()[1]));
         } else if (nm == smtlib::IMPLIES && app->num_params() == 2) {
             target_dt_v = find_var_in_cond(unwrap_annot(app->parameters()[0]), qvars);
-            if (!target_dt_v) scan_side(unwrap_annot(app->parameters()[1]));
+            if (!target_dt_v) {
+                Term* rhs = unwrap_annot(app->parameters()[1]);
+                if (rhs && rhs->is_application() && rhs->as_app()->function()->name() == smtlib::EQUALS &&
+                    rhs->as_app()->num_params() == 2) {
+                    scan_side(unwrap_annot(rhs->as_app()->parameters()[0]));
+                    scan_side(unwrap_annot(rhs->as_app()->parameters()[1]));
+                } else {
+                    scan_side(rhs);
+                }
+            }
         } else if (nm == smtlib::ITE && app->num_params() == 3) {
             target_dt_v = find_var_in_cond(unwrap_annot(app->parameters()[0]), qvars);
             if (!has_int_guard) {
@@ -1115,6 +1132,15 @@ LBool InductOracle::check_unsat(std::span<Term* const> axioms,
             fo::FoConfig fcfg;
             fcfg.max_given_clauses = 4000;
             fcfg.max_generated_clauses = 30000;
+            // Forward-compatible recursion guard against FoSolver in-processing induction.
+            auto disable_inproc_induct = [](auto& c) {
+                if constexpr (requires { c.enable_inproc_induct = false; }) {
+                    c.enable_inproc_induct = false;
+                } else {
+                    (void)c;
+                }
+            };
+            disable_inproc_induct(fcfg);
             fo::FoSolver fo_solver(fcfg);
             if (fo_solver.solve(worker.theory(), all_cloned, /*enable_sine=*/false, &fo_to) == LBool::UNSAT) {
                 ++stats_.subgoals_unsat;

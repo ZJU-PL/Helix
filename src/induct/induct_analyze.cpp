@@ -727,6 +727,26 @@ bool GoalExtractor::is_inductive_adt_sort(const Sort* s) {
     return has_mutual_rec;
 }
 
+bool GoalExtractor::is_wrapper_adt_sort(const Sort* s) {
+    if (!s) return false;
+    const Sort* rs = s->real_sort();
+    if (!rs->is_datatype_sort() || is_inductive_adt_sort(rs)) return false;
+    const SortSymbol* sym = rs->symbol();
+    const auto& ctors = sym->dt_constructors();
+    if (ctors.empty() || ctors.size() > 4) return false;
+    for (const auto& c : ctors) {
+        for (Sort* sel_s : c.selector_sorts) {
+            Sort* inst = (sym->num_params() > 0)
+                             ? sel_s->map_sort(rs->args())->real_sort()
+                             : sel_s->real_sort();
+            if (is_inductive_adt_sort(inst) || inst->is_int_sort()) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void GoalExtractor::extract_int_bounds(Theory& th,
                                        std::span<Term* const> hyps,
                                        std::vector<IntBoundHint>& out) {
@@ -966,15 +986,18 @@ std::vector<InductionTarget> ActivePositionAnalyzer::rank_targets(const GoalProb
         if (!t) return;
         Sort* rs = t->sort()->real_sort();
         const bool is_adt = allow_adt && GoalExtractor::is_inductive_adt_sort(rs);
+        const bool is_wrapper = allow_adt && !is_adt && !is_subterm &&
+                                GoalExtractor::is_wrapper_adt_sort(rs);
         const bool is_int = allow_int && rs->is_int_sort();
-        if (!is_adt && !is_int) return;
+        if (!is_adt && !is_wrapper && !is_int) return;
         auto& entry = cand_map[t];
         if (!entry.term) {
             entry.term = t;
             entry.sort = rs;
             entry.is_var = is_var;
             entry.is_subterm = is_subterm;
-            entry.score = is_subterm ? (is_adt ? 12 : 5) : (is_adt ? 20 : 10);
+            entry.score = is_subterm ? (is_adt ? 12 : 5)
+                                     : (is_adt ? 20 : (is_int ? 10 : 6));
         }
     };
 

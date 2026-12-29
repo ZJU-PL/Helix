@@ -4,14 +4,17 @@
 #include "induct/induct_solver.hpp"
 #include "smtlib2/helix_solver.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
+#include "tptp/tptp_parser.hpp"
 #include "option/option_map.hpp"
 #include "util/logger.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 using namespace helix;
@@ -1023,6 +1026,390 @@ static void test_induct_unsat_core_indices() {
     ++g_passed;
 }
 
+// Validates structural and syntactic integrity of an emitted TSTP induction proof skeleton:
+//  1. Must parse cleanly under Helix's TPTP FOF parser (`tptp::TptpParser`).
+//  2. Every `fof(id, ...)` ID must be unique.
+//  3. Every premise ID cited inside `inference(..., [...], [p1, p2, ...])` must have been
+//     defined on an EARLIER `fof(...)` line (strict DAG ordering).
+//  4. Must contain `fof(refutation, plain, $false, inference(smt_refutation, [status(thm)], [...])).`.
+static void validate_tstp_proof_dag(const std::string& tstp,
+                                    const std::string& expected_scheme,
+                                    size_t min_lemmas = 1) {
+    CHECK(!tstp.empty());
+
+    // 1. Parse entire TSTP proof using TptpParser to verify strict TPTP/TSTP syntax validity.
+    tptp::TptpParser tptp_parser;
+    tptp::TptpProblem parsed = tptp_parser.parse_string(tstp, "induct_proof.tstp");
+    CHECK(!parsed.items.empty());
+
+    // 2-4. Line-level DAG validation of step IDs, parent references, scheme, and `$false` refutation.
+    std::unordered_set<std::string> defined_ids;
+    bool saw_refutation = false;
+    bool saw_expected_scheme = expected_scheme.empty();
+    size_t lemma_count = 0;
+
+    std::istringstream iss(tstp);
+    std::string line;
+    while (std::getline(iss, line)) {
+        std::string t = trim(line);
+        if (t.empty() || t[0] == '%') continue;
+        CHECK(t.rfind("fof(", 0) == 0);
+        CHECK(t.size() >= 2 && t.substr(t.size() - 2) == ").");
+
+        // Extract formula ID between `fof(` and first `,`.
+        size_t c1 = t.find(',', 4);
+        CHECK(c1 != std::string::npos);
+        std::string id = trim(t.substr(4, c1 - 4));
+        CHECK(!id.empty());
+        CHECK(!defined_ids.count(id));
+
+        if (id.rfind("lemma_", 0) == 0) {
+            ++lemma_count;
+            if (!expected_scheme.empty() &&
+                t.find("scheme(" + expected_scheme) != std::string::npos) {
+                saw_expected_scheme = true;
+            }
+        }
+        if (id == "refutation") {
+            CHECK(t.find(", plain, $false, inference(smt_refutation, [status(thm)], [") != std::string::npos);
+            saw_refutation = true;
+        }
+
+        // If the step has an `inference(...)` clause, verify every parent ID in its final `[...]`
+        // list was ALREADY defined earlier!
+        size_t inf_pos = t.find("inference(");
+        if (inf_pos != std::string::npos) {
+            size_t rbr = t.rfind(']');
+            CHECK(rbr != std::string::npos && rbr > inf_pos);
+            size_t lbr = t.rfind('[', rbr);
+            CHECK(lbr != std::string::npos && lbr > inf_pos);
+            std::string plist = t.substr(lbr + 1, rbr - lbr - 1);
+            std::istringstream pss(plist);
+            std::string tok;
+            while (std::getline(pss, tok, ',')) {
+                std::string pid = trim(tok);
+                if (pid.empty()) continue;
+                CHECK(defined_ids.count(pid) != 0);
+            }
+        }
+
+        defined_ids.insert(id);
+    }
+
+    if (!saw_expected_scheme) {
+        std::cerr << "Expected scheme '" << expected_scheme << "' not found in:\n" << tstp << "\n";
+    }
+    CHECK(saw_refutation);
+    CHECK(saw_expected_scheme);
+    CHECK(lemma_count >= min_lemmas);
+}
+
+static void run_proof_trace_case(const std::string& smt,
+                                 const std::string& problem_name,
+                                 const std::string& expected_scheme,
+                                 size_t min_lemmas = 1) {
+    DefaultLogger log;
+    log.set_loglevel(LogProxy::LOGLEVEL_OFF);
+    OptionMap opts(log, false);
+    opts.set(":print-success", false);
+    opts.set(":produce-assertions", true);
+    HelixSolver solver(opts);
+    std::ostringstream oss;
+    SMTLIB2Parser parser(solver, opts, oss);
+    parser.parse_string(smt);
+    auto asserts = solver.get_assertions();
+
+    // Verify `enable_proof_trace = false` (default) leaves `has_proof_trace() == false`.
+    {
+        induct::InductConfig off_cfg;
+        CHECK(off_cfg.enable_proof_trace == false);
+        off_cfg.subgoal_timeout_ms = 600;
+        induct::InductSolver ind_off(off_cfg);
+        TimeoutHandler to;
+        to.set_timeout_ms(15000);
+        LBool r = ind_off.solve(solver, asserts, solver.rec_fun_defs(),
+                                solver.rec_fun_axioms(), &to);
+        CHECK(r == LBool::UNSAT);
+        CHECK(!ind_off.has_proof_trace());
+        CHECK(ind_off.format_tstp_proof(problem_name).empty());
+    }
+
+    // Verify `enable_proof_trace = true` produces a valid, self-contained TSTP proof DAG.
+    {
+        induct::InductConfig on_cfg;
+        on_cfg.enable_proof_trace = true;
+        on_cfg.subgoal_timeout_ms = 600;
+        induct::InductSolver ind_on(on_cfg);
+        TimeoutHandler to;
+        to.set_timeout_ms(15000);
+        LBool r = ind_on.solve(solver, asserts, solver.rec_fun_defs(),
+                               solver.rec_fun_axioms(), &to);
+        CHECK(r == LBool::UNSAT);
+        CHECK(ind_on.has_proof_trace());
+        CHECK(!ind_on.used_assertion_indices().empty());
+
+        const std::string tstp = ind_on.format_tstp_proof(problem_name);
+        validate_tstp_proof_dag(tstp, expected_scheme, min_lemmas);
+        CHECK(tstp.find(problem_name) != std::string::npos);
+
+        // Verify trace is cleared at the start of a subsequent non-UNSAT solve().
+        TimeoutHandler expired;
+        expired.set_timeout_ms(0);
+        std::vector<Term*> empty_asserts;
+        LBool r2 = ind_on.solve(solver, empty_asserts, {}, {}, &expired);
+        CHECK(r2 == LBool::UNKNOWN);
+        CHECK(!ind_on.has_proof_trace());
+        CHECK(ind_on.format_tstp_proof(problem_name).empty());
+    }
+}
+
+static void test_induct_tstp_proof_skeletons() {
+    // (a) ADT structural induction (`add(n, zero) = n`)
+    const std::string adt_smt = R"(
+        (set-logic UFDT)
+        (declare-datatype Nat ((zero) (succ (pred Nat))))
+        (define-fun-rec add ((x Nat) (y Nat)) Nat
+            (match x ((zero y) ((succ x1) (succ (add x1 y))))))
+        (assert (not (forall ((n Nat)) (= (add n zero) n))))
+    )";
+    run_proof_trace_case(adt_smt, "adt_add_zero", "adt_structural", 1);
+
+    // (b) Functional induction (Ackermann `ack(m, n) > 0` for `m >= 0, n >= 0` — lexicographic recursion)
+    const std::string func_smt = R"(
+        (set-logic UFLIA)
+        (define-fun-rec ack ((m Int) (n Int)) Int
+            (ite (<= m 0) (+ n 1)
+                 (ite (<= n 0) (ack (- m 1) 1)
+                      (ack (- m 1) (ack m (- n 1))))))
+        (assert (not (forall ((m Int) (n Int))
+            (=> (and (>= m 0) (>= n 0)) (> (ack m n) 0)))))
+    )";
+    run_proof_trace_case(func_smt, "func_ack", "functional_induction", 1);
+
+    // (c0) Bidirectional integer induction (Euclidean remainder `rem_r(x, y) <= y` for `y >= 1`)
+    const std::string int_bidir_smt = R"(
+        (set-logic UFLIA)
+        (define-fun-rec rem_r ((x Int) (y Int)) Int
+            (ite (<= x y) x (rem_r (- x y) y)))
+        (assert (not (forall ((x Int) (y Int)) (=> (>= y 1) (<= (rem_r x y) y)))))
+    )";
+    run_proof_trace_case(int_bidir_smt, "int_rem_bidir", "int_bidirectional", 1);
+
+    // (c1) Upward integer induction (`sum(n) >= 0` for `n >= 0`)
+    const std::string int_up_smt = R"(
+        (set-logic UFLIA)
+        (declare-fun sum (Int) Int)
+        (assert (= (sum 0) 0))
+        (assert (forall ((k Int)) (=> (>= k 0) (= (sum (+ k 1)) (+ (sum k) (+ k 1))))))
+        (declare-const n Int)
+        (assert (>= n 0))
+        (assert (not (>= (sum n) 0)))
+    )";
+    run_proof_trace_case(int_up_smt, "int_sum_upward", "int_upward", 1);
+
+    // (c2) Downward integer induction (`g(n) <= 0` for `n <= 0`)
+    const std::string int_down_smt = R"(
+        (set-logic UFLIA)
+        (declare-fun g (Int) Int)
+        (assert (= (g 0) 0))
+        (assert (forall ((k Int)) (=> (<= k 0) (= (g (- k 1)) (- (g k) 1)))))
+        (declare-const n Int)
+        (assert (<= n 0))
+        (assert (not (<= (g n) 0)))
+    )";
+    run_proof_trace_case(int_down_smt, "int_downward_case", "int_downward", 1);
+
+    // (c3) Step-2 integer induction (`g(0)=c, g(1)=c, g(k+2)=h(g(k)), h(c)=c => g(n)=c` for `n >= 0`)
+    const std::string int_step2_smt = R"(
+        (set-logic UFLIA)
+        (declare-sort U 0)
+        (declare-const c U)
+        (declare-fun h (U) U)
+        (declare-fun g (Int) U)
+        (assert (= (h c) c))
+        (assert (= (g 0) c))
+        (assert (= (g 1) c))
+        (assert (forall ((k Int)) (=> (>= k 0) (= (g (+ k 2)) (h (g k))))))
+        (assert (not (forall ((n Int)) (=> (>= n 0) (= (g n) c)))))
+    )";
+    run_proof_trace_case(int_step2_smt, "int_step2_uf", "int_upward_step2", 1);
+
+    // (d) Multi-lemma (Stage 2.5 helper lemmas + main lemma): `len(rev(xs)) = len(xs)`
+    const std::string multi_lemma_smt = R"(
+        (set-logic UFDTLIA)
+        (declare-datatype List ((nil) (cons (hd Int) (tl List))))
+        (declare-fun app (List List) List)
+        (declare-fun rev (List) List)
+        (declare-fun len (List) Int)
+        (assert (forall ((ys List)) (= (app nil ys) ys)))
+        (assert (forall ((h Int) (t List) (ys List)) (= (app (cons h t) ys) (cons h (app t ys)))))
+        (assert (= (rev nil) nil))
+        (assert (forall ((h Int) (t List)) (= (rev (cons h t)) (app (rev t) (cons h nil)))))
+        (assert (= (len nil) 0))
+        (assert (forall ((h Int) (t List)) (= (len (cons h t)) (+ 1 (len t)))))
+        (assert (not (forall ((xs List)) (= (len (rev xs)) (len xs)))))
+    )";
+    run_proof_trace_case(multi_lemma_smt, "multi_len_rev", "adt_structural", 2);
+
+    // (e) Mutual ADT induction (`Tree` <-> `Forest`)
+    const std::string mutual_smt = R"(
+        (set-logic UFDTLIA)
+        (declare-datatypes ((Tree 0) (Forest 0))
+            (((leaf) (node (children Forest)))
+             ((fnil) (fcons (thd Tree) (ttl Forest)))))
+        (declare-fun tsize (Tree) Int)
+        (declare-fun fsize (Forest) Int)
+        (assert (= (tsize leaf) 1))
+        (assert (forall ((f Forest)) (= (tsize (node f)) (+ 1 (fsize f)))))
+        (assert (= (fsize fnil) 0))
+        (assert (forall ((t Tree) (f Forest)) (= (fsize (fcons t f)) (+ (tsize t) (fsize f)))))
+        (assert (not (forall ((t Tree)) (>= (tsize t) 1))))
+    )";
+    run_proof_trace_case(mutual_smt, "mutual_tree_forest", "mutual_adt", 1);
+
+    // (f) Simultaneous pair ADT induction (Pascal recurrence needing BOTH IH(x, S(y)) and IH(S(x), y))
+    const std::string sim_smt = R"(
+        (set-logic UFDTLIA)
+        (declare-datatypes ((Nat 0)) (((S (p Nat)) (Z))))
+        (declare-fun pascal (Nat Nat) Int)
+        (assert (forall ((y Nat)) (= (pascal Z y) 1)))
+        (assert (forall ((x Nat)) (= (pascal x Z) 1)))
+        (assert (forall ((x Nat) (y Nat))
+            (= (pascal (S x) (S y)) (+ (pascal x (S y)) (pascal (S x) y)))))
+        (assert (not (forall ((x Nat) (y Nat)) (>= (pascal x y) 1))))
+    )";
+    run_proof_trace_case(sim_smt, "sim_pascal", "simultaneous_pair", 1);
+
+    // (g) SAT / false conjecture with `enable_proof_trace = true` MUST NOT return UNSAT
+    //     and MUST leave `has_proof_trace() == false` and `used_assertion_indices().empty()`.
+    {
+        DefaultLogger log;
+        log.set_loglevel(LogProxy::LOGLEVEL_OFF);
+        OptionMap opts(log, false);
+        opts.set(":print-success", false);
+        opts.set(":produce-assertions", true);
+        HelixSolver solver(opts);
+        std::ostringstream oss;
+        SMTLIB2Parser parser(solver, opts, oss);
+        const std::string sat_smt = R"(
+            (set-logic UFDT)
+            (declare-datatype Nat ((zero) (succ (pred Nat))))
+            (define-fun-rec add ((x Nat) (y Nat)) Nat
+                (match x ((zero y) ((succ x1) (succ (add x1 y))))))
+            (assert (not (forall ((n Nat)) (= (add n (succ zero)) n))))
+        )";
+        parser.parse_string(sat_smt);
+        induct::InductConfig cfg;
+        cfg.enable_proof_trace = true;
+        induct::InductSolver ind(cfg);
+        TimeoutHandler to;
+        to.set_timeout_ms(3000);
+        auto asserts = solver.get_assertions();
+        LBool r = ind.solve(solver, asserts, solver.rec_fun_defs(),
+                            solver.rec_fun_axioms(), &to);
+        CHECK(r == LBool::UNKNOWN);
+        CHECK(!ind.has_proof_trace());
+        CHECK(ind.format_tstp_proof("sat_case").empty());
+        CHECK(ind.used_assertion_indices().empty());
+    }
+
+    std::cout << "[PASS] test_induct_tstp_proof_skeletons\n";
+    ++g_passed;
+}
+
+static void test_induct_step2_adt_insort_and_wrapper_adt() {
+    // 1. 2-step ADT structural induction (`plus2(a, s(s(b))) = s(s(plus2(a, b)))`)
+    const std::string step2_adt = R"(
+        (set-logic UFDT)
+        (set-option :induct-mode "only")
+        (declare-datatypes ((N 0)) (((s (y N)) (z))))
+        (declare-fun plus2 (N N) N)
+        (assert (forall ((a N)) (= (plus2 a z) z)))
+        (assert (forall ((a N)) (= (plus2 a (s z)) (s z))))
+        (assert (forall ((a N) (b N)) (= (plus2 a (s (s b))) (s (s (plus2 a b))))))
+        (declare-fun plus1 (N N) N)
+        (assert (forall ((a N)) (= (plus1 a z) z)))
+        (assert (forall ((a N) (b N)) (= (plus1 a (s b)) (s (plus1 a b)))))
+        (assert (not (forall ((a N) (b N)) (= (plus1 a b) (plus2 a b)))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(step2_adt)) == "unsat");
+
+    // Soundness check for 2-step ADT: false base case `plus2(a, s(z)) = z` MUST NOT return unsat!
+    const std::string false_step2_adt = R"(
+        (set-logic UFDT)
+        (set-option :induct-mode "only")
+        (declare-datatypes ((N 0)) (((s (y N)) (z))))
+        (declare-fun plus2 (N N) N)
+        (assert (forall ((a N)) (= (plus2 a z) z)))
+        (assert (forall ((a N)) (= (plus2 a (s z)) z)))
+        (assert (forall ((a N) (b N)) (= (plus2 a (s (s b))) (s (s (plus2 a b))))))
+        (declare-fun plus1 (N N) N)
+        (assert (forall ((a N)) (= (plus1 a z) z)))
+        (assert (forall ((a N) (b N)) (= (plus1 a (s b)) (s (plus1 a b)))))
+        (assert (not (forall ((a N) (b N)) (= (plus1 a b) (plus2 a b)))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(false_step2_adt)) == "unknown");
+
+    // 2. ADT-valued measure + element-insertion Stage 2.5 lemma (`len(sort(xs)) = len(xs)` over Nat)
+    //    AND verify multi-lemma TSTP proof skeleton!
+    const std::string insort_len = R"(
+        (set-logic UFDT)
+        (declare-datatype Nat ((zero) (succ (pred Nat))))
+        (declare-datatype Lst ((nil) (cons (head Nat) (tail Lst))))
+        (declare-fun less (Nat Nat) Bool)
+        (assert (forall ((x Nat)) (= (less x zero) false)))
+        (assert (forall ((x Nat)) (= (less zero (succ x)) true)))
+        (assert (forall ((x Nat) (y Nat)) (= (less (succ x) (succ y)) (less x y))))
+        (declare-fun len (Lst) Nat)
+        (assert (= (len nil) zero))
+        (assert (forall ((x Nat) (y Lst)) (= (len (cons x y)) (succ (len y)))))
+        (declare-fun insort (Nat Lst) Lst)
+        (assert (forall ((i Nat)) (= (insort i nil) (cons i nil))))
+        (assert (forall ((i Nat) (x Nat) (y Lst))
+            (= (insort i (cons x y))
+               (ite (less i x) (cons i (cons x y)) (cons x (insort i y))))))
+        (declare-fun sort (Lst) Lst)
+        (assert (= (sort nil) nil))
+        (assert (forall ((x Nat) (y Lst)) (= (sort (cons x y)) (insort x (sort y)))))
+        (assert (not (forall ((x Lst)) (= (len (sort x)) (len x)))))
+    )";
+    run_proof_trace_case(insort_len, "insort_len_sort", "adt_structural", 2);
+
+    // 3. Wrapper-ADT case-split + nested induction (`Integer = P(Nat) | N(Nat)`) + SAT soundness
+    const std::string wrapper_true = R"(
+        (set-logic UFDT)
+        (set-option :induct-mode "only")
+        (declare-datatype Nat ((zero) (succ (p Nat))))
+        (declare-datatype Signed ((P (pos Nat)) (N (neg Nat))))
+        (define-fun-rec add ((x Nat) (y Nat)) Nat
+            (match x ((zero y) ((succ x1) (succ (add x1 y))))))
+        (define-fun abs_n ((s Signed)) Nat
+            (match s (((P a) a) ((N a) a))))
+        (assert (not (forall ((s Signed)) (= (add (abs_n s) zero) (abs_n s)))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(wrapper_true)) == "unsat");
+
+    const std::string wrapper_false = R"(
+        (set-logic UFDT)
+        (set-option :induct-mode "only")
+        (declare-datatype Nat ((zero) (succ (p Nat))))
+        (declare-datatype Signed ((P (pos Nat)) (N (neg Nat))))
+        (define-fun-rec add ((x Nat) (y Nat)) Nat
+            (match x ((zero y) ((succ x1) (succ (add x1 y))))))
+        (define-fun abs_n ((s Signed)) Nat
+            (match s (((P a) a) ((N a) a))))
+        (assert (not (forall ((s Signed)) (= (add (abs_n s) (succ zero)) (abs_n s)))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(wrapper_false)) == "unknown");
+
+    std::cout << "[PASS] test_induct_step2_adt_insort_and_wrapper_adt\n";
+    ++g_passed;
+}
+
 int run_induct_tests() {
     g_passed = 0;
     test_induct_default_off();
@@ -1041,6 +1428,8 @@ int run_induct_tests() {
     test_induct_list_tree_lemma_discovery();
     test_induct_mixed_int_adt_specialization();
     test_induct_unsat_core_indices();
+    test_induct_tstp_proof_skeletons();
+    test_induct_step2_adt_insort_and_wrapper_adt();
     test_induct_false_conjectures_soundness();
     std::cout << "All " << g_passed << " induct unit tests passed!\n";
     return 0;

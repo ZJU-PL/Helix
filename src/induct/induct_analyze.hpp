@@ -44,6 +44,7 @@ public:
                                             std::span<Term* const> rec_fun_axioms);
 
     static bool is_inductive_adt_sort(const Sort* s);
+    static bool is_wrapper_adt_sort(const Sort* s);
 
     // Extract integer lower/upper bound hints (constant AND symbolic bounds) from hypotheses.
     static void extract_int_bounds(Theory& th,

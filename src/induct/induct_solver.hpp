@@ -6,6 +6,8 @@
 
 #include <cstdint>
 #include <span>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace helix::induct {
@@ -42,6 +44,12 @@ public:
         return proved_lemmas_;
     }
 
+    // Structured TSTP proof-skeleton recording (populated iff `cfg_.enable_proof_trace` is true
+    // and the most recent `solve(...)` returned `LBool::UNSAT`).
+    bool has_proof_trace() const noexcept { return proof_trace_.valid; }
+    std::string format_tstp_proof(std::string_view problem_name = "helix_problem") const;
+    const InductProofTrace& proof_trace() const noexcept { return proof_trace_; }
+
     const InductStats& stats() const noexcept { return stats_; }
     InductConfig& config() noexcept { return cfg_; }
     const InductConfig& config() const noexcept { return cfg_; }
@@ -63,6 +71,8 @@ private:
     struct ProvedLemma {
         Term* universal_lemma = nullptr;    // Closed `forall ...` formula proved from axioms
         std::vector<SubgoalRecord> subgoals;// Exact subgoal trace used to prove this lemma
+        ProofSchemeKind scheme = ProofSchemeKind::AdtStructural;
+        std::string scheme_target;          // Induction variable(s) or recursive scheme name
     };
 
     bool prove_by_induction(Theory& th,
@@ -177,13 +187,14 @@ private:
                             uint32_t depth,
                             uint32_t max_depth_limit,
                             int64_t subgoal_timeout_ms,
-                            std::vector<SubgoalRecord>& out_trace);
+                            std::vector<SubgoalRecord>& out_trace,
+                            std::string_view subgoal_label = {});
 
     void finalize_used_assertion_indices(class InductOracle& oracle,
                                          const SubgoalRecord& final_check_rec,
-                                         std::span<const SubgoalRecord> main_lemma_subgoals,
+                                         const ProvedLemma& main_lemma,
                                          std::span<const ProvedLemma> stage25_lemmas,
-                                         size_t total_assertions);
+                                         std::span<Term* const> assertions);
 
     Term* mk_fresh_skolem(Theory& th, std::string_view prefix, Sort* sort);
 
@@ -191,6 +202,7 @@ private:
     InductStats stats_;
     std::vector<uint32_t> used_assertion_indices_;
     std::vector<Term*> proved_lemmas_;
+    InductProofTrace proof_trace_;
     uint64_t skolem_ctr_ = 0;
 };
 
