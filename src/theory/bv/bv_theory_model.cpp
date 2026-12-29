@@ -257,6 +257,140 @@ void BvTheory::build_model_tables() {
                 }
             }
         }
+        // Reconcile indices that were overwritten on backward store edges from distinct
+        // const/lambda roots (e.g. `store(A, i5, 1) = const(1)`, `store(A2, i5, 0) = const(0)`,
+        // and `store(A, 0, 0) = store(A2, ...)`). Neither const root constrains `A[i5]` or
+        // `A2[i5]`, yet the active equality forces `A[i5] == A2[i5]`. For each unique store
+        // index `iv`, partition exact classes by non-`iv`-writing store edges and align every
+        // member of a consistent component to the pinned value (or a single shared value).
+        if (rep_exact.size() >= 2) {
+            if (auto st_it = stores_by_depth.find(d);
+                st_it != stores_by_depth.end() && st_it->second.size() <= 128) {
+                std::unordered_map<Sort*, std::vector<std::tuple<uint32_t, uint32_t, Term*, Term*>>> exact_stores_by_sort;
+                for (size_t ti : st_it->second) {
+                    const auto& st = array_solver_.stores()[ti];
+                    auto bid = opaque_id_.find(st.base_term);
+                    auto sid = opaque_id_.find(st.store_term);
+                    if (bid == opaque_id_.end() || sid == opaque_id_.end()) continue;
+                    uint32_t rb = uf_find(bid->second);
+                    uint32_t rs_id = uf_find(sid->second);
+                    if (!rep_exact.count(rb) || !rep_exact.count(rs_id)) continue;
+                    Term* iv = eval_term_rec(st.idx_term, empty);
+                    Term* ev = eval_term_rec(st.val_term, empty);
+                    exact_stores_by_sort[st.store_term->sort()->real_sort()].emplace_back(rb, rs_id, iv, ev);
+                }
+                std::unordered_set<uint32_t> root_pinned;
+                if (auto cit = consts_by_depth.find(d); cit != consts_by_depth.end()) {
+                    for (size_t ci : cit->second) {
+                        auto id_it = opaque_id_.find(array_solver_.consts()[ci].const_term);
+                        if (id_it != opaque_id_.end()) root_pinned.insert(uf_find(id_it->second));
+                    }
+                }
+                if (auto lit = lambdas_by_depth.find(d); lit != lambdas_by_depth.end()) {
+                    for (size_t li : lit->second) {
+                        auto id_it = opaque_id_.find(array_solver_.lambdas()[li].lam_term);
+                        if (id_it != opaque_id_.end()) root_pinned.insert(uf_find(id_it->second));
+                    }
+                }
+                for (const auto& [rs, exact_stores] : exact_stores_by_sort) {
+                    std::vector<Term*> uniq_idxs;
+                    for (const auto& [rb, rs_id, iv, ev] : exact_stores) {
+                        (void)rb; (void)rs_id; (void)ev;
+                        bool seen_iv = false;
+                        for (Term* prev : uniq_idxs) {
+                            if (model_values_equal_ext(th_, prev, iv)) { seen_iv = true; break; }
+                        }
+                        if (!seen_iv) uniq_idxs.push_back(iv);
+                    }
+                    for (Term* iv : uniq_idxs) {
+                        std::unordered_map<uint32_t, uint32_t> iv_parent;
+                        auto iv_find = [&](uint32_t x) {
+                            while (iv_parent[x] != x) {
+                                iv_parent[x] = iv_parent[iv_parent[x]];
+                                x = iv_parent[x];
+                            }
+                            return x;
+                        };
+                        auto ensure_node = [&](uint32_t x) {
+                            iv_parent.try_emplace(x, x);
+                        };
+                        std::unordered_map<uint32_t, Term*> pinned_val;
+                        std::unordered_set<uint32_t> bad_comp_roots;
+                        auto add_pin = [&](uint32_t r, Term* pv) {
+                            ensure_node(r);
+                            auto [it, ins] = pinned_val.emplace(r, pv);
+                            if (!ins && !model_values_equal_ext(th_, it->second, pv)) {
+                                bad_comp_roots.insert(r);
+                            }
+                        };
+                        for (const auto& [rb, rs_id, siv, sev] : exact_stores) {
+                            ensure_node(rb);
+                            ensure_node(rs_id);
+                            if (model_values_equal_ext(th_, siv, iv)) {
+                                add_pin(rs_id, sev);
+                            } else {
+                                uint32_t pa = iv_find(rb);
+                                uint32_t pb = iv_find(rs_id);
+                                if (pa != pb) iv_parent[pa] = pb;
+                            }
+                        }
+                        std::unordered_map<uint32_t, std::vector<uint32_t>> iv_comps;
+                        for (const auto& [r, _] : iv_parent) {
+                            iv_comps[iv_find(r)].push_back(r);
+                        }
+                        for (const auto& [cid, members] : iv_comps) {
+                            (void)cid;
+                            if (members.size() < 2) continue;
+                            bool has_bad = false;
+                            bool has_pin = false;
+                            Term* target_v = nullptr;
+                            for (uint32_t r : members) {
+                                if (bad_comp_roots.count(r)) { has_bad = true; break; }
+                                if (auto pit = pinned_val.find(r); pit != pinned_val.end()) {
+                                    if (!has_pin) { has_pin = true; target_v = pit->second; }
+                                    else if (!model_values_equal_ext(th_, target_v, pit->second)) {
+                                        has_bad = true; break;
+                                    }
+                                }
+                                if (root_pinned.count(r)) {
+                                    Term* rv = eval_array_select(rep_exact.at(r), iv);
+                                    if (!has_pin) { has_pin = true; target_v = rv; }
+                                    else if (!model_values_equal_ext(th_, target_v, rv)) {
+                                        has_bad = true; break;
+                                    }
+                                }
+                                if (auto ent_it = arr_cls_entries.find(r); ent_it != arr_cls_entries.end()) {
+                                    for (const auto& [jv, fv] : ent_it->second) {
+                                        if (!model_values_equal_ext(th_, jv, iv)) continue;
+                                        if (!has_pin) { has_pin = true; target_v = fv; }
+                                        else if (!model_values_equal_ext(th_, target_v, fv)) {
+                                            has_bad = true; break;
+                                        }
+                                    }
+                                    if (has_bad) break;
+                                }
+                            }
+                            if (has_bad) continue;
+                            if (!has_pin) {
+                                // Unconstrained across the whole iv-component: pick smallest rep's value.
+                                uint32_t pick = members[0];
+                                for (uint32_t r : members) {
+                                    if (r < pick) pick = r;
+                                }
+                                target_v = eval_array_select(rep_exact.at(pick), iv);
+                            }
+                            for (uint32_t r : members) {
+                                if (root_pinned.count(r)) continue;
+                                Term* cur = rep_exact.at(r);
+                                if (!model_values_equal_ext(th_, eval_array_select(cur, iv), target_v)) {
+                                    rep_exact[r] = canonicalize_array_store(th_, th_.get_store_fun(rs), cur, iv, target_v);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         auto tit = arr_terms_by_depth.find(d);
         if (tit == arr_terms_by_depth.end()) continue;
         // First build initial array term per equivalence class `r` at depth d.
