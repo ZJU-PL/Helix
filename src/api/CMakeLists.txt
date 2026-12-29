@@ -1,6 +1,8 @@
 set(HELIX_API_SOURCES
     api_context.cpp
-    api_ast.cpp
+    api_ast_sorts_core.cpp
+    api_ast_arith_bv_fp.cpp
+    api_ast_quant_inspect.cpp
     api_solver.cpp
     api_ext.cpp
     api_tactic.cpp

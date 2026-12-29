@@ -21,9 +21,13 @@ target_sources(helix_core PRIVATE
     chc_global_guide.cpp
     chc_spacer_iuc.cpp
     chc_spacer.cpp
+    chc_spacer_mbp.cpp
+    chc_spacer_gen.cpp
     chc_quant_array.cpp
     chc_quant_array_analysis.cpp
     chc_linear_ts.cpp
+    chc_linear_ts_interp.cpp
+    chc_linear_ts_analysis.cpp
     chc_kind.cpp
     chc_tpa.cpp
     chc_solver.cpp
