@@ -385,6 +385,20 @@ void StringModelBuilder::build_model(std::unordered_map<CCTerm*, Term*>& class_v
         }
     }
 
+    // 1b. Seed leaf EQCs pinned by str.to_code (e.g. from symbolic re.range) before
+    //     synthesizing free/regex-only EQCs, so free witnesses avoid colliding with them.
+    for (CCTerm* rep : state_.cc().representatives()) {
+        if (!rep->sort()->real_sort()->is_string_sort() || class_vals.count(rep)) continue;
+        TargetLength tl = get_target_length(rep, class_vals);
+        if (tl.unmaterializable || (tl.has_value && tl.len != 1)) continue;
+        auto tc = get_target_code(rep, class_vals);
+        if (!tc.has_value() || *tc < 0) continue;
+        UString u = UString::from_char(static_cast<uint32_t>(*tc));
+        Term* val = state_.mk_string_const_utf8(u.to_utf8());
+        class_vals[rep] = val;
+        used_strings.insert(std::move(u));
+    }
+
     // 2. Process EQCs in CoreSolver's bottom-up topological order (leaves before composites).
     std::unordered_set<CCTerm*> visiting;
     for (CCTerm* rep : core_.ordered_eqcs()) {
