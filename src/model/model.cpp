@@ -2244,6 +2244,19 @@ bool ModelBuilder::model_values_equal_checked(Term* a, Term* b, bool& verifiable
         return model_values_equal_checked(lookup_bool(ea, da, false), lookup_bool(eb, db, false), verifiable) &&
                model_values_equal_checked(lookup_bool(ea, da, true), lookup_bool(eb, db, true), verifiable);
     }
+    if (ca && cb && idx_s->is_bitvec_sort() && idx_s->bitvec_width() <= 8) {
+        const uint32_t w = idx_s->bitvec_width();
+        const uint64_t card = 1ULL << w;
+        for (uint64_t i = 0; i < card; ++i) {
+            Term* dval = th_.bitvec_const(BigInt(i), w);
+            Term* va = find_entry(ea, dval);
+            if (!va) va = da;
+            Term* vb = find_entry(eb, dval);
+            if (!vb) vb = db;
+            if (!model_values_equal_checked(va, vb, verifiable)) return false;
+        }
+        return true;
+    }
     if (ca && cb && idx_s->is_datatype_sort()) {
         auto subst_dt_sort = [&](auto&& self, Sort* s, const std::vector<Sort*>& params,
                                  const std::span<Sort* const>& args) -> Sort* {
