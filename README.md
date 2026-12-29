@@ -1,15 +1,15 @@
 # Helix
 
-**Helix** is a fast, modern C++20 SMT solver combining:
+**Helix** is a C++20 SMT solver with built-in support for:
 
-- A full **CDCL(T)** engine with congruence closure, lazy two-level trigger networks, linear/difference/nonlinear arithmetic (`LIA`/`LRA`/`LIRA`/`IDL`/`RDL`/`NIA`/`NRA`), arrays (weak equivalence paths), algebraic datatypes, strings & regular languages (`String`/`RegLan`), quantifier reasoning (conflict-driven DAWG E-matching + multi-sort MBQI/CEGAR), Exists-Forall CEGAR (`EF`), and custom user propagators.
-- An independent **LibPoly-backed MCSAT** nonlinear arithmetic engine (`QF_NRA`/`QF_NIA`/`QF_NIRA`, controllable via `:mcsat`).
-- **Craig Interpolation** across `UF`, `LIA`/`LRA`/`LIRA`, `Array`, and `DataType` with built-in symbol and satisfiability self-checking.
-- **Proofs** (`helix_proofcheck`): native **Resolute** proofs with exact algebraic checking (`:poly*`, `:divisible-lcm`, `:to_int`, `:div`, `:mod`) and `RecyclePivots` simplification, **Alethe** export/checking, and **LRAT** checking for `QF_BV` + CaDiCaL.
-- An **independent Bit-Vector & Floating-Point stack** (`BV`, `QF_BV`, `QF_ABV`, `QF_UFBV`, `QF_AUFBV`, `UFBV`, `QF_FP`, `QF_BVFP`) featuring inline 64-bit `FastBv`, linear-probing AIG bit-blasting, native SMT-LIB 2.6 overflow predicates (`bv*o`), `BvSls`, **SymFPU** IEEE-754 word-blasting (with optional **MPFR** concrete evaluation), BV quantifier preprocessing/MBQI, and pluggable external SAT backends (**CaDiCaL**, or optional Kissat/CryptoMiniSat).
-- **Optimization Modulo Theories** (`maximize`/`minimize`/`assert-soft`, `lex`/`box`/`pareto`, plus `-wcnf`, `-opb`, and `-lp` parsers) and **Constrained Horn Clauses** (`HORN` / `-horn`, `Fixedpoint` API, Spacer/CEGAR/SymEx/k-Ind/TPA/Bit-IC3/QuIC3 portfolio).
+- **CDCL(T)** across `UF`, linear/difference/nonlinear arithmetic, arrays, datatypes, strings/regex, quantifiers (E-matching, CEGQI, MBQI, `sygus-inst`, EF), and user propagators.
+- **Bit-Vectors & Floating-Point**: AIG bit-blasting, `FastBv`, SymFPU (optional MPFR), BV quantifiers, and pluggable SAT backends (**CaDiCaL**, optional Kissat/CryptoMiniSat).
+- **MCSAT**: LibPoly-backed solver for `QF_NRA`/`QF_NIA`/`QF_NIRA` and finite fields (`QF_FF`).
+- **Synthesis, Horn & Optimization**: SyGuS-IF 2.1 (`-sygus`, abduction, `find-synth`), CHC/Horn (`-horn`, `Fixedpoint`), and MaxSMT/OMT (`-wcnf`/`-opb`/`-lp`).
+- **First-Order ATP & TPTP**: standalone Superposition + AVATAR (`--fo-sup`), Finite Model Builder (`--fmb`), induction (`--induct`), and a TPTP CNF/FOF/TFF/TF1 frontend (`-tptp`).
+- **Interpolation & Proofs**: Craig interpolation (`UF`, arithmetic, arrays, datatypes) and checkable proofs (`helix_proofcheck`: Resolute, Alethe, and `QF_BV` LRAT).
 
-See the full **[Helix Documentation](docs/index.rst)** for installation, CLI usage, APIs, options, proofs, theories, and examples.
+See **[docs/index.rst](docs/index.rst)** for full documentation.
 
 ## Requirements
 
@@ -57,8 +57,10 @@ Custom dependency prefixes can be passed via `GMP_ROOT` and `CADICAL_ROOT` (eith
 
 ```bash
 ./build/release/src/helix input.smt2
-./build/release/src/helix -q -no-success -o sat-solver=cadical -t 10000 input.smt2
-./build/release/src/helix_proofcheck --resolute --no-oracle proof.res
+./build/release/src/helix -q -o sat-solver=cadical -t 10000 input.smt2
+./build/release/src/helix -sygus --check-synth-sol synth.sl
+./build/release/src/helix --tptp-print-proof problem.p
+./build/release/src/helix_proofcheck --resolute --no-oracle proof.smt2
 ```
 
 ### Python API (Z3-compatible)
@@ -99,19 +101,18 @@ Helix follows a **context-confined** concurrency model (matching Z3), keeping ho
 ## Repository Layout
 
 ```text
-CMakeLists.txt       Root Modern CMake configuration & package export
+CMakeLists.txt       Root CMake config & package export
 CMakePresets.json    release / debug / asan presets
-cmake/               FindGMP, FindCaDiCaL, CompilerWarnings, HelixConfig
+cmake/               Dependency finders, fetchers & compiler flags
 include/helix/       C API (helix.h, helix_api.h) and C++ API (helix++.h)
-src/api/python/helix/  Python API bindings (ctypes over libhelix)
-scripts/             Code generation scripts (gen_python_api.py)
-src/                 Core library (Helix::core), C API (Helix::api / libhelix), CLI, proof checker
-tests/               Unit tests (unit/), C/C++/Python API tests (api/), SMT-LIB 2 regressions (regress/)
-docs/                Full user & reference documentation in reStructuredText (see docs/index.rst)
+src/api/python/      Python bindings (ctypes over libhelix)
+src/                 Core sub-libraries (Helix::core), engines (sygus, fo, fmb, induct, tptp, chc, opt, mcsat), API, CLI, proof checker
+tests/               Unit tests (unit/), API tests (api/), regressions (regress/)
+docs/                Sphinx user & reference docs (see docs/index.rst)
 ```
 
 ## License & Acknowledgements
 
 Helix is licensed under **LGPL-3.0** (see [LICENSE](LICENSE), [COPYING](COPYING), [COPYING.LESSER](COPYING.LESSER)).
 
-Helix's core CDCL(T) engine, Craig interpolation framework, and Resolute proof system are architecturally inspired by [SMTInterpol](https://github.com/ultimate-pa/smtinterpol), while its standalone bit-vector stack draws inspiration from [Bitwuzla](https://github.com/bitwuzla/bitwuzla) and its C/C++/Python bindings provide a Z3-compatible API. See [NOTICE](NOTICE) for full upstream acknowledgements (SMTInterpol, Bitwuzla, CaDiCaL, GMP, and external regression suites).
+Helix's core CDCL(T) engine, Craig interpolation, and Resolute proofs follow [SMTInterpol](https://github.com/ultimate-pa/smtinterpol); its bit-vector/FP stack follows [Bitwuzla](https://github.com/bitwuzla/bitwuzla); its MCSAT engine follows Yices 2; its strings, SyGuS, and Alethe conventions follow cvc5; its FMB/superposition/induction engines follow Vampire and Paradox; and its C/C++/Python bindings target Z3 compatibility. See [NOTICE](NOTICE) for full attributions.
