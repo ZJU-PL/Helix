@@ -104,6 +104,17 @@ private:
     Term* rewrite_app(ApplicationTerm* app,
                       std::vector<Term*>& ps,
                       const std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>& subst);
+    Term* rewrite_app_core_array(ApplicationTerm* app,
+                                 std::vector<Term*>& ps,
+                                 const std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>& subst);
+    Term* rewrite_app_bv_bitops(ApplicationTerm* app,
+                                std::vector<Term*>& ps,
+                                const std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>& subst);
+    Term* rewrite_app_bv_arith(ApplicationTerm* app,
+                               std::vector<Term*>& ps,
+                               const std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq>& subst);
+    Term* rewrite_app_bv_cmp(ApplicationTerm* app,
+                             std::vector<Term*>& ps);
     Term* rewrite_extract(FunctionSymbol* fn, Term* arg, uint32_t hi, uint32_t lo, uint32_t depth = 0);
 
     Theory& th_;

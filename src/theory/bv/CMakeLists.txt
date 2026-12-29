@@ -2,6 +2,9 @@ target_sources(helix_core PRIVATE
     aig.cpp
     bitblaster.cpp
     bv_rewriter.cpp
+    bv_rewriter_core.cpp
+    bv_rewriter_bitops.cpp
+    bv_rewriter_arith.cpp
     bv_normalize.cpp
     bv_abstraction_lemmas.cpp
     bv_preproc.cpp
@@ -10,5 +13,8 @@ target_sources(helix_core PRIVATE
     bv_array_solver.cpp
     bv_sls.cpp
     bv_theory.cpp
+    bv_theory_encode.cpp
+    bv_theory_refine.cpp
+    bv_theory_model.cpp
     bv_quant.cpp
 )
