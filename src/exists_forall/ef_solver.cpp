@@ -385,7 +385,12 @@ void copy_declared_sorts(const Theory& src_th, HelixSolver& dst) {
         SortSymbol* sym = entry.value;
         if (!sym->is_internal() && !sym->is_datatype() && !sym->is_defined()) {
             if (!dst.theory().lookup_sort_symbol(sname)) {
-                dst.declare_sort(sname, sym->num_params());
+                try {
+                    dst.declare_sort(sname, sym->num_params());
+                } catch (const SMTLIBException&) {
+                    // Unused uninterpreted sorts are irrelevant to a narrower QF_* sub-solver;
+                    // if one is referenced later, parsing fails and EF reports UNSUPPORTED.
+                }
             }
         }
     }

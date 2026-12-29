@@ -592,6 +592,34 @@ Clause* ArrayTheory::check_extensionality() {
             }
         }
     }
+    // Even without any store terms, two arrays passed to the same UF can be implicitly
+    // disequal via congruence (e.g. `f(a) = true`, `f(b) = false`), requiring extensionality.
+    if (arrays_.size() >= 2) {
+        std::unordered_map<const Sort*, std::vector<CCTerm*>> uf_arr_by_sort;
+        std::unordered_set<uint32_t> seen_rep;
+        for (CCTerm* a : arrays_) {
+            CCTerm* ar = a->rep();
+            Sort* rs = ar->sort()->real_sort();
+            if (!rs->is_array_sort()) continue;
+            bool has_uf = false;
+            for (CCAppTerm* p : ar->parents) {
+                if (p->func()->is_uninterpreted()) { has_uf = true; break; }
+            }
+            if (has_uf && seen_rep.insert(ar->id()).second) {
+                uf_arr_by_sort[rs].push_back(a);
+            }
+        }
+        for (const auto& [_, vec] : uf_arr_by_sort) {
+            if (vec.size() < 2) continue;
+            for (size_t i = 0; i < vec.size(); ++i) {
+                for (size_t j = i + 1; j < vec.size(); ++j) {
+                    if (implicitly_disequal(vec[i], vec[j])) {
+                        push_cand(vec[i], vec[j]);
+                    }
+                }
+            }
+        }
+    }
     // Finite-domain stratified pigeonhole check:
     // Process small finite array/function sorts in ascending flevel order; if strictly more
     // than |S| distinct representatives of sort S exist, at least two must be equal.

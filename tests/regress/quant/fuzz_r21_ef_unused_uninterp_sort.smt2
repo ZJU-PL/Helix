@@ -1,0 +1,8 @@
+(set-option :ef-solver on)
+(set-option :model-check-mode true)
+(set-info :status unsat)
+(declare-const x Bool)
+(declare-sort u 0)
+(declare-fun i (u) Int)
+(assert (exists ((r Int)) (and (not true) (exists ((r Int)) (forall ((j Int)) (> 0 0))))))
+(check-sat)
