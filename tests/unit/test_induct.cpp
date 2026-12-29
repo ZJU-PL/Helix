@@ -1,12 +1,18 @@
 #include "test_helpers.hpp"
 
+#include "induct/induct_analyze.hpp"
+#include "induct/induct_solver.hpp"
 #include "smtlib2/helix_solver.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
 #include "option/option_map.hpp"
 #include "util/logger.hpp"
 
+#include <algorithm>
+#include <array>
 #include <iostream>
+#include <sstream>
 #include <string>
+#include <vector>
 
 using namespace helix;
 using helix_test::run_smt2;
@@ -494,6 +500,516 @@ static void test_induct_simultaneous_pair_and_homomorphism() {
     ++g_passed;
 }
 
+static void test_induct_functional_induction() {
+    // 1. Unconditional `define-fun-rec` Int recursion (`ite (<= x 0) 0 (+ x (sum_r (- x 1)))`)
+    const std::string sum_uncond = R"(
+        (set-logic UFLIA)
+        (set-option :induct-mode "only")
+        (define-fun-rec sum_r ((x Int)) Int
+            (ite (<= x 0) 0 (+ x (sum_r (- x 1)))))
+        (assert (not (forall ((x Int)) (>= (sum_r x) 0))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(sum_uncond)) == "unsat");
+
+    // 2. Euclidean subtraction `define-fun-rec` (`ite (<= x y) 0 (+ 1 (div_r (- x y) y))`)
+    const std::string div_rec = R"(
+        (set-logic UFLIA)
+        (set-option :induct-mode "only")
+        (define-fun-rec div_r ((x Int) (y Int)) Int
+            (ite (<= x y) 0 (+ 1 (div_r (- x y) y))))
+        (assert (not (forall ((x Int) (y Int)) (=> (>= y 1) (>= (div_r x y) 0)))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(div_rec)) == "unsat");
+
+    // 3. Quantified `ite (<= x y)` axiom (no `define-fun-rec`) + Skolemized goal
+    const std::string div_quant = R"(
+        (set-logic UFLIA)
+        (set-option :induct-mode "only")
+        (declare-fun div_q (Int Int) Int)
+        (assert (forall ((x Int) (y Int))
+            (= (div_q x y) (ite (<= x y) 0 (+ 1 (div_q (- x y) y))))))
+        (declare-const a Int)
+        (declare-const b Int)
+        (assert (> b 0))
+        (assert (not (>= (div_q a b) 0)))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(div_quant)) == "unsat");
+
+    // 4. Lexicographic pair decrease: Ackermann function `ack(m, n) > 0` for `m >= 0, n >= 0`
+    const std::string ackermann = R"(
+        (set-logic UFLIA)
+        (set-option :induct-mode "only")
+        (define-fun-rec ack ((m Int) (n Int)) Int
+            (ite (<= m 0) (+ n 1)
+                 (ite (<= n 0) (ack (- m 1) 1)
+                      (ack (- m 1) (ack m (- n 1))))))
+        (assert (not (forall ((m Int) (n Int))
+            (=> (and (>= m 0) (>= n 0)) (> (ack m n) 0)))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(ackermann)) == "unsat");
+
+    // 5. Multi-argument nested `match` definition (`le_nat` antisymmetry)
+    const std::string multi_match = R"(
+        (set-logic UFDT)
+        (set-option :induct-mode "only")
+        (declare-datatype Nat ((zero) (succ (pred Nat))))
+        (define-fun-rec le_nat ((x Nat) (y Nat)) Bool
+            (match x ((zero true)
+                      ((succ x1) (match y ((zero false)
+                                           ((succ y1) (le_nat x1 y1))))))))
+        (assert (not (forall ((x Nat) (y Nat))
+            (=> (and (le_nat x y) (le_nat y x)) (= x y)))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(multi_match)) == "unsat");
+
+    // 6. CRITICAL SOUNDNESS CHECKS: non-well-founded `ite (= x 0)` & unguarded `div_r` MUST NOT return unsat!
+    const std::string bad_eq0 = R"(
+        (set-logic UFLIA)
+        (set-option :induct-mode "only")
+        (define-fun-rec bad ((x Int)) Int
+            (ite (= x 0) 0 (+ 1 (bad (- x 1)))))
+        (assert (not (forall ((x Int)) (>= x 0))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(bad_eq0)) == "unknown");
+
+    const std::string bad_div_unguarded = R"(
+        (set-logic UFLIA)
+        (set-option :induct-mode "only")
+        (define-fun-rec div_r ((x Int) (y Int)) Int
+            (ite (<= x y) 0 (+ 1 (div_r (- x y) y))))
+        (assert (not (forall ((x Int) (y Int)) (>= y 1))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(bad_div_unguarded)) == "unknown");
+
+    const std::string false_sum = R"(
+        (set-logic UFLIA)
+        (set-option :induct-mode "only")
+        (define-fun-rec sum_r ((x Int)) Int
+            (ite (<= x 0) 0 (+ x (sum_r (- x 1)))))
+        (assert (not (forall ((x Int)) (>= (sum_r x) 1))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(false_sum)) == "unknown");
+
+    std::cout << "[PASS] test_induct_functional_induction\n";
+    ++g_passed;
+}
+
+static void test_induct_quickcheck_evaluator() {
+    DefaultLogger log;
+    log.set_loglevel(LogProxy::LOGLEVEL_OFF);
+    OptionMap opts(log, false);
+    opts.set(":print-success", false);
+    opts.set(":produce-assertions", true);
+    HelixSolver solver(opts);
+    std::ostringstream oss;
+    SMTLIB2Parser parser(solver, opts, oss);
+
+    const std::string setup = R"(
+        (set-logic UFDTLIA)
+        (declare-datatypes ((Nat 0) (List 0) (Tree 0))
+            (((Z) (S (pred Nat)))
+             ((nil) (cons (hd Int) (tl List)))
+             ((leaf) (node (val Int) (left Tree) (right Tree)))))
+        (define-fun-rec app ((xs List) (ys List)) List
+            (match xs ((nil ys) ((cons h t) (cons h (app t ys))))))
+        (define-fun-rec rev ((xs List)) List
+            (match xs ((nil nil) ((cons h t) (app (rev t) (cons h nil))))))
+        (define-fun-rec len ((xs List)) Int
+            (match xs ((nil 0) ((cons h t) (+ 1 (len t))))))
+        (define-fun-rec mirror ((t Tree)) Tree
+            (match t ((leaf leaf) ((node v l r) (node v (mirror r) (mirror l))))))
+        (declare-fun add (Nat Nat) Nat)
+        (declare-fun mul (Nat Nat) Nat)
+        (declare-fun leq (Nat Nat) Bool)
+        (assert (forall ((y Nat)) (= (add Z y) y)))
+        (assert (forall ((x Nat) (y Nat)) (= (add (S x) y) (S (add x y)))))
+        (assert (forall ((y Nat)) (= (mul Z y) Z)))
+        (assert (forall ((x Nat) (y Nat)) (= (mul (S x) y) (add y (mul x y)))))
+        (assert (forall ((x Nat)) (leq x x)))
+        (assert (forall ((x Nat) (y Nat)) (=> (leq x y) (leq x (S y)))))
+    )";
+    parser.parse_string(setup);
+
+    Theory& th = solver.theory();
+    auto asserts = solver.get_assertions();
+    induct::GroundQuickChecker qc(th, solver.rec_fun_defs(), asserts);
+    CHECK(qc.has_rules());
+
+    Sort* list_s = th.get_sort("List");
+    Sort* nat_s = th.get_sort("Nat");
+    Sort* tree_s = th.get_sort("Tree");
+    FunctionSymbol* app_fn = th.lookup_declared_fun("app");
+    FunctionSymbol* rev_fn = th.lookup_declared_fun("rev");
+    FunctionSymbol* len_fn = th.lookup_declared_fun("len");
+    FunctionSymbol* mir_fn = th.lookup_declared_fun("mirror");
+    FunctionSymbol* add_fn = th.lookup_declared_fun("add");
+    FunctionSymbol* mul_fn = th.lookup_declared_fun("mul");
+    FunctionSymbol* leq_fn = th.lookup_declared_fun("leq");
+    FunctionSymbol* nil_fn = th.get_function("nil");
+    FunctionSymbol* z_fn = th.get_function("Z");
+
+    TermVariable* xs = th.create_fresh_term_variable("xs", list_s);
+    TermVariable* ys = th.create_fresh_term_variable("ys", list_s);
+    TermVariable* nx = th.create_fresh_term_variable("nx", nat_s);
+    TermVariable* ny = th.create_fresh_term_variable("ny", nat_s);
+    TermVariable* tr = th.create_fresh_term_variable("tr", tree_s);
+
+    // True List laws MUST pass QuickCheck
+    CHECK(qc.check_universal(std::array<TermVariable*, 1>{xs},
+                             th.mk_eq(th.term(app_fn, xs, th.term(nil_fn)), xs)) ==
+          induct::QuickCheckResult::Pass);
+    CHECK(qc.check_universal(std::array<TermVariable*, 1>{xs},
+                             th.mk_eq(th.term(rev_fn, th.term(rev_fn, xs)), xs)) ==
+          induct::QuickCheckResult::Pass);
+    CHECK(qc.check_universal(std::array<TermVariable*, 2>{xs, ys},
+                             th.mk_eq(th.term(rev_fn, th.term(app_fn, xs, ys)),
+                                      th.term(app_fn, th.term(rev_fn, ys), th.term(rev_fn, xs)))) ==
+          induct::QuickCheckResult::Pass);
+    CHECK(qc.check_universal(std::array<TermVariable*, 1>{xs},
+                             th.mk_eq(th.term(len_fn, th.term(rev_fn, xs)), th.term(len_fn, xs))) ==
+          induct::QuickCheckResult::Pass);
+
+    // False List laws MUST be falsified in microseconds!
+    CHECK(qc.check_universal(std::array<TermVariable*, 2>{xs, ys},
+                             th.mk_eq(th.term(app_fn, xs, ys), th.term(app_fn, ys, xs))) ==
+          induct::QuickCheckResult::Falsified);
+    CHECK(qc.check_universal(std::array<TermVariable*, 1>{xs},
+                             th.mk_eq(th.term(rev_fn, xs), xs)) ==
+          induct::QuickCheckResult::Falsified);
+    CHECK(qc.check_universal(std::array<TermVariable*, 2>{xs, ys},
+                             th.mk_eq(th.term(rev_fn, th.term(app_fn, xs, ys)),
+                                      th.term(app_fn, th.term(rev_fn, xs), th.term(rev_fn, ys)))) ==
+          induct::QuickCheckResult::Falsified);
+    CHECK(qc.check_universal(std::array<TermVariable*, 2>{xs, ys},
+                             th.mk_eq(th.term(len_fn, th.term(app_fn, xs, ys)), th.term(len_fn, xs))) ==
+          induct::QuickCheckResult::Falsified);
+
+    // Tree mirror: involution passes, identity falsified by asymmetric tree!
+    CHECK(qc.check_universal(std::array<TermVariable*, 1>{tr},
+                             th.mk_eq(th.term(mir_fn, th.term(mir_fn, tr)), tr)) ==
+          induct::QuickCheckResult::Pass);
+    CHECK(qc.check_universal(std::array<TermVariable*, 1>{tr},
+                             th.mk_eq(th.term(mir_fn, tr), tr)) ==
+          induct::QuickCheckResult::Falsified);
+
+    // Nat mul: commutativity passes, `mul(x, x) = add(x, x)` falsified at `S(S(S(Z)))` = 3!
+    CHECK(qc.check_universal(std::array<TermVariable*, 2>{nx, ny},
+                             th.mk_eq(th.term(mul_fn, nx, ny), th.term(mul_fn, ny, nx))) ==
+          induct::QuickCheckResult::Pass);
+    CHECK(qc.check_universal(std::array<TermVariable*, 1>{nx},
+                             th.mk_eq(th.term(mul_fn, nx, nx), th.term(add_fn, nx, nx))) ==
+          induct::QuickCheckResult::Falsified);
+
+    // Underdefined predicate `leq`: MUST NOT falsely reject valid lemmas!
+    CHECK(qc.check_universal(std::array<TermVariable*, 1>{ny},
+                             th.term(leq_fn, th.term(z_fn), ny)) ==
+          induct::QuickCheckResult::Pass);
+
+    std::cout << "[PASS] test_induct_quickcheck_evaluator\n";
+    ++g_passed;
+}
+
+static void test_induct_list_tree_lemma_discovery() {
+    // 1. `rev(app(xs, ys)) = app(rev(ys), rev(xs))` (automatic right-id + assoc + anti-homomorphism discovery!)
+    const std::string rev_app = R"(
+        (set-logic UFDTLIA)
+        (set-option :induct-mode "only")
+        (declare-datatype List ((nil) (cons (hd Int) (tl List))))
+        (define-fun-rec app ((xs List) (ys List)) List
+            (match xs ((nil ys) ((cons h t) (cons h (app t ys))))))
+        (define-fun-rec rev ((xs List)) List
+            (match xs ((nil nil) ((cons h t) (app (rev t) (cons h nil))))))
+        (assert (not (forall ((xs List) (ys List))
+            (= (rev (app xs ys)) (app (rev ys) (rev xs))))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(rev_app)) == "unsat");
+
+    // 2. `len(rev(xs)) = len(xs)` + verify QuickCheck actively filtered candidates!
+    {
+        DefaultLogger log;
+        log.set_loglevel(LogProxy::LOGLEVEL_OFF);
+        OptionMap opts(log, false);
+        opts.set(":print-success", false);
+        opts.set(":produce-assertions", true);
+        HelixSolver solver(opts);
+        std::ostringstream oss;
+        SMTLIB2Parser parser(solver, opts, oss);
+        const std::string len_rev = R"(
+            (set-logic UFDTLIA)
+            (declare-datatype List ((nil) (cons (hd Int) (tl List))))
+            (define-fun-rec app ((xs List) (ys List)) List
+                (match xs ((nil ys) ((cons h t) (cons h (app t ys))))))
+            (define-fun-rec rev ((xs List)) List
+                (match xs ((nil nil) ((cons h t) (app (rev t) (cons h nil))))))
+            (define-fun-rec len ((xs List)) Int
+                (match xs ((nil 0) ((cons h t) (+ 1 (len t))))))
+            (assert (not (forall ((xs List)) (= (len (rev xs)) (len xs)))))
+        )";
+        parser.parse_string(len_rev);
+        TimeoutHandler to;
+        to.set_timeout_ms(15000);
+        induct::InductConfig icfg;
+        icfg.subgoal_timeout_ms = 600;
+        induct::InductSolver ind(icfg);
+        auto asserts = solver.get_assertions();
+        LBool res = ind.solve(solver, asserts, solver.rec_fun_defs(),
+                              solver.rec_fun_axioms(), &to);
+        CHECK(res == LBool::UNSAT);
+        CHECK(ind.stats().quickcheck_tested > 0);
+        CHECK(ind.stats().quickcheck_rejected > 0);
+    }
+
+    // 3. Binary Tree mirror involution + size preservation
+    const std::string tree_mirror = R"(
+        (set-logic UFDTLIA)
+        (set-option :induct-mode "only")
+        (declare-datatype Tree ((leaf) (node (val Int) (left Tree) (right Tree))))
+        (define-fun-rec mirror ((t Tree)) Tree
+            (match t ((leaf leaf) ((node v l r) (node v (mirror r) (mirror l))))))
+        (define-fun-rec tsize ((t Tree)) Int
+            (match t ((leaf 0) ((node v l r) (+ 1 (+ (tsize l) (tsize r)))))))
+        (assert (not (forall ((t Tree))
+            (and (= (mirror (mirror t)) t) (= (tsize (mirror t)) (tsize t))))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(tree_mirror)) == "unsat");
+
+    // 4. False List & Tree conjectures MUST NEVER return unsat!
+    const std::string false_rev = R"(
+        (set-logic UFDTLIA)
+        (set-option :induct-mode "only")
+        (declare-datatype List ((nil) (cons (hd Int) (tl List))))
+        (define-fun-rec app ((xs List) (ys List)) List
+            (match xs ((nil ys) ((cons h t) (cons h (app t ys))))))
+        (define-fun-rec rev ((xs List)) List
+            (match xs ((nil nil) ((cons h t) (app (rev t) (cons h nil))))))
+        (assert (not (forall ((xs List)) (= (rev xs) xs))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(false_rev)) == "unknown");
+
+    const std::string false_mirror = R"(
+        (set-logic UFDTLIA)
+        (set-option :induct-mode "only")
+        (declare-datatype Tree ((leaf) (node (val Int) (left Tree) (right Tree))))
+        (define-fun-rec mirror ((t Tree)) Tree
+            (match t ((leaf leaf) ((node v l r) (node v (mirror r) (mirror l))))))
+        (assert (not (forall ((t Tree)) (= (mirror t) t))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(false_mirror)) == "unknown");
+
+    std::cout << "[PASS] test_induct_list_tree_lemma_discovery\n";
+    ++g_passed;
+}
+
+static void test_induct_mixed_int_adt_specialization() {
+    // 1. Quantified `ite (<= n 0)` axiom specialized on `0` and `k + 1`
+    const std::string quant_le0 = R"(
+        (set-logic UFLIA)
+        (set-option :induct-mode "only")
+        (declare-fun sum (Int) Int)
+        (assert (forall ((n Int)) (= (sum n) (ite (<= n 0) 0 (+ n (sum (- n 1)))))))
+        (declare-const k Int)
+        (assert (>= k 0))
+        (assert (not (>= (sum k) 0)))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(quant_le0)) == "unsat");
+
+    // 2. Quantified `ite (= n 0)` axiom specialized on `0` and `k + 1`
+    const std::string quant_eq0 = R"(
+        (set-logic UFLIA)
+        (set-option :induct-mode "only")
+        (declare-fun f (Int) Int)
+        (assert (forall ((n Int)) (= (f n) (ite (= n 0) 1 (+ 2 (f (- n 1)))))))
+        (assert (not (forall ((n Int)) (=> (>= n 0) (>= (f n) 1)))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(quant_eq0)) == "unsat");
+
+    // 3. Mixed Int + ADT (`take n xs`) quantified axiom specialization
+    const std::string mixed_take = R"(
+        (set-logic UFDTLIA)
+        (set-option :induct-mode "only")
+        (declare-datatype List ((nil) (cons (hd Int) (tl List))))
+        (declare-fun take (Int List) List)
+        (declare-fun len (List) Int)
+        (assert (= (len nil) 0))
+        (assert (forall ((h Int) (t List)) (= (len (cons h t)) (+ 1 (len t)))))
+        (assert (forall ((n Int) (xs List))
+            (= (take n xs)
+               (ite (<= n 0) nil
+                    (ite (= xs nil) nil (cons (hd xs) (take (- n 1) (tl xs))))))))
+        (assert (not (forall ((n Int) (xs List)) (=> (>= n 0) (<= (len (take n xs)) n)))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(mixed_take)) == "unsat");
+
+    // 4. False mixed Int + ADT conjecture (`len(take n xs) = n` fails for `xs = nil, n = 1`)
+    const std::string false_take = R"(
+        (set-logic UFDTLIA)
+        (set-option :induct-mode "only")
+        (declare-datatype List ((nil) (cons (hd Int) (tl List))))
+        (declare-fun take (Int List) List)
+        (declare-fun len (List) Int)
+        (assert (= (len nil) 0))
+        (assert (forall ((h Int) (t List)) (= (len (cons h t)) (+ 1 (len t)))))
+        (assert (forall ((n Int) (xs List))
+            (= (take n xs)
+               (ite (<= n 0) nil
+                    (ite (= xs nil) nil (cons (hd xs) (take (- n 1) (tl xs))))))))
+        (assert (not (forall ((n Int) (xs List)) (=> (>= n 0) (= (len (take n xs)) n)))))
+        (check-sat)
+    )";
+    CHECK(trim(run_smt2(false_take)) == "unknown");
+
+    std::cout << "[PASS] test_induct_mixed_int_adt_specialization\n";
+    ++g_passed;
+}
+
+static void verify_induct_core_case(const std::string& smt,
+                                    const std::vector<uint32_t>& expected_excluded_indices) {
+    DefaultLogger log;
+    log.set_loglevel(LogProxy::LOGLEVEL_OFF);
+    OptionMap opts(log, false);
+    opts.set(":print-success", false);
+    opts.set(":produce-assertions", true);
+    HelixSolver solver(opts);
+    std::ostringstream oss;
+    SMTLIB2Parser parser(solver, opts, oss);
+    parser.parse_string(smt);
+
+    TimeoutHandler to;
+    to.set_timeout_ms(15000);
+    induct::InductConfig icfg;
+    icfg.subgoal_timeout_ms = 600;
+    induct::InductSolver ind(icfg);
+    auto asserts = solver.get_assertions();
+    LBool res = ind.solve(solver, asserts, solver.rec_fun_defs(),
+                          solver.rec_fun_axioms(), &to);
+    CHECK(res == LBool::UNSAT);
+
+    const std::vector<uint32_t>& used = ind.used_assertion_indices();
+    CHECK(!used.empty());
+    // Must be strictly sorted, deduplicated, and valid 0-based indices into `asserts`.
+    for (size_t i = 0; i < used.size(); ++i) {
+        CHECK(used[i] < asserts.size());
+        if (i > 0) CHECK(used[i - 1] < used[i]);
+    }
+    // Irrelevant distractor assertions MUST be excluded!
+    for (uint32_t excl : expected_excluded_indices) {
+        CHECK(std::find(used.begin(), used.end(), excl) == used.end());
+    }
+
+    // Independent soundness check: subset of assertions at `used` MUST still be UNSAT!
+    std::vector<Term*> core_subset;
+    core_subset.reserve(used.size());
+    for (uint32_t idx : used) core_subset.push_back(asserts[idx]);
+    induct::InductSolver recheck(icfg);
+    TimeoutHandler to2;
+    to2.set_timeout_ms(15000);
+    LBool res2 = recheck.solve(solver, core_subset, solver.rec_fun_defs(),
+                               solver.rec_fun_axioms(), &to2);
+    CHECK(res2 == LBool::UNSAT);
+}
+
+static void test_induct_unsat_core_indices() {
+    // Case A: Structural induction with irrelevant distractor axioms at indices 2 & 3
+    const std::string case_a = R"(
+        (set-logic UFDT)
+        (declare-datatype Nat ((zero) (succ (pred Nat))))
+        (declare-fun add (Nat Nat) Nat)
+        (declare-fun dummy (Nat) Nat)
+        (declare-const u1 Nat)
+        (declare-const u2 Nat)
+        (assert (! (forall ((y Nat)) (= (add zero y) y)) :named ax_base))
+        (assert (! (forall ((x Nat) (y Nat)) (= (add (succ x) y) (succ (add x y)))) :named ax_step))
+        (assert (! (= (dummy u1) u2) :named irrel_1))
+        (assert (! (forall ((z Nat)) (= (dummy (succ z)) (dummy z))) :named irrel_2))
+        (assert (! (not (forall ((n Nat)) (= (add n zero) n))) :named goal))
+    )";
+    verify_induct_core_case(case_a, {2, 3});
+
+    // Case B: Stage 2.5 multi-lemma discovery (`len(rev(xs)) = len(xs)`) with distractors at indices 6 & 7
+    const std::string case_b = R"(
+        (set-logic UFDTLIA)
+        (declare-datatype List ((nil) (cons (hd Int) (tl List))))
+        (declare-fun app (List List) List)
+        (declare-fun rev (List) List)
+        (declare-fun len (List) Int)
+        (declare-fun noise (Int) Int)
+        (assert (! (forall ((ys List)) (= (app nil ys) ys)) :named app_nil))
+        (assert (! (forall ((h Int) (t List) (ys List)) (= (app (cons h t) ys) (cons h (app t ys)))) :named app_cons))
+        (assert (! (= (rev nil) nil) :named rev_nil))
+        (assert (! (forall ((h Int) (t List)) (= (rev (cons h t)) (app (rev t) (cons h nil)))) :named rev_cons))
+        (assert (! (= (len nil) 0) :named len_nil))
+        (assert (! (forall ((h Int) (t List)) (= (len (cons h t)) (+ 1 (len t)))) :named len_cons))
+        (assert (! (= (noise 42) 99) :named irrel_a))
+        (assert (! (forall ((k Int)) (= (noise (+ k 1)) (noise k))) :named irrel_b))
+        (assert (! (not (forall ((xs List)) (= (len (rev xs)) (len xs)))) :named goal))
+    )";
+    verify_induct_core_case(case_b, {6, 7});
+
+    // Case C: Functional induction (`div_q`) with distractors at indices 1 & 2
+    const std::string case_c = R"(
+        (set-logic UFLIA)
+        (declare-fun div_q (Int Int) Int)
+        (declare-fun junk (Int) Int)
+        (declare-const a Int)
+        (declare-const b Int)
+        (declare-const c Int)
+        (assert (! (forall ((x Int) (y Int))
+            (= (div_q x y) (ite (<= x y) 0 (+ 1 (div_q (- x y) y))))) :named def_div))
+        (assert (! (= (junk c) 7) :named irrel_j1))
+        (assert (! (>= c 100) :named irrel_j2))
+        (assert (! (> b 0) :named pos_b))
+        (assert (! (not (>= (div_q a b) 0)) :named goal))
+    )";
+    verify_induct_core_case(case_c, {1, 2});
+
+    // Case D: False conjecture MUST return UNKNOWN and keep `used_assertion_indices()` empty!
+    {
+        DefaultLogger log;
+        log.set_loglevel(LogProxy::LOGLEVEL_OFF);
+        OptionMap opts(log, false);
+        opts.set(":print-success", false);
+        opts.set(":produce-assertions", true);
+        HelixSolver solver(opts);
+        std::ostringstream oss;
+        SMTLIB2Parser parser(solver, opts, oss);
+        const std::string false_smt = R"(
+            (set-logic UFDT)
+            (declare-datatype Nat ((zero) (succ (pred Nat))))
+            (declare-fun add (Nat Nat) Nat)
+            (assert (forall ((y Nat)) (= (add zero y) y)))
+            (assert (forall ((x Nat) (y Nat)) (= (add (succ x) y) (succ (add x y)))))
+            (assert (not (forall ((n Nat)) (= (add n (succ zero)) n))))
+        )";
+        parser.parse_string(false_smt);
+        TimeoutHandler to;
+        to.set_timeout_ms(2000);
+        induct::InductSolver ind;
+        auto asserts = solver.get_assertions();
+        LBool res = ind.solve(solver, asserts, solver.rec_fun_defs(),
+                              solver.rec_fun_axioms(), &to);
+        CHECK(res == LBool::UNKNOWN);
+        CHECK(ind.used_assertion_indices().empty());
+    }
+
+    std::cout << "[PASS] test_induct_unsat_core_indices\n";
+    ++g_passed;
+}
+
 int run_induct_tests() {
     g_passed = 0;
     test_induct_default_off();
@@ -507,6 +1023,11 @@ int run_induct_tests() {
     test_induct_lemma_discovery_and_rev_rev();
     test_induct_mutual_adt_step2_int_and_eq_nil();
     test_induct_simultaneous_pair_and_homomorphism();
+    test_induct_functional_induction();
+    test_induct_quickcheck_evaluator();
+    test_induct_list_tree_lemma_discovery();
+    test_induct_mixed_int_adt_specialization();
+    test_induct_unsat_core_indices();
     test_induct_false_conjectures_soundness();
     std::cout << "All " << g_passed << " induct unit tests passed!\n";
     return 0;
