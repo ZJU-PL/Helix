@@ -132,9 +132,6 @@ private:
     Term* eval_app(ApplicationTerm* app);
     Term* eval_uf(FunctionSymbol* fn, const std::vector<Term*>& arg_vals);
     Term* eval_checked(Term* term, bool& verifiable);
-    void model_unwrap_array(Term* t, Term*& base_out,
-                            std::vector<std::pair<Term*, Term*>>& entries,
-                            bool& verifiable);
     bool model_values_equal_checked(Term* a, Term* b, bool& verifiable);
     bool model_values_equal(Term* a, Term* b);
     bool term_has_unmaterialized_string(Term* t) const;

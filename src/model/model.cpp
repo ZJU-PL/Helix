@@ -1,4 +1,5 @@
 #include "model/model.hpp"
+#include "logic/model_value_utils.hpp"
 #include "logic/pb_utils.hpp"
 #include "logic/print_term.hpp"
 #include "logic/smtlib_constants.hpp"
@@ -2129,137 +2130,19 @@ Term* ModelBuilder::eval_uf(FunctionSymbol* fn, const std::vector<Term*>& arg_va
     return get_default_value(fn->return_sort());
 }
 
-void ModelBuilder::model_unwrap_array(Term* t, Term*& base_out,
-                                      std::vector<std::pair<Term*, Term*>>& entries,
-                                      bool& verifiable) {
-    Term* cur = t;
-    while (cur && cur->is_application()) {
-        auto* app = cur->as_app();
-        if (app->function()->name() != smtlib::STORE || app->num_params() != 3) break;
-        Term* k = app->param(1);
-        Term* v = app->param(2);
-        bool seen = false;
-        for (const auto& [ek, _] : entries) {
-            bool ok = true;
-            if (model_values_equal_checked(ek, k, ok)) { seen = true; break; }
-            if (!ok) verifiable = false;
-        }
-        if (!seen) entries.emplace_back(k, v);
-        cur = app->param(0);
-    }
-    base_out = cur;
-}
-
 bool ModelBuilder::model_values_equal(Term* a, Term* b) {
     bool ok = true;
     return model_values_equal_checked(a, b, ok);
 }
 
 bool ModelBuilder::model_values_equal_checked(Term* a, Term* b, bool& verifiable) {
-    if (a == b) return true;
-    if (!a || !b) return false;
-    Sort* sa = a->sort()->real_sort();
-    Sort* sb = b->sort()->real_sort();
-    if (sa->is_reglan_sort() && sb->is_reglan_sort()) {
-        if (strings_) {
-            if (auto eq = strings_->check_regex_equiv(a, b); eq.has_value()) {
-                return *eq;
-            }
-        }
-        verifiable = false;
-        return false;
-    }
-    if (a->is_constant() && b->is_constant()) {
-        if (sa->is_numeric_sort() && sb->is_numeric_sort()) {
-            return a->as_const()->rational() == b->as_const()->rational();
-        }
-        if (a->as_const()->is_fp() && b->as_const()->is_fp()) {
-            return sa->equals_sort(sb) &&
-                   a->as_const()->as_bigint() == b->as_const()->as_bigint();
-        }
-        if (a->as_const()->is_finite_field() && b->as_const()->is_finite_field()) {
-            return sa->equals_sort(sb) &&
-                   a->as_const()->as_bigint() == b->as_const()->as_bigint();
-        }
-        if (a->as_const()->is_string() && b->as_const()->is_string()) {
-            return a->as_const()->raw_string() == b->as_const()->raw_string();
-        }
-    }
-    fp::RoundingMode rma, rmb;
-    if (Theory::is_rm_const(a, &rma) && Theory::is_rm_const(b, &rmb)) {
-        return rma == rmb;
-    }
-    if (a->is_application() && b->is_application()) {
-        auto* aa = a->as_app();
-        auto* ab = b->as_app();
-        if (aa->function()->is_constructor() && ab->function()->is_constructor()) {
-            if (aa->function() != ab->function() || aa->num_params() != ab->num_params()) return false;
-            for (size_t i = 0; i < aa->num_params(); ++i) {
-                if (!model_values_equal_checked(aa->param(i), ab->param(i), verifiable)) return false;
-            }
-            return true;
-        }
-    }
-    if (!sa->is_array_sort() || !sb->is_array_sort() || !sa->equals_sort(sb)) return false;
-
-    Term* ba = nullptr;
-    Term* bb = nullptr;
-    std::vector<std::pair<Term*, Term*>> ea, eb;
-    model_unwrap_array(a, ba, ea, verifiable);
-    model_unwrap_array(b, bb, eb, verifiable);
-
-    auto is_const_arr = [](Term* t, Term*& def_out) -> bool {
-        if (t && t->is_application() && t->as_app()->function()->name() == smtlib::CONST_SYM &&
-            t->as_app()->num_params() == 1) {
-            def_out = t->as_app()->param(0);
-            return true;
-        }
-        return false;
-    };
-    Term* da = nullptr;
-    Term* db = nullptr;
-    bool ca = is_const_arr(ba, da);
-    bool cb = is_const_arr(bb, db);
-
-    auto find_entry = [&](const std::vector<std::pair<Term*, Term*>>& es, Term* idx) -> Term* {
-        for (const auto& [k, v] : es) {
-            bool ok = true;
-            if (model_values_equal_checked(k, idx, ok)) return v;
-            if (!ok) verifiable = false;
-        }
-        return nullptr;
-    };
-
-    Sort* idx_s = sa->args()[0]->real_sort();
-    if (ca && cb && idx_s->is_bool_sort()) {
-        auto lookup_bool = [&](const std::vector<std::pair<Term*, Term*>>& es, Term* def, bool bval) -> Term* {
-            for (const auto& [k, v] : es) {
-                if (k->is_application() && k->as_app()->num_params() == 0) {
-                    std::string_view nm = k->as_app()->function()->name();
-                    if ((bval && nm == smtlib::TRUE_SYM) || (!bval && nm == smtlib::FALSE_SYM)) return v;
-                }
-            }
-            return def;
+    ValueEqCallbacks cb;
+    if (strings_) {
+        cb.regex_equiv = [this](Term* x, Term* y) {
+            return strings_->check_regex_equiv(x, y);
         };
-        return model_values_equal_checked(lookup_bool(ea, da, false), lookup_bool(eb, db, false), verifiable) &&
-               model_values_equal_checked(lookup_bool(ea, da, true), lookup_bool(eb, db, true), verifiable);
     }
-    if (ca && cb && idx_s->is_bitvec_sort() && idx_s->bitvec_width() <= 8) {
-        const uint32_t w = idx_s->bitvec_width();
-        const uint64_t card = 1ULL << w;
-        for (uint64_t i = 0; i < card; ++i) {
-            Term* dval = th_.bitvec_const(BigInt(i), w);
-            Term* va = find_entry(ea, dval);
-            if (!va) va = da;
-            Term* vb = find_entry(eb, dval);
-            if (!vb) vb = db;
-            if (!model_values_equal_checked(va, vb, verifiable)) return false;
-        }
-        return true;
-    }
-    if (ca && cb && !idx_s->is_internal() && !idx_s->is_datatype_sort()) {
-        // For arrays over an uninterpreted sort U, SMT-LIB permits a finite universe
-        // consisting of the U-values present in the model; verify pointwise agreement.
+    cb.uninterp_universe = [this](Sort* idx_s) {
         std::vector<Term*> u_vals;
         auto add_u = [&](Term* v) {
             if (!v || !v->sort() || !v->sort()->real_sort()->equals_sort(idx_s)) return;
@@ -2273,142 +2156,9 @@ bool ModelBuilder::model_values_equal_checked(Term* a, Term* b, bool& verifiable
         for (const auto& [_, tbl] : fun_tables_) {
             for (const auto& [__, tv] : tbl) add_u(tv);
         }
-        for (const auto& [k, _] : ea) add_u(k);
-        for (const auto& [k, _] : eb) add_u(k);
-        if (!u_vals.empty()) {
-            bool all_eq = true;
-            for (Term* uv : u_vals) {
-                Term* va = find_entry(ea, uv);
-                if (!va) va = da;
-                Term* vb = find_entry(eb, uv);
-                if (!vb) vb = db;
-                if (!model_values_equal_checked(va, vb, verifiable)) {
-                    all_eq = false;
-                    break;
-                }
-            }
-            if (all_eq) return true;
-        }
-    }
-    if (ca && cb && idx_s->is_datatype_sort()) {
-        auto subst_dt_sort = [&](auto&& self, Sort* s, const std::vector<Sort*>& params,
-                                 const std::span<Sort* const>& args) -> Sort* {
-            if (!s) return s;
-            Sort* rs = s->real_sort();
-            if (rs->symbol()->is_sort_variable()) {
-                for (size_t i = 0; i < params.size() && i < args.size(); ++i) {
-                    if (rs == params[i]) return args[i];
-                }
-                return rs;
-            }
-            if (rs->num_args() == 0) return rs;
-            std::vector<Sort*> new_args;
-            bool changed = false;
-            for (Sort* a : rs->args()) {
-                Sort* na = self(self, a, params, args);
-                if (na != a) changed = true;
-                new_args.push_back(na);
-            }
-            return changed ? th_.get_sort(rs->symbol(), rs->indices(), new_args) : rs;
-        };
-        auto enum_finite = [&](auto&& self, Sort* s, size_t max_card,
-                               std::vector<Sort*>& active_stack, std::vector<Term*>& out) -> bool {
-            Sort* rs = s->real_sort();
-            if (rs->is_bool_sort()) {
-                if (max_card < 2) return false;
-                out.push_back(th_.false_term());
-                out.push_back(th_.true_term());
-                return true;
-            }
-            if (rs->is_bitvec_sort()) {
-                uint32_t w = rs->bitvec_width();
-                if (w >= 63 || (1ULL << w) > max_card) return false;
-                for (uint64_t i = 0; i < (1ULL << w); ++i) out.push_back(th_.bitvec_const(BigInt(i), w));
-                return true;
-            }
-            if (!rs->is_datatype_sort()) return false;
-            for (Sort* a : active_stack) {
-                if (a == rs) return false; // recursive datatype -> infinite
-            }
-            active_stack.push_back(rs);
-            const auto& params = rs->symbol()->dt_params();
-            const auto& ctors = rs->symbol()->dt_constructors();
-            const auto args = rs->args();
-            for (size_t ci = 0; ci < ctors.size(); ++ci) {
-                const auto& c = ctors[ci];
-                FunctionSymbol* csym = args.empty() ? c.ctor_sym
-                                                    : th_.instantiate_dt_constructor(rs->symbol(), ci, args);
-                if (!csym) { active_stack.pop_back(); return false; }
-                std::vector<std::vector<Term*>> field_doms;
-                field_doms.reserve(c.selector_sorts.size());
-                for (Sort* fs : c.selector_sorts) {
-                    Sort* inst_fs = subst_dt_sort(subst_dt_sort, fs, params, args);
-                    std::vector<Term*> fd;
-                    if (!self(self, inst_fs, max_card, active_stack, fd) || fd.empty()) {
-                        active_stack.pop_back();
-                        return false;
-                    }
-                    field_doms.push_back(std::move(fd));
-                }
-                std::vector<Term*> chosen(field_doms.size(), nullptr);
-                auto build_ctor = [&](auto&& rec, size_t fi) -> bool {
-                    if (fi == field_doms.size()) {
-                        if (out.size() >= max_card) return false;
-                        out.push_back(th_.term(csym, chosen));
-                        return true;
-                    }
-                    for (Term* fv : field_doms[fi]) {
-                        chosen[fi] = fv;
-                        if (!rec(rec, fi + 1)) return false;
-                    }
-                    return true;
-                };
-                if (!build_ctor(build_ctor, 0)) {
-                    active_stack.pop_back();
-                    return false;
-                }
-            }
-            active_stack.pop_back();
-            return !out.empty();
-        };
-        std::vector<Sort*> stk;
-        std::vector<Term*> dom;
-        if (enum_finite(enum_finite, idx_s, 32, stk, dom)) {
-            for (Term* dval : dom) {
-                Term* va = find_entry(ea, dval);
-                if (!va) va = da;
-                Term* vb = find_entry(eb, dval);
-                if (!vb) vb = db;
-                if (!model_values_equal_checked(va, vb, verifiable)) return false;
-            }
-            return true;
-        }
-    }
-
-    if (ca && cb) {
-        if (!model_values_equal_checked(da, db, verifiable)) return false;
-    } else if (!model_values_equal_checked(ba, bb, verifiable)) {
-        return false;
-    }
-    for (const auto& [k, va] : ea) {
-        Term* vb = find_entry(eb, k);
-        if (vb) {
-            if (!model_values_equal_checked(va, vb, verifiable)) return false;
-        } else if (cb) {
-            if (!model_values_equal_checked(va, db, verifiable)) return false;
-        } else {
-            return false;
-        }
-    }
-    for (const auto& [k, vb] : eb) {
-        if (find_entry(ea, k)) continue;
-        if (ca) {
-            if (!model_values_equal_checked(vb, da, verifiable)) return false;
-        } else {
-            return false;
-        }
-    }
-    return true;
+        return u_vals;
+    };
+    return model_values_equal_ext(th_, a, b, cb, verifiable);
 }
 
 Term* ModelBuilder::eval_app(ApplicationTerm* app) {
