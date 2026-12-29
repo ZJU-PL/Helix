@@ -2745,6 +2745,51 @@ static void test_mcsat_brown_ordering_and_icp() {
     std::cout << "[PASS] test_mcsat_brown_ordering_and_icp\n";
     ++g_passed;
 }
+
+static void test_mcsat_yinyang_c3_regressions() {
+    // C3-1: Pending base-level lemmas from NaPlugin::learn() must be cleared on pop().
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_LRA)
+        (declare-fun x () Real) (declare-fun y () Real) (declare-fun z () Real)
+        (assert (or (= x 1) (= x 2)))
+        (assert (or (= y 1) (= y 2)))
+        (assert (or (= z 1) (= z 2)))
+        (push)
+        (assert (>= (- x y z) 6))
+        (check-sat)
+        (pop)
+        (check-sat)
+    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "unsat\nsat");
+
+    // C3-2: div-by-zero lookup with ARITH_ITE (abs) numerator must evaluate ARITH_ITE recursively.
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_NIA)
+        (declare-fun n () Int)
+        (assert (= n 0))
+        (assert (= (div (div n n) n) (div (div (div n n) n) n)))
+        (assert (distinct (div (div n n) n) (div (div (abs (div (div (div n n) n) n)) n) n)))
+        (check-sat)
+    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "sat");
+
+    // C3-3: Eliminated variables referenced inside UF_APP in later incremental batches must
+    // re-assert defining equalities and never overwrite trail-assigned values during reconstruction.
+    CHECK(trim(run_smt2(R"(
+        (set-logic QF_UFNRA)
+        (declare-fun x () Real) (declare-fun y () Real)
+        (push)
+        (assert (= x y))
+        (check-sat)
+        (declare-fun f (Real) Real)
+        (push)
+        (assert (not (= (f (+ (- (f (+ x y))) y)) (f y))))
+        (check-sat)
+        (pop)
+        (check-sat)
+    )", {{":mcsat", "on"}, {":model-check-mode", "true"}})) == "sat\nsat\nsat");
+
+    std::cout << "[PASS] test_mcsat_yinyang_c3_regressions\n";
+    ++g_passed;
+}
 #endif // HELIX_HAS_LIBPOLY
 
 int run_mcsat_tests() {
@@ -2774,6 +2819,7 @@ int run_mcsat_tests() {
     test_mcsat_equality_sensitivity();
     test_mcsat_finite_fields();
     test_mcsat_brown_ordering_and_icp();
+    test_mcsat_yinyang_c3_regressions();
     std::cout << "\nAll " << g_passed << " MCSAT unit tests passed!\n";
 #else
     std::cout << "[SKIP] MCSAT tests skipped (HELIX_HAS_LIBPOLY not defined)\n";

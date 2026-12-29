@@ -2202,6 +2202,48 @@ void HelixMcsatBridge::ensure_uf_array_model() {
             std::vector<std::vector<uint32_t>> prim_members(num_prim);
             for (uint32_t v = 0; v < NV; ++v) prim_members[prim_comp[v]].push_back(v);
 
+            auto enum_finite_concrete = [&](auto&& self, Sort* s, size_t max_card,
+                                            std::vector<ConcreteVal>& out) -> bool {
+                Sort* rs = s->real_sort();
+                if (rs->is_bool_sort()) {
+                    if (max_card < 2) return false;
+                    out.push_back(ConcreteVal::from_scalar(McsatValue::from_bool(false)));
+                    out.push_back(ConcreteVal::from_scalar(McsatValue::from_bool(true)));
+                    return true;
+                }
+                if (rs->is_array_sort()) {
+                    std::vector<ConcreteVal> eks, evs;
+                    if (!self(self, rs->args()[0], 8, eks)) return false;
+                    if (!self(self, rs->args()[1], 8, evs)) return false;
+                    uint64_t card = 1;
+                    for (size_t i = 0; i < eks.size(); ++i) {
+                        if (card > max_card / evs.size()) return false;
+                        card *= evs.size();
+                    }
+                    std::vector<size_t> digits(eks.size(), 0);
+                    while (true) {
+                        auto arr = std::make_shared<ConcreteArray>();
+                        arr->sort = rs;
+                        arr->default_val = evs[0];
+                        for (size_t i = 0; i < eks.size(); ++i) {
+                            if (digits[i] != 0) arr->write(eks[i], evs[digits[i]]);
+                        }
+                        out.push_back(ConcreteVal::from_array(std::move(arr)));
+                        size_t pos = 0;
+                        while (pos < digits.size() && ++digits[pos] == evs.size()) {
+                            digits[pos] = 0;
+                            ++pos;
+                        }
+                        if (pos == digits.size()) break;
+                    }
+                    return true;
+                }
+                return false;
+            };
+            std::vector<ConcreteVal> finite_idx_dom;
+            const bool has_finite_idx_dom =
+                idx_sort->is_array_sort() && enum_finite_concrete(enum_finite_concrete, idx_sort, 16, finite_idx_dom);
+
             for (uint32_t v1 = 0; v1 < NV; ++v1) {
                 for (uint32_t v2 = v1 + 1; v2 < NV; ++v2) {
                     if (!built[v1]->equals_extensional(*built[v2])) continue;
@@ -2211,6 +2253,57 @@ void HelixMcsatBridge::ensure_uf_array_model() {
                                        : (pc1 != pc2 && !comp_has_const[pc1]) ? pc1
                                                                               : UINT32_MAX;
                     if (target_pc != UINT32_MAX) {
+                        if (has_finite_idx_dom) {
+                            bool resolved = false;
+                            // Try every finite index key with an alternative element value without
+                            // creating any new collision against other vertices.
+                            for (const ConcreteVal& fk : finite_idx_dom) {
+                                ConcreteVal cur_e = built[v1]->read(fk);
+                                ConcreteVal alt_e = pick_different_val(elem_sort, {cur_e});
+                                bool collides = false;
+                                for (uint32_t u : prim_members[target_pc]) {
+                                    ConcreteArray cand = *built[u];
+                                    cand.write(fk, alt_e);
+                                    for (uint32_t w = 0; w < NV; ++w) {
+                                        if (prim_comp[w] == target_pc) continue;
+                                        if (cand.equals_extensional(*built[w])) { collides = true; break; }
+                                    }
+                                    if (collides) break;
+                                }
+                                if (!collides) {
+                                    for (uint32_t u : prim_members[target_pc]) built[u]->write(fk, alt_e);
+                                    resolved = true;
+                                    break;
+                                }
+                            }
+                            if (!resolved && finite_idx_dom.size() >= 2) {
+                                for (size_t i = 0; i < finite_idx_dom.size() && !resolved; ++i) {
+                                    for (size_t j = i + 1; j < finite_idx_dom.size() && !resolved; ++j) {
+                                        ConcreteVal a1 = pick_different_val(elem_sort, {built[v1]->read(finite_idx_dom[i])});
+                                        ConcreteVal a2 = pick_different_val(elem_sort, {built[v1]->read(finite_idx_dom[j])});
+                                        bool collides = false;
+                                        for (uint32_t u : prim_members[target_pc]) {
+                                            ConcreteArray cand = *built[u];
+                                            cand.write(finite_idx_dom[i], a1);
+                                            cand.write(finite_idx_dom[j], a2);
+                                            for (uint32_t w = 0; w < NV; ++w) {
+                                                if (prim_comp[w] == target_pc) continue;
+                                                if (cand.equals_extensional(*built[w])) { collides = true; break; }
+                                            }
+                                            if (collides) break;
+                                        }
+                                        if (!collides) {
+                                            for (uint32_t u : prim_members[target_pc]) {
+                                                built[u]->write(finite_idx_dom[i], a1);
+                                                built[u]->write(finite_idx_dom[j], a2);
+                                            }
+                                            resolved = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if (resolved) continue;
+                        }
                         ConcreteVal k_sep = pick_different_val(idx_sort, used_indices);
                         used_indices.push_back(k_sep);
                         ConcreteVal cur_e = built[v1]->read(k_sep);
@@ -2608,6 +2701,85 @@ bool HelixMcsatBridge::eval_poly_cmp_sign(Term* lhs, Term* rhs, EvalCache& cache
 }
 
 McsatValue HelixMcsatBridge::eval_rp_in_model(const RationalPoly& rp) const {
+    auto eval_var_rec = [&](auto&& self, TermId vr, int depth) -> McsatValue {
+        McsatValue vm;
+        if (solver_.get_value(vr, vm) && vm.is_lp()) return vm;
+        if (depth < 32 && solver_.terms().kind(vr) == TermKind::ARITH_ITE) {
+            const TermNode& n = solver_.terms().node(vr);
+            TermId c = n.children[0];
+            bool cval = false;
+            McsatValue cm;
+            if (solver_.get_value(unsigned_term(c), cm) && cm.is_bool()) {
+                cval = is_neg_term(c) ? !cm.bool_value() : cm.bool_value();
+            } else {
+                const TermId pc = unsigned_term(c);
+                const TermKind pk = solver_.terms().kind(pc);
+                if (pk == TermKind::POLY_EQ0 || pk == TermKind::POLY_GE0) {
+                    const RationalPoly pr{solver_.terms().node(pc).poly, BigInt(1)};
+                    lp_value_t sv;
+                    lp_value_construct_zero(&sv);
+                    lp_value_t mv, pw, t2;
+                    lp_value_construct_none(&mv);
+                    lp_value_construct_none(&pw);
+                    lp_value_construct_none(&t2);
+                    for (const auto& m : pr.num.terms) {
+                        lp_value_assign_raw(&mv, LP_VALUE_INTEGER, m.coeff.raw());
+                        for (const auto& [cv, e] : m.vars) {
+                            McsatValue cvm = self(self, cv, depth + 1);
+                            lp_value_pow(&pw, &cvm.lp_value(), e);
+                            normalize_lp_value(pw);
+                            lp_value_mul(&t2, &mv, &pw);
+                            normalize_lp_value(t2);
+                            lp_value_swap(&mv, &t2);
+                        }
+                        lp_value_add(&t2, &sv, &mv);
+                        normalize_lp_value(t2);
+                        lp_value_swap(&sv, &t2);
+                    }
+                    int sgn = lp_value_sgn(&sv);
+                    lp_value_destruct(&t2);
+                    lp_value_destruct(&pw);
+                    lp_value_destruct(&mv);
+                    lp_value_destruct(&sv);
+                    cval = (pk == TermKind::POLY_EQ0) ? (sgn == 0) : (sgn >= 0);
+                    if (is_neg_term(c)) cval = !cval;
+                }
+            }
+            const RationalPoly& br = cval ? n.ite_then : n.ite_else;
+            lp_value_t s, mv, pw, t2;
+            lp_value_construct_zero(&s);
+            lp_value_construct_none(&mv);
+            lp_value_construct_none(&pw);
+            lp_value_construct_none(&t2);
+            for (const auto& m : br.num.terms) {
+                lp_value_assign_raw(&mv, LP_VALUE_INTEGER, m.coeff.raw());
+                for (const auto& [bv, e] : m.vars) {
+                    McsatValue bvm = self(self, bv, depth + 1);
+                    lp_value_pow(&pw, &bvm.lp_value(), e);
+                    normalize_lp_value(pw);
+                    lp_value_mul(&t2, &mv, &pw);
+                    normalize_lp_value(t2);
+                    lp_value_swap(&mv, &t2);
+                }
+                lp_value_add(&t2, &s, &mv);
+                normalize_lp_value(t2);
+                lp_value_swap(&s, &t2);
+            }
+            if (!br.den.is_one()) {
+                lp_value_assign_raw(&mv, LP_VALUE_INTEGER, br.den.raw());
+                lp_value_div(&t2, &s, &mv);
+                normalize_lp_value(t2);
+                lp_value_swap(&s, &t2);
+            }
+            lp_value_destruct(&t2);
+            lp_value_destruct(&pw);
+            lp_value_destruct(&mv);
+            McsatValue out = McsatValue::from_lp(s);
+            lp_value_destruct(&s);
+            return out;
+        }
+        return McsatValue::from_int(0);
+    };
     lp_value_t s, mv, pw, t2;
     lp_value_construct_zero(&s);
     lp_value_construct_none(&mv);
@@ -2616,8 +2788,7 @@ McsatValue HelixMcsatBridge::eval_rp_in_model(const RationalPoly& rp) const {
     for (const auto& m : rp.num.terms) {
         lp_value_assign_raw(&mv, LP_VALUE_INTEGER, m.coeff.raw());
         for (const auto& [vr, e] : m.vars) {
-            McsatValue vm;
-            if (!solver_.get_value(vr, vm) || !vm.is_lp()) vm = McsatValue::from_int(0);
+            McsatValue vm = eval_var_rec(eval_var_rec, vr, 0);
             lp_value_pow(&pw, &vm.lp_value(), e);
             normalize_lp_value(pw);
             lp_value_mul(&t2, &mv, &pw);

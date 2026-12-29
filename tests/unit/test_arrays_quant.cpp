@@ -1071,6 +1071,102 @@ static void test_yinyang_opfuzz_array_regressions() {
         CHECK(trim(run_smt2(bool_full, {{":mcsat", "off"}})) == "sat");
     }
 
+    // C5/C6/C7: constStoreEq must NOT fire on finite BV-lowered Int, uninterpreted U, or finite DT index sorts.
+    {
+        const std::string bv1_const_proof = R"(
+            (define-fun A0 () (Array (_ BitVec 1) (_ BitVec 1)) ((as const (Array (_ BitVec 1) (_ BitVec 1))) #b0))
+            (define-fun A1 () (Array (_ BitVec 1) (_ BitVec 1)) ((as const (Array (_ BitVec 1) (_ BitVec 1))) #b1))
+            (assert (= (store A0 #b1 #b1) (store A1 #b0 #b0)))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(bv1_const_proof, {{":produce-proofs", "true"}, {":proof-check-mode", "true"}})) == "sat");
+        CHECK(trim(run_smt2(bv1_const_proof, {{":model-check-mode", "true"}})) == "sat");
+
+        const std::string u_const_arr = R"(
+            (declare-sort U 0)
+            (declare-const i1 U) (declare-const i2 U)
+            (declare-const v1 (_ BitVec 8)) (declare-const v2 (_ BitVec 8))
+            (declare-const w1 (_ BitVec 8)) (declare-const w2 (_ BitVec 8))
+            (assert (= (store (store ((as const (Array U (_ BitVec 8))) #x00) i1 v1) i2 v2)
+                       (store (store ((as const (Array U (_ BitVec 8))) #x01) i1 w1) i2 w2)))
+            (assert (= v2 w2))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(u_const_arr, {{":model-check-mode", "true"}})) == "sat");
+        CHECK(trim(run_smt2(u_const_arr, {{":produce-proofs", "true"}, {":proof-check-mode", "true"}})) == "sat");
+
+        const std::string dt_finite_const = R"(
+            (declare-datatypes ((Option 1)) ((par (X) ((none) (some (val X))))))
+            (declare-datatype R ((mk (o (Option Bool)))))
+            (assert (= (store (store (store ((as const (Array R Int)) 0)
+                       (mk (as none (Option Bool))) 1)
+                       (mk (some true)) 1)
+                       (mk (some false)) 1)
+                       ((as const (Array R Int)) 1)))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(dt_finite_const, {{":model-check-mode", "true"}})) == "sat");
+    }
+
+    // C7-1: Even when const defaults match (v == x), shared base array reads must propagate.
+    {
+        const std::string same_def_shared = R"(
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (declare-const v (_ BitVec 2)) (declare-const x (_ BitVec 2))
+            (declare-const a (Array (_ BitVec 2) (_ BitVec 2)))
+            (define-fun av () (Array (_ BitVec 2) (_ BitVec 2)) ((as const (Array (_ BitVec 2) (_ BitVec 2))) v))
+            (define-fun ax () (Array (_ BitVec 2) (_ BitVec 2)) ((as const (Array (_ BitVec 2) (_ BitVec 2))) x))
+            (assert (= (store av #b11 #b00) (store (store a #b11 #b00) #b11 #b00)))
+            (assert (= (store ax #b00 #b00) (store (store a #b00 #b00) #b00 #b00)))
+            (assert (= v #b11)) (assert (= x #b11))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(same_def_shared)) == "sat");
+    }
+
+    // C4-1: Nested finite array index sort (Array (Array Bool Bool) Bool) disambiguation.
+    {
+        const std::string nested_arr = R"(
+            (set-logic QF_ALIA)
+            (set-option :produce-models true)
+            (set-option :model-check-mode true)
+            (declare-fun x2844 () (Array (Array Bool Bool) Bool))
+            (declare-fun x2855 () (Array (Array Bool Bool) Bool))
+            (declare-fun x3529 () (Array Bool Bool))
+            (declare-fun x3807 () Int)
+            (declare-fun x3837 () (Array (Array Bool Bool) Bool))
+            (declare-const A (Array Bool Bool))
+            (declare-const B (Array (Array Bool Bool) Bool))
+            (declare-const C (Array Int (Array (Array Bool Bool) Bool)))
+            (declare-const D (Array (Array (Array Bool Bool) Bool) (Array (Array Bool Bool) Bool)))
+            (assert (distinct (store A true true) A))
+            (assert (distinct x2844 B (select (store D x2855 (store (select (store C 60 B) x3807) (store x3529 true true) true)) x3837) (select C 98)))
+            (check-sat)
+        )";
+        CHECK(trim(run_smt2(nested_arr, {{":mcsat", "off"}})) == "sat");
+        CHECK(trim(run_smt2(nested_arr, {{":mcsat", "on"}})) == "sat");
+    }
+
+    // C4-3: Registering a new quantifier must invalidate cached mbqi_verified_.
+    {
+        const std::string inc_mbqi = R"(
+            (set-logic UFNIA)
+            (declare-fun P (Int) Bool)
+            (declare-fun R (Int) Bool)
+            (assert (forall ((x Int)) (=> (R (mod x x)) (not (P x)))))
+            (check-sat)
+            (assert (R 0))
+            (check-sat)
+            (assert (forall ((x Int)) (P x)))
+            (check-sat)
+            (push)
+            (check-sat)
+        )";
+        std::string out = trim(run_smt2(inc_mbqi));
+        CHECK(out == "sat\nsat\nunsat\nunsat" || out == "sat\nsat\nunknown\nunsat");
+    }
+
     std::cout << "[PASS] test_yinyang_opfuzz_array_regressions\n";
     ++g_passed;
 }

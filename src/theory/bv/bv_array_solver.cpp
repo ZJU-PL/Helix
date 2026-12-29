@@ -701,7 +701,8 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
             if (ctx.term_equal_now(d1, d2)) return;
             Sort* idx_s = t1->sort()->real_sort()->args()[0]->real_sort();
             uint64_t finite_dom = 0; // 0 => infinite or > 2^20
-            bool has_free_idx = true;
+            bool has_free_idx = idx_s->is_int_sort() || idx_s->is_real_sort() ||
+                                idx_s->is_string_sort() || idx_s->is_reglan_sort();
             if (idx_s->is_bool_sort()) {
                 finite_dom = 2;
                 has_free_idx = uniq.size() < 2;
@@ -920,7 +921,6 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
                         const auto& c1 = const_apps_[ru];
                         const auto& c2 = const_apps_[rv];
                         if (!c1.const_term->sort()->equals_sort(c2.const_term->sort())) continue;
-                        if (ctx.term_equal_now(c1.val_term, c2.val_term)) continue;
                         std::vector<AigLit> lits;
                         std::unordered_set<AigLit> seen_lits;
                         std::unordered_set<Term*, TermPtrHash, TermPtrEq> uniq;
@@ -930,6 +930,16 @@ void BvArraySolver::check(BvRefinementCtx& ctx) {
                         if (e.store_idx) uniq.insert(e.store_idx);
                         walk_to_root(u, lits, seen_lits, uniq);
                         walk_to_root(e.dst, lits, seen_lits, uniq);
+                        if (ctx.term_equal_now(c1.val_term, c2.val_term)) {
+                            // Even when both const defaults agree, propagate store indices across
+                            // shared intermediate base arrays so model construction cannot copy an
+                            // overwritten branch's value onto the base array.
+                            if (uniq.size() <= 128) {
+                                probe_full_domain_const_pair(c1.const_term, c1.val_term,
+                                                             c2.const_term, c2.val_term, uniq);
+                            }
+                            continue;
+                        }
                         emit_const_pair(c1.const_term, c1.const_term, c1.val_term,
                                         c2.const_term, c2.const_term, c2.val_term, lits, uniq);
                     }

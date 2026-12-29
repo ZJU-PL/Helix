@@ -983,9 +983,64 @@ void ModelBuilder::build_arrays_bottom_up() {
                     comp_elem_bw = std::max(comp_elem_bw, bit->second.second);
                 }
             }
+            auto enumerate_finite_sort_vals = [&](auto&& self, Sort* s, uint32_t bv_bw,
+                                                  size_t max_card, std::vector<Term*>& out) -> bool {
+                Sort* srs = s->real_sort();
+                if (srs->is_bool_sort()) {
+                    if (max_card < 2) return false;
+                    out.push_back(th_.false_term());
+                    out.push_back(th_.true_term());
+                    return true;
+                }
+                if (srs->is_bitvec_sort()) {
+                    uint32_t w = srs->bitvec_width();
+                    if (w >= 63 || (1ULL << w) > max_card) return false;
+                    uint64_t lim = 1ULL << w;
+                    for (uint64_t i = 0; i < lim; ++i) out.push_back(th_.bitvec_const(BigInt(i), w));
+                    return true;
+                }
+                if (bv_bw > 0 && srs->is_int_sort()) {
+                    if (bv_bw >= 63 || (1ULL << bv_bw) > max_card) return false;
+                    uint64_t lim = 1ULL << bv_bw;
+                    for (uint64_t i = 0; i < lim; ++i) {
+                        out.push_back(normalize_constant(th_, th_.constant(Rational::value_of(static_cast<int64_t>(i), 1), srs)));
+                    }
+                    return true;
+                }
+                if (srs->is_array_sort()) {
+                    std::vector<Term*> eks, evs;
+                    if (!self(self, srs->args()[0], 0, 8, eks)) return false;
+                    if (!self(self, srs->args()[1], 0, 8, evs)) return false;
+                    uint64_t card = 1;
+                    for (size_t i = 0; i < eks.size(); ++i) {
+                        if (card > max_card / evs.size()) return false;
+                        card *= evs.size();
+                    }
+                    Term* base_def = th_.term(th_.get_const_array_fun(srs), evs[0]);
+                    std::vector<size_t> digits(eks.size(), 0);
+                    while (true) {
+                        Term* arr = base_def;
+                        for (size_t i = 0; i < eks.size(); ++i) {
+                            if (digits[i] != 0) arr = canonical_store(arr, eks[i], evs[digits[i]]);
+                        }
+                        out.push_back(arr);
+                        size_t pos = 0;
+                        while (pos < digits.size() && ++digits[pos] == evs.size()) {
+                            digits[pos] = 0;
+                            ++pos;
+                        }
+                        if (pos == digits.size()) break;
+                    }
+                    return true;
+                }
+                return false;
+            };
+            std::vector<Term*> nested_finite_keys;
+            const bool nested_finite_arr =
+                ks->is_array_sort() && enumerate_finite_sort_vals(enumerate_finite_sort_vals, ks, 0, 16, nested_finite_keys);
             const bool finite_ext_eq =
                 ks->is_bool_sort() || (ks->is_bitvec_sort() && ks->bitvec_width() <= 8) ||
-                (comp_idx_bw > 0 && comp_idx_bw <= 8);
+                (comp_idx_bw > 0 && comp_idx_bw <= 8) || nested_finite_arr;
             auto arr_in_used = [&](Term* cand) -> bool {
                 if (used_arr_vals.count(cand)) return true;
                 if (finite_ext_eq) {
@@ -1029,6 +1084,10 @@ void ModelBuilder::build_arrays_bottom_up() {
                         uint64_t lim = 1ULL << comp_idx_bw;
                         for (uint64_t i = 0; i < lim && free_ks.size() < 32; ++i) {
                             Term* k = normalize_constant(th_, th_.constant(Rational::value_of(static_cast<int64_t>(i), 1), ks));
+                            if (!idx_in_comp(k)) free_ks.push_back(k);
+                        }
+                    } else if (nested_finite_arr) {
+                        for (Term* k : nested_finite_keys) {
                             if (!idx_in_comp(k)) free_ks.push_back(k);
                         }
                     }
@@ -2184,6 +2243,100 @@ bool ModelBuilder::model_values_equal_checked(Term* a, Term* b, bool& verifiable
         };
         return model_values_equal_checked(lookup_bool(ea, da, false), lookup_bool(eb, db, false), verifiable) &&
                model_values_equal_checked(lookup_bool(ea, da, true), lookup_bool(eb, db, true), verifiable);
+    }
+    if (ca && cb && idx_s->is_datatype_sort()) {
+        auto subst_dt_sort = [&](auto&& self, Sort* s, const std::vector<Sort*>& params,
+                                 const std::span<Sort* const>& args) -> Sort* {
+            if (!s) return s;
+            Sort* rs = s->real_sort();
+            if (rs->symbol()->is_sort_variable()) {
+                for (size_t i = 0; i < params.size() && i < args.size(); ++i) {
+                    if (rs == params[i]) return args[i];
+                }
+                return rs;
+            }
+            if (rs->num_args() == 0) return rs;
+            std::vector<Sort*> new_args;
+            bool changed = false;
+            for (Sort* a : rs->args()) {
+                Sort* na = self(self, a, params, args);
+                if (na != a) changed = true;
+                new_args.push_back(na);
+            }
+            return changed ? th_.get_sort(rs->symbol(), rs->indices(), new_args) : rs;
+        };
+        auto enum_finite = [&](auto&& self, Sort* s, size_t max_card,
+                               std::vector<Sort*>& active_stack, std::vector<Term*>& out) -> bool {
+            Sort* rs = s->real_sort();
+            if (rs->is_bool_sort()) {
+                if (max_card < 2) return false;
+                out.push_back(th_.false_term());
+                out.push_back(th_.true_term());
+                return true;
+            }
+            if (rs->is_bitvec_sort()) {
+                uint32_t w = rs->bitvec_width();
+                if (w >= 63 || (1ULL << w) > max_card) return false;
+                for (uint64_t i = 0; i < (1ULL << w); ++i) out.push_back(th_.bitvec_const(BigInt(i), w));
+                return true;
+            }
+            if (!rs->is_datatype_sort()) return false;
+            for (Sort* a : active_stack) {
+                if (a == rs) return false; // recursive datatype -> infinite
+            }
+            active_stack.push_back(rs);
+            const auto& params = rs->symbol()->dt_params();
+            const auto& ctors = rs->symbol()->dt_constructors();
+            const auto args = rs->args();
+            for (size_t ci = 0; ci < ctors.size(); ++ci) {
+                const auto& c = ctors[ci];
+                FunctionSymbol* csym = args.empty() ? c.ctor_sym
+                                                    : th_.instantiate_dt_constructor(rs->symbol(), ci, args);
+                if (!csym) { active_stack.pop_back(); return false; }
+                std::vector<std::vector<Term*>> field_doms;
+                field_doms.reserve(c.selector_sorts.size());
+                for (Sort* fs : c.selector_sorts) {
+                    Sort* inst_fs = subst_dt_sort(subst_dt_sort, fs, params, args);
+                    std::vector<Term*> fd;
+                    if (!self(self, inst_fs, max_card, active_stack, fd) || fd.empty()) {
+                        active_stack.pop_back();
+                        return false;
+                    }
+                    field_doms.push_back(std::move(fd));
+                }
+                std::vector<Term*> chosen(field_doms.size(), nullptr);
+                auto build_ctor = [&](auto&& rec, size_t fi) -> bool {
+                    if (fi == field_doms.size()) {
+                        if (out.size() >= max_card) return false;
+                        out.push_back(th_.term(csym, chosen));
+                        return true;
+                    }
+                    for (Term* fv : field_doms[fi]) {
+                        chosen[fi] = fv;
+                        if (!rec(rec, fi + 1)) return false;
+                    }
+                    return true;
+                };
+                if (!build_ctor(build_ctor, 0)) {
+                    active_stack.pop_back();
+                    return false;
+                }
+            }
+            active_stack.pop_back();
+            return !out.empty();
+        };
+        std::vector<Sort*> stk;
+        std::vector<Term*> dom;
+        if (enum_finite(enum_finite, idx_s, 32, stk, dom)) {
+            for (Term* dval : dom) {
+                Term* va = find_entry(ea, dval);
+                if (!va) va = da;
+                Term* vb = find_entry(eb, dval);
+                if (!vb) vb = db;
+                if (!model_values_equal_checked(va, vb, verifiable)) return false;
+            }
+            return true;
+        }
     }
 
     if (ca && cb) {

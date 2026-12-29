@@ -341,6 +341,20 @@ void McsatSolver::assert_formulas(std::span<const TermId> fs) {
     clear_search_state();
     if (!trail_.is_consistent()) return;
 
+    // Re-assert defining equalities for any already-eliminated variables referenced inside
+    // opaque theory subterms (UF_APP/SELECT/STORE/TERM_EQ/TERM_ITE) in this incremental batch.
+    for (TermId f : fs) {
+        std::vector<TermId> ref_defs;
+        preprocessor_.collect_referenced_elim_defs(f, ref_defs);
+        for (TermId def_eq : ref_defs) {
+            eq_sens_.add_obligation(def_eq);
+            l2o_.add_assertion(def_eq);
+            assert_formula_raw(def_eq);
+            flush_pending_lemmas();
+            if (!trail_.is_consistent()) return;
+        }
+    }
+
     std::vector<TermId> pre;
     const bool allow_arith_elim = !(options_.na_bound && options_.na_bound_max >= 0);
     preprocessor_.preprocess_batch(fs, var_db_, pre, allow_arith_elim);
@@ -399,6 +413,7 @@ void McsatSolver::push() {
 void McsatSolver::pop(uint32_t levels) {
     for (uint32_t l = 0; l < levels; ++l) {
         clear_search_state();
+        pending_lemmas_.clear();
         if (inconsistent_push_calls_ > 0) {
             --inconsistent_push_calls_;
             status_ = McsatStatus::IDLE;
@@ -1102,6 +1117,8 @@ void McsatSolver::build_reconstructed_model() {
             return false;
         },
         [this](TermId pos_var, const McsatValue& val) {
+            const VariableId v = var_db_.find_var(pos_var);
+            if (v != kNullVar && trail_.has_value(v)) return;
             elim_model_[pos_var] = val;
         });
 }

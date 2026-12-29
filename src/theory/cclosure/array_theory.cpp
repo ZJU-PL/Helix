@@ -339,17 +339,41 @@ Clause* ArrayTheory::check_extensionality() {
     // in the same connected component of (CC equality + store(a, i, w) <-> a) edges must satisfy v1 = v2!
     // Use WeakCongruencePath to record exact ProofPath segments for proof-level ArrayInterpolator!
     if (consts_.size() >= 2) {
+        auto is_provably_infinite_index_sort = [](Sort* s, bool is_bv_lowered) -> bool {
+            if (!s) return false;
+            Sort* rs = s->real_sort();
+            if (is_bv_lowered) return false;
+            if (rs->is_int_sort() || rs->is_real_sort() || rs->is_string_sort() || rs->is_reglan_sort()) {
+                return true;
+            }
+            return false;
+        };
+        auto find_bv_idx_bw = [&](CCAppTerm* c) -> uint32_t {
+            if (auto bit = bv_arr_info_.find(c->flat_term()); bit != bv_arr_info_.end() && bit->second.first > 0) {
+                return bit->second.first;
+            }
+            if (c->rep()) {
+                for (CCTerm* m : c->rep()->members) {
+                    if (auto mit = bv_arr_info_.find(m->flat_term()); mit != bv_arr_info_.end() && mit->second.first > 0) {
+                        return mit->second.first;
+                    }
+                }
+            }
+            return 0;
+        };
         WeakCongruencePath wcp(cc_, stores_);
         for (size_t i = 0; i < consts_.size(); ++i) {
             CCAppTerm* c1 = consts_[i];
             Sort* idx_sort = c1->sort()->real_sort()->args()[0];
             if (idx_sort->is_bitvec_sort()) continue;
+            const uint32_t bw1 = find_bv_idx_bw(c1);
             for (size_t j = i + 1; j < consts_.size(); ++j) {
                 CCAppTerm* c2 = consts_[j];
                 if (!c1->sort()->equals_sort(c2->sort())) continue;
                 CCTerm* v1 = c1->arg(0);
                 CCTerm* v2 = c2->arg(0);
                 if (v1->rep() == v2->rep()) continue;
+                const uint32_t idx_bw = std::max(bw1, find_bv_idx_bw(c2));
                 uint64_t key = unordered_pair_key(c1->id(), c2->id()) ^ 0xbeef1234beef1234ULL;
                 auto pr = wcp.find_primary_path(c1, c2);
                 if (pr.found) {
@@ -363,6 +387,38 @@ Clause* ArrayTheory::check_extensionality() {
                             get_or_create_select(c2, bcc);
                         }
                         last_fc_epoch_ = UINT64_MAX;
+                        continue;
+                    }
+                    if (idx_bw > 0) {
+                        // BV-lowered finite Int index domain [0, 2^idx_bw - 1]:
+                        // for small widths probe all concrete indices; otherwise only apply
+                        // constStoreEq when there are strictly fewer stores than domain elements.
+                        if (idx_bw <= 3) {
+                            uint64_t pkey = hash_weak_segment(key ^ 0x22334455ULL, pr.segment, pr.true_reasons);
+                            if (!roc_seen_.insert(pkey).second) continue;
+                            const uint64_t dom = 1ULL << idx_bw;
+                            for (uint64_t k = 0; k < dom; ++k) {
+                                Term* kt = th_.numeral(BigInt(k), th_.int_sort());
+                                CCTerm* kcc = cc_.get_cc_term(kt);
+                                if (!kcc) {
+                                    kcc = cc_.create_base_term(kt);
+                                    if (cc_.linar()) {
+                                        cc_.linar()->add_shared_term(kcc, SMTAffineTerm(kt));
+                                    }
+                                }
+                                get_or_create_select(c1, kcc);
+                                get_or_create_select(c2, kcc);
+                            }
+                            last_fc_epoch_ = UINT64_MAX;
+                            continue;
+                        }
+                        if (idx_bw < 63 && stores_.size() >= (1ULL << idx_bw)) {
+                            continue;
+                        }
+                    } else if (!is_provably_infinite_index_sort(idx_sort, false)) {
+                        // Uninterpreted sorts, finite datatypes, FP/RM, finite-domain arrays
+                        // may have finite cardinality; constStoreEq is only sound on provably
+                        // infinite index domains.
                         continue;
                     }
                     uint64_t pkey = hash_weak_segment(key, pr.segment, pr.true_reasons);

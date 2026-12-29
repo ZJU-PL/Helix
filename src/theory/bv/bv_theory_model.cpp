@@ -1013,6 +1013,36 @@ Term* BvTheory::eval_term_rec_uncached(Term* t, const LetEnv& env) {
                     first = nxt;
                     continue;
                 }
+                // For arrays over an uninterpreted sort U, SMT-LIB permits a finite universe
+                // consisting of the U-values present in the model; verify pointwise agreement.
+                Sort* fs = first->sort() ? first->sort()->real_sort() : nullptr;
+                if (fs && fs->is_array_sort() && !fs->args()[0]->real_sort()->is_internal()) {
+                    Sort* us = fs->args()[0]->real_sort();
+                    std::vector<Term*> u_vals;
+                    for (const auto& [kt, vt] : model_opaque_vals_) {
+                        if (kt && kt->sort() && kt->sort()->real_sort()->equals_sort(us)) {
+                            bool dup = false;
+                            for (Term* prev : u_vals) {
+                                if (prev == vt) { dup = true; break; }
+                            }
+                            if (!dup) u_vals.push_back(vt);
+                        }
+                    }
+                    if (!u_vals.empty()) {
+                        bool all_eq = true;
+                        for (Term* uv : u_vals) {
+                            if (!values_equal_ext(eval_array_select(first, uv),
+                                                  eval_array_select(nxt, uv))) {
+                                all_eq = false;
+                                break;
+                            }
+                        }
+                        if (all_eq) {
+                            first = nxt;
+                            continue;
+                        }
+                    }
+                }
                 return th_.false_term();
             }
             first = nxt;

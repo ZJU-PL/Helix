@@ -865,6 +865,7 @@ void QuantifierTheory::register_quantified(Literal guard_lit, QuantifiedFormula*
                                            const SourceAnnotation* source,
                                            Term* guard_pf) {
     engine_.set_has_quantifiers();
+    invalidate_mbqi();
     QuantEntry qe;
     qe.guard_lit = guard_lit;
     qe.formula = q;
