@@ -10,8 +10,8 @@
 namespace helix::chc {
 
 struct QuantArrayConfig {
-    uint32_t max_level = 48;
-    uint32_t max_pobs = 2500;
+    uint32_t max_level = 1000000u;
+    uint32_t max_pobs = 0u;             // 0 = unlimited
     uint32_t max_quant_lemmas_per_rel = 64;
     uint32_t max_inst_per_quant = 32;
     bool use_quant_gen = true;

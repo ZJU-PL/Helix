@@ -384,11 +384,17 @@ bool HelixSolver::induct_supports_unsat_cores() noexcept {
 bool HelixSolver::can_use_chc() const {
     if (has_user_propagator()) return false;
     if (!theory_.has_logic() || theory_.logic().name() != "HORN") return false;
-    if (options_.produce_proofs() || options_.proof_check_mode() ||
-        options_.produce_interpolants() || options_.produce_unsat_cores() ||
-        options_.produce_unsat_assumptions() ||
-        options_.effective_proof_mode() != ProofMode::NONE) {
+    if (options_.produce_interpolants() || options_.produce_unsat_cores() ||
+        options_.produce_unsat_assumptions()) {
         return false;
+    }
+    const bool wants_proof = options_.produce_proofs() ||
+                             options_.effective_proof_mode() != ProofMode::NONE;
+    if (wants_proof) {
+        const std::string& pf = options_.proof_format();
+        if (pf == "alethe" || pf == "lrat") {
+            return false;
+        }
     }
     return true;
 }
@@ -605,6 +611,9 @@ std::optional<LBool> HelixSolver::try_check_sat_chc(
     }
     if (cr.status == LBool::UNSAT) {
         last_result_ = LBool::UNSAT;
+        if (cr.has_proof) {
+            backend_.set_proof(ActiveProofBackend::Chc);
+        }
         backend_.last_was_chc_query = true;
         return LBool::UNSAT;
     }

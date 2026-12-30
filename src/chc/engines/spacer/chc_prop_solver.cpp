@@ -154,10 +154,36 @@ struct PersistentHelixBase {
         if (!parent_timeout) return;
         if (parent_timeout->is_termination_requested()) {
             solver->request_cancel();
-        } else if (parent_timeout->has_timeout()) {
+            return;
+        }
+        if (parent_timeout->has_timeout()) {
             int64_t rem = std::max<int64_t>(1, parent_timeout->remaining_ms());
             solver->set_option(smtlib::TIMEOUT, rem);
+        } else if (std::get<int64_t>(opts->get(smtlib::TIMEOUT)) != 0) {
+            solver->set_option(smtlib::TIMEOUT, int64_t{0});
         }
+        if (parent_timeout->has_resource_limit()) {
+            uint64_t rem_r = parent_timeout->remaining_resource();
+            if (rem_r == 0) {
+                solver->request_cancel();
+            } else {
+                int64_t eff_r = static_cast<int64_t>(
+                    std::min<uint64_t>(rem_r, static_cast<uint64_t>(INT64_MAX)));
+                solver->set_option(smtlib::REPRODUCIBLE_RESOURCE_LIMIT, eff_r);
+            }
+        } else if (std::get<int64_t>(opts->get(smtlib::REPRODUCIBLE_RESOURCE_LIMIT)) != 0) {
+            solver->set_option(smtlib::REPRODUCIBLE_RESOURCE_LIMIT, int64_t{0});
+        }
+    }
+
+    LBool check_sat_synced(std::span<Term* const> assumps = {}) {
+        if (parent_timeout && parent_timeout->is_termination_requested()) return LBool::UNKNOWN;
+        sync_timeout();
+        LBool r = assumps.empty() ? solver->check_sat() : solver->check_sat_assuming(assumps);
+        if (parent_timeout) {
+            parent_timeout->charge_resource(8ULL + solver->last_resource_used());
+        }
+        return r;
     }
 
     Term* mk_fresh_bool(std::string_view prefix) {
@@ -1214,7 +1240,7 @@ LBool ChcPropSolver::is_blocked_in_frame(uint32_t rel_id,
         if (seen_lit.insert(wl).second) assumps.push_back(wl);
     }
 
-    LBool r = fs.base.solver->check_sat_assuming(assumps);
+    LBool r = fs.base.check_sat_synced(assumps);
     if (r == LBool::UNSAT && out_max_lvl) {
         uint32_t min_k = INF_LEVEL;
         bool unknown_assump = false;
@@ -1372,8 +1398,7 @@ PropCheckResult ChcPropSolver::check_rel_transition(uint32_t rel_id,
 
         const bool rec_farkas = extract_farkas && enable_farkas_proofs_ && !wlit_to_idx.empty();
         if (rec_farkas) pcs.base.solver->set_record_farkas(true);
-        LBool cr = assumps.empty() ? pcs.base.solver->check_sat()
-                                   : pcs.base.solver->check_sat_assuming(assumps);
+        LBool cr = pcs.base.check_sat_synced(assumps);
         if (rec_farkas) pcs.base.solver->set_record_farkas(false);
         if (cr == LBool::SAT) {
             rs.last_sat_idx = static_cast<uint32_t>(idx);
@@ -1487,8 +1512,7 @@ bool ChcPropSolver::check_rel_must(uint32_t rel_id,
             assumps.push_back(wl);
         }
         pcs.base.sync_timeout();
-        LBool r = assumps.empty() ? pcs.base.solver->check_sat()
-                                  : pcs.base.solver->check_sat_assuming(assumps);
+        LBool r = pcs.base.check_sat_synced(assumps);
         if (r == LBool::SAT) {
             std::vector<Term*> hvals;
             if (!eval_rel_head_ground(rel_id, static_cast<uint32_t>(idx), hvals)) continue;
@@ -1559,7 +1583,7 @@ PropCheckResult ChcPropSolver::check_rel_clause_may_must(uint32_t rel_id,
         assumps.push_back(wl);
     }
     pcs.base.sync_timeout();
-    res.status = pcs.base.solver->check_sat_assuming(assumps);
+    res.status = pcs.base.check_sat_synced(assumps);
     if (res.status == LBool::SAT) {
         res.sat_clause_id = ci;
         res.sat_clause_local_idx = clause_local_idx;
@@ -1636,8 +1660,7 @@ PropCheckResult ChcPropSolver::check_query_may(uint32_t query_idx, uint32_t lvl)
     if (!qc.body.empty()) {
         qs.base.append_level_assumps(lvl, max_finite_lvl_, assumps);
     }
-    res.status = assumps.empty() ? qs.base.solver->check_sat()
-                                 : qs.base.solver->check_sat_assuming(assumps);
+    res.status = qs.base.check_sat_synced(assumps);
     if (res.status == LBool::SAT) {
         res.sat_clause_id = qci;
     }
@@ -1660,8 +1683,7 @@ bool ChcPropSolver::check_query_must(uint32_t query_idx, std::vector<uint32_t>& 
         assumps.push_back(qs.must_slots[bi].cur_must_lit);
     }
     qs.base.sync_timeout();
-    LBool r = assumps.empty() ? qs.base.solver->check_sat()
-                              : qs.base.solver->check_sat_assuming(assumps);
+    LBool r = qs.base.check_sat_synced(assumps);
     if (r != LBool::SAT) return false;
 
     std::vector<uint32_t> ch;
@@ -1720,7 +1742,7 @@ PropCheckResult ChcPropSolver::check_query_may_must(uint32_t query_idx,
     }
 
     qs.base.sync_timeout();
-    res.status = qs.base.solver->check_sat_assuming(assumps);
+    res.status = qs.base.check_sat_synced(assumps);
     if (res.status == LBool::SAT) {
         res.sat_clause_id = qci;
         res.must_reach_ids.assign(qc.body.size(), UINT32_MAX);

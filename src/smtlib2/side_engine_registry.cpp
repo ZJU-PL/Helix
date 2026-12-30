@@ -217,6 +217,15 @@ ChcHookResult hook_chc_solve(ErasedEngineSlot& slot,
         out.parse_error = std::move(pr.error);
         return out;
     }
+    const bool wants_proof = options.produce_proofs() ||
+                             options.effective_proof_mode() != ProofMode::NONE;
+    if (wants_proof && pr.problem->rels.empty() && rec_fun_defs.empty()) {
+        // Non-relational formula under `(set-logic HORN)` with proofs enabled:
+        // defer to Core CDCL(T) so standard SMT/Resolute proofs are generated.
+        out.parsed = false;
+        out.no_rels = true;
+        return out;
+    }
     out.parsed = true;
 
     chc::ChcSolveResult cr;
@@ -230,6 +239,7 @@ ChcHookResult hook_chc_solve(ErasedEngineSlot& slot,
     out.status = cr.status;
     out.reason_unknown = std::move(cr.reason_unknown);
     out.no_rels = solver->last_problem() && solver->last_problem()->rels.empty();
+    out.has_proof = solver->has_last_proof();
     out.cegar_refinements = cr.stats.cegar_refinements;
     out.cegar_preds = cr.stats.cegar_preds;
     out.spacer_lemmas = cr.stats.spacer_lemmas;
@@ -239,6 +249,16 @@ ChcHookResult hook_chc_solve(ErasedEngineSlot& slot,
 std::string hook_chc_format_last_model(const ErasedEngineSlot& slot) {
     const auto* solver = slot.as<chc::ChcSolver>();
     return solver ? solver->format_last_model() : std::string{};
+}
+
+Term* hook_chc_get_last_proof(const ErasedEngineSlot& slot) {
+    const auto* solver = slot.as<chc::ChcSolver>();
+    return solver ? solver->get_last_proof() : nullptr;
+}
+
+std::string hook_chc_format_last_proof(const ErasedEngineSlot& slot, bool use_cse) {
+    const auto* solver = slot.as<chc::ChcSolver>();
+    return solver ? solver->format_last_proof(use_cse) : std::string{};
 }
 
 // -------------------------------------------------------------------------
@@ -819,6 +839,8 @@ void register_all_side_engines() {
         // CHC
         h.chc_solve = &hook_chc_solve;
         h.chc_format_last_model = &hook_chc_format_last_model;
+        h.chc_get_last_proof = &hook_chc_get_last_proof;
+        h.chc_format_last_proof = &hook_chc_format_last_proof;
 
         // Opt
         h.opt_create = &hook_opt_create;

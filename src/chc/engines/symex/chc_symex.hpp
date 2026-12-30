@@ -9,10 +9,10 @@
 namespace helix::chc {
 
 struct SymexConfig {
-    uint32_t max_depth = 16;
-    uint32_t max_states = 512;
-    uint32_t max_states_per_rel = 128;
-    int64_t timeout_ms = 500;
+    uint32_t max_depth = 0;             // 0 = unlimited
+    uint32_t max_states = 0;            // 0 = unlimited
+    uint32_t max_states_per_rel = 0;    // 0 = unlimited
+    int64_t timeout_ms = 0;             // 0 = governed by parent_timeout
     bool use_dfs = false;
     bool enable_subsumption = true;
     bool use_loop_acceleration = false; // Sound closed-form linear loop acceleration (with CEX back-expansion)

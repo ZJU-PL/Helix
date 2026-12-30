@@ -113,6 +113,7 @@ struct ChcHookResult {
     LBool status = LBool::UNKNOWN;
     std::string reason_unknown;
     bool no_rels = false;
+    bool has_proof = false;
     uint64_t cegar_refinements = 0;
     uint64_t cegar_preds = 0;
     uint64_t spacer_lemmas = 0;
@@ -194,6 +195,8 @@ struct SideEngineHooks {
                                uint32_t st_chc_id,
                                uint32_t time_chc_id) = nullptr;
     std::string (*chc_format_last_model)(const ErasedEngineSlot& slot) = nullptr;
+    Term* (*chc_get_last_proof)(const ErasedEngineSlot& slot) = nullptr;
+    std::string (*chc_format_last_proof)(const ErasedEngineSlot& slot, bool use_cse) = nullptr;
 
     // Optimization Modulo Theories / MaxSMT (helix_opt)
     void (*opt_create)(ErasedEngineSlot& slot, Theory& th) = nullptr;

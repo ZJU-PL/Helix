@@ -879,6 +879,7 @@ ChcWorkerSolver::ChcWorkerSolver(Theory& parent_th, WorkerMode mode,
                                  std::string sat_solver)
     : parent_th_(parent_th),
       parent_timeout_(parent_timeout),
+      base_timeout_ms_(timeout_ms),
       logger_(std::make_unique<NullLogger>()),
       opts_(std::make_unique<OptionMap>(*logger_, false)),
       solver_(std::make_unique<HelixSolver>(*opts_)),
@@ -919,18 +920,37 @@ ChcWorkerSolver::ChcWorkerSolver(Theory& parent_th, WorkerMode mode,
 }
 
 void ChcWorkerSolver::sync_cancel_from_parent() {
-    if (parent_timeout_ && parent_timeout_->is_termination_requested()) {
+    if (!parent_timeout_) return;
+    if (parent_timeout_->is_termination_requested()) {
         solver_->request_cancel();
-    } else if (parent_timeout_ && parent_timeout_->has_timeout()) {
-        int64_t rem = parent_timeout_->remaining_ms();
-        int64_t cur = std::get<int64_t>(opts_->get(smtlib::TIMEOUT));
-        if (cur <= 0 || rem < cur) {
-            solver_->set_option(smtlib::TIMEOUT, rem);
+        return;
+    }
+    if (parent_timeout_->has_timeout()) {
+        int64_t rem = std::max<int64_t>(1, parent_timeout_->remaining_ms());
+        int64_t eff = (base_timeout_ms_ > 0) ? std::min(base_timeout_ms_, rem) : rem;
+        solver_->set_option(smtlib::TIMEOUT, eff);
+    } else if (base_timeout_ms_ > 0) {
+        solver_->set_option(smtlib::TIMEOUT, base_timeout_ms_);
+    } else if (std::get<int64_t>(opts_->get(smtlib::TIMEOUT)) != 0) {
+        solver_->set_option(smtlib::TIMEOUT, int64_t{0});
+    }
+
+    if (parent_timeout_->has_resource_limit()) {
+        uint64_t rem_r = parent_timeout_->remaining_resource();
+        if (rem_r == 0) {
+            solver_->request_cancel();
+        } else {
+            int64_t eff_r = static_cast<int64_t>(
+                std::min<uint64_t>(rem_r, static_cast<uint64_t>(INT64_MAX)));
+            solver_->set_option(smtlib::REPRODUCIBLE_RESOURCE_LIMIT, eff_r);
         }
+    } else if (std::get<int64_t>(opts_->get(smtlib::REPRODUCIBLE_RESOURCE_LIMIT)) != 0) {
+        solver_->set_option(smtlib::REPRODUCIBLE_RESOURCE_LIMIT, int64_t{0});
     }
 }
 
 void ChcWorkerSolver::set_timeout_ms(int64_t ms) {
+    base_timeout_ms_ = ms;
     int64_t eff_ms = ms;
     if (parent_timeout_ && parent_timeout_->has_timeout()) {
         int64_t rem = parent_timeout_->remaining_ms();
@@ -993,21 +1013,36 @@ Term* ChcWorkerSolver::assert_named(Term* parent_term, const std::string& label)
 }
 
 LBool ChcWorkerSolver::check_sat() {
+    if (parent_timeout_ && parent_timeout_->is_termination_requested()) return LBool::UNKNOWN;
     sync_cancel_from_parent();
-    return solver_->check_sat();
+    LBool r = solver_->check_sat();
+    if (parent_timeout_) {
+        parent_timeout_->charge_resource(8ULL + solver_->last_resource_used());
+    }
+    return r;
 }
 
 LBool ChcWorkerSolver::check_sat_assuming(std::span<Term* const> parent_assumps) {
+    if (parent_timeout_ && parent_timeout_->is_termination_requested()) return LBool::UNKNOWN;
     sync_cancel_from_parent();
     std::vector<Term*> wa;
     wa.reserve(parent_assumps.size());
     for (Term* a : parent_assumps) wa.push_back(to_worker(a));
-    return solver_->check_sat_assuming(wa);
+    LBool r = solver_->check_sat_assuming(wa);
+    if (parent_timeout_) {
+        parent_timeout_->charge_resource(8ULL + solver_->last_resource_used());
+    }
+    return r;
 }
 
 LBool ChcWorkerSolver::check_sat_assuming_worker(std::span<Term* const> worker_assumps) {
+    if (parent_timeout_ && parent_timeout_->is_termination_requested()) return LBool::UNKNOWN;
     sync_cancel_from_parent();
-    return solver_->check_sat_assuming(worker_assumps);
+    LBool r = solver_->check_sat_assuming(worker_assumps);
+    if (parent_timeout_) {
+        parent_timeout_->charge_resource(8ULL + solver_->last_resource_used());
+    }
+    return r;
 }
 
 Term* ChcWorkerSolver::eval(Term* parent_term) {
@@ -1468,6 +1503,144 @@ Term* ChcCounterexample::to_answer_term(Theory& th, const ChcProblem& prob) cons
     }
     if (facts.empty()) return th.true_term();
     return mk_conj(th, facts);
+}
+
+namespace {
+
+bool collect_cex_topo_order(const ChcCounterexample& cex,
+                            const ChcProblem& prob,
+                            std::vector<uint32_t>& out_order) {
+    out_order.clear();
+    if (!cex.valid || cex.nodes.empty() || cex.root >= cex.nodes.size()) return false;
+    std::vector<uint8_t> color(cex.nodes.size(), 0);
+    std::function<bool(uint32_t)> dfs = [&](uint32_t nid) -> bool {
+        if (nid >= cex.nodes.size()) return false;
+        if (color[nid] == 2) return true;
+        if (color[nid] == 1) return false; // cycle
+        color[nid] = 1;
+        const CexNode& n = cex.nodes[nid];
+        if (n.clause_id >= prob.clauses.size()) return false;
+        for (uint32_t cid : n.children) {
+            if (!dfs(cid)) return false;
+        }
+        color[nid] = 2;
+        out_order.push_back(nid);
+        return true;
+    };
+    return dfs(cex.root) && !out_order.empty();
+}
+
+Term* build_cex_conclusion(Theory& th, const ChcProblem& prob, const CexNode& n) {
+    const HornClause& c = prob.clauses[n.clause_id];
+    if (c.is_query()) {
+        return th.false_term();
+    }
+    if (n.head_instance.has_value() && n.head_instance->rel_id < prob.rels.size()) {
+        const RelSym& rel = prob.rels[n.head_instance->rel_id];
+        if (rel.fn && n.head_instance->args.size() == rel.fn->num_params()) {
+            bool sorts_ok = true;
+            for (size_t i = 0; i < n.head_instance->args.size(); ++i) {
+                Term* a = n.head_instance->args[i];
+                if (!a || !a->sort()->real_sort()->equals_sort(rel.fn->param_sorts()[i]->real_sort())) {
+                    sorts_ok = false;
+                    break;
+                }
+            }
+            if (sorts_ok) {
+                return th.term(rel.fn, n.head_instance->args);
+            }
+        }
+    }
+    if (c.head.has_value() && c.head->rel_id < prob.rels.size()) {
+        const RelSym& rel = prob.rels[c.head->rel_id];
+        if (rel.fn && c.head->args.size() == rel.fn->num_params()) {
+            return th.term(rel.fn, c.head->args);
+        }
+    }
+    return th.false_term();
+}
+
+} // namespace
+
+Term* ChcCounterexample::to_proof_term(Theory& th, const ChcProblem& prob) const {
+    std::vector<uint32_t> order;
+    if (!collect_cex_topo_order(*this, prob, order)) return nullptr;
+
+    Sort* bool_s = th.bool_sort();
+    Sort* b1[1] = {bool_s};
+    FunctionSymbol* asserted_fn =
+        th.get_or_create_instantiated_fun("asserted", {}, b1, bool_s, FunctionSymbol::INTERNAL);
+
+    std::unordered_map<uint32_t, Term*> node_proof;
+    node_proof.reserve(order.size() * 2 + 1);
+    for (uint32_t nid : order) {
+        const CexNode& n = nodes[nid];
+        const HornClause& c = prob.clauses[n.clause_id];
+        Term* clause_fml = c.to_smt_formula(th, prob);
+        Term* leaf = th.term(asserted_fn, clause_fml);
+        Term* concl = build_cex_conclusion(th, prob, n);
+
+        std::vector<Term*> args;
+        args.reserve(n.children.size() + 2);
+        args.push_back(leaf);
+        for (uint32_t cid : n.children) {
+            auto it = node_proof.find(cid);
+            if (it == node_proof.end() || !it->second) return nullptr;
+            args.push_back(it->second);
+        }
+        args.push_back(concl);
+
+        std::vector<Sort*> ps(args.size(), bool_s);
+        FunctionSymbol* hr_fn =
+            th.get_or_create_instantiated_fun("hyper-res", {}, ps, bool_s, FunctionSymbol::INTERNAL);
+        node_proof[nid] = th.term(hr_fn, args);
+    }
+    auto rit = node_proof.find(root);
+    return (rit != node_proof.end()) ? rit->second : nullptr;
+}
+
+std::string ChcCounterexample::format_proof(Theory& th,
+                                            const ChcProblem& prob,
+                                            bool use_cse) const {
+    std::vector<uint32_t> order;
+    if (!collect_cex_topo_order(*this, prob, order)) return "(unsat)";
+
+    auto fmt_step = [&](uint32_t nid,
+                        const std::unordered_map<uint32_t, std::string>& names) -> std::string {
+        const CexNode& n = nodes[nid];
+        const HornClause& c = prob.clauses[n.clause_id];
+        Term* clause_fml = c.to_smt_formula(th, prob);
+        Term* concl = build_cex_conclusion(th, prob, n);
+        const bool clause_cse = use_cse && dag_size(clause_fml) > 32;
+        const bool concl_cse = use_cse && dag_size(concl) > 32;
+
+        std::ostringstream step;
+        step << "(hyper-res (asserted " << print_term::format_term(clause_fml, clause_cse) << ")";
+        for (uint32_t cid : n.children) {
+            auto it = names.find(cid);
+            step << " " << (it != names.end() ? it->second : "@p?");
+        }
+        step << " " << print_term::format_term(concl, concl_cse) << ")";
+        return step.str();
+    };
+
+    if (order.size() == 1) {
+        return fmt_step(order[0], {});
+    }
+
+    std::unordered_map<uint32_t, std::string> names;
+    names.reserve(order.size() * 2 + 1);
+    std::ostringstream os;
+    os << "(let (";
+    for (size_t i = 0; i + 1 < order.size(); ++i) {
+        uint32_t nid = order[i];
+        std::string pname = "@p" + std::to_string(i);
+        if (i > 0) os << "\n      ";
+        os << "(" << pname << " " << fmt_step(nid, names) << ")";
+        names.emplace(nid, std::move(pname));
+    }
+    os << ")\n  " << fmt_step(order.back(), names) << ")";
+    return os.str();
 }
 
 // =========================================================================

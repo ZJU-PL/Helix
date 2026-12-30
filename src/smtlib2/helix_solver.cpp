@@ -92,6 +92,10 @@ LBool HelixSolver::record_check_sat_result(LBool r) {
     return r;
 }
 
+uint64_t HelixSolver::last_resource_used() const noexcept {
+    return engine_ ? engine_->resource_used() : 0ULL;
+}
+
 void HelixSolver::init_engine() {
     engine_ = std::make_unique<DPLLEngine>(theory_, options_.logger(), &timeout_);
     engine_->set_random_seed(static_cast<uint64_t>(options_.random_seed()));

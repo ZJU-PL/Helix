@@ -54,6 +54,7 @@ enum class ActiveProofBackend : uint8_t {
     FastBvLrat,
     FoTstp,
     InductTstp,
+    Chc,
 };
 
 struct SygusInfModelEntry {

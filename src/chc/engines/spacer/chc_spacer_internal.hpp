@@ -124,7 +124,7 @@ struct SpacerEngine {
     }
 
     const ChcProblem& prob;
-    const SpacerConfig& cfg;
+    SpacerConfig cfg;
     const TimeoutHandler* timeout;
     SpacerResult res;
     Theory& th;
@@ -171,6 +171,13 @@ struct SpacerEngine {
     std::vector<Pob> persistent_pobs;
     std::unordered_map<PersistentPobKey, uint32_t, PersistentPobKeyHash> persistent_pob_table;
 
+    // Resumable session state across portfolio time slices
+    bool karr_seeded = false;
+    bool initial_lemmas_seeded = false;
+    uint32_t cur_frontier_N = 0;
+    bool terminal = false;
+    std::vector<std::unordered_set<Term*, TermPtrHash, TermPtrEq>> seeded_hint_seen;
+
     SpacerEngine(const ChcProblem& prob_in, const SpacerConfig& cfg_in,
                  const TimeoutHandler* timeout_in);
 
@@ -185,7 +192,7 @@ struct SpacerEngine {
     Term* frame_formula(uint32_t r, uint32_t lvl, std::span<Term* const> args) const;
     ChcCounterexample build_cex_from_reach(uint32_t query_cid,
                                            const std::vector<uint32_t>& body_rids) const;
-    void verify_and_seed_initial(uint32_t rid, Term* l);
+    void verify_and_seed_initial(uint32_t rid, Term* l, bool inductive_only = false);
     Term* project_clause_slot_mbp(const HornClause& c,
                                   size_t target_bi,
                                   uint32_t body_lvl,
@@ -221,6 +228,8 @@ struct SpacerEngine {
     bool try_commit_unsat(uint32_t qci,
                           const std::vector<uint32_t>& body_rids,
                           uint32_t cur_N);
+    void seed_verified_hints(const std::unordered_map<uint32_t, std::vector<Term*>>& hints,
+                             bool inductive_only = false);
     SpacerResult solve();
 
     // Generalization, drift widening & Global Guidance (chc_spacer_gen.cpp)

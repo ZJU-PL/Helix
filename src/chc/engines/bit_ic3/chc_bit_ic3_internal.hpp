@@ -360,8 +360,13 @@ private:
     }
 
     int sat_solve() {
+        if (timeout_ && timeout_->is_termination_requested()) {
+            timed_out_ = true;
+            return SatSolver::UNKNOWN;
+        }
         ++sat_calls_;
         int r = sat_->solve();
+        if (timeout_) timeout_->charge_resource(8ULL);
         if (r == SatSolver::UNKNOWN) timed_out_ = true;
         return r;
     }

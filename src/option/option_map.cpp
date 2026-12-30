@@ -116,7 +116,7 @@ void OptionMap::init_defaults() {
     chc_bv_encoding_ = "auto";
     chc_verify_solution_ = true;
     chc_max_iterations_ = 0;
-    chc_symex_max_depth_ = 16;
+    chc_symex_max_depth_ = 0;
     chc_symex_timeout_ms_ = 500;
     chc_array_split_ = true;
     chc_adt_expand_ = true;
@@ -126,6 +126,7 @@ void OptionMap::init_defaults() {
     chc_tpa_ = true;
     chc_kind_ = true;
     chc_ice_ = true;
+    chc_share_hints_ = true;
     chc_portfolio_max_rounds_ = 6;
     strings_exp_ = true;
     strings_parikh_ = true;
@@ -292,6 +293,7 @@ bool OptionMap::has_option(std::string_view key) const {
            key == ":chc.tpa" ||
            key == ":chc.kind" ||
            key == ":chc.ice" ||
+           key == ":chc.share-hints" ||
            key == ":chc.portfolio-max-rounds" ||
            key == smtlib::STRINGS_EXP ||
            key == smtlib::STRINGS_PARIKH ||
@@ -681,6 +683,7 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
     if (key == ":chc.tpa") { chc_tpa_ = as_bool(); return; }
     if (key == ":chc.kind") { chc_kind_ = as_bool(); return; }
     if (key == ":chc.ice") { chc_ice_ = as_bool(); return; }
+    if (key == ":chc.share-hints") { chc_share_hints_ = as_bool(); return; }
     if (key == ":chc.portfolio-max-rounds") {
         const int64_t v = as_i64();
         if (v < 0) throw SMTLIBException("Invalid chc.portfolio-max-rounds: must be non-negative");
@@ -937,6 +940,7 @@ OptionValue OptionMap::get(std::string_view key) const {
     if (key == ":chc.tpa") return chc_tpa_;
     if (key == ":chc.kind") return chc_kind_;
     if (key == ":chc.ice") return chc_ice_;
+    if (key == ":chc.share-hints") return chc_share_hints_;
     if (key == ":chc.portfolio-max-rounds") return chc_portfolio_max_rounds_;
     if (key == smtlib::STRINGS_EXP) return strings_exp_;
     if (key == smtlib::STRINGS_PARIKH) return strings_parikh_;

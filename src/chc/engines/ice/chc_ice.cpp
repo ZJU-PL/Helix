@@ -924,93 +924,52 @@ bool ChcIce::is_applicable(const ChcProblem& prob, std::string* out_reason) {
     return true;
 }
 
-IceResult ChcIce::solve(const ChcProblem& prob,
-                        const IceConfig& cfg,
-                        const TimeoutHandler* timeout) {
-    IceResult res;
-    std::string inapp;
-    if (!is_applicable(prob, &inapp)) {
-        res.status = LBool::UNKNOWN;
-        res.reason_unknown = std::move(inapp);
-        return res;
-    }
+struct ChcIceSession::Impl {
+    const ChcProblem& prob;
+    IceConfig cfg;
+    SessionTimeoutProxy timeout_proxy;
 
-    Theory& th = *prob.th;
+    bool initialized = false;
+    bool initial_mined = false;
+    bool inapplicable = false;
+    std::string inapp_reason;
+    bool finished = false;
+    IceResult terminal_res;
 
-    if (!prob.has_queries()) {
-        ChcSolution sol;
-        for (const RelSym& r : prob.rels) {
-            sol.set(r.id, r.fn, r.canonical_params, th.true_term());
-        }
-        std::string verr;
-        if (!cfg.verify_solution ||
-            ChcVerifier::verify_solution(prob, sol, verr, timeout, cfg.sat_solver)) {
-            res.status = LBool::SAT;
-            res.solution = std::move(sol);
-        } else {
-            res.status = LBool::UNKNOWN;
-            res.reason_unknown = "verification-failed: " + verr;
-        }
-        return res;
-    }
-
-    IceTeacher teacher(prob, cfg, timeout);
-    ChcCounterexample ground_cex;
-    if (teacher.check_ground_queries(ground_cex)) {
-        std::string verr;
-        if (!cfg.verify_solution ||
-            ChcVerifier::verify_counterexample(prob, ground_cex, verr, timeout, cfg.sat_solver, &ground_cex)) {
-            res.status = LBool::UNSAT;
-            res.cex = std::move(ground_cex);
-        } else {
-            res.status = LBool::UNKNOWN;
-            res.reason_unknown = "cex-verification-failed: " + verr;
-        }
-        return res;
-    }
-
-    if (prob.rels.empty()) {
-        // No relations and all ground queries were UNSAT -> trivially SAT!
-        res.status = LBool::SAT;
-        return res;
-    }
-
-    IceData data(static_cast<uint32_t>(prob.rels.size()));
-    IceQualStore qual_store(prob, cfg);
-    qual_store.mine_initial(cfg.precomputed_karr, timeout);
-    res.quals_mined = static_cast<uint32_t>(qual_store.total_quals());
-
-    if (is_timed_out(timeout)) {
-        res.status = LBool::UNKNOWN;
-        res.reason_unknown = "timeout";
-        return res;
-    }
-
-    IceSynth synth(prob, cfg);
-    IceLearner learner(prob, cfg, qual_store, synth, timeout);
-
-    // Initial candidate (HoIce initial_check): all predicates = true
+    std::unique_ptr<IceTeacher> teacher;
+    std::unique_ptr<IceData> data;
+    std::unique_ptr<IceQualStore> qual_store;
+    std::unique_ptr<IceSynth> synth;
+    std::unique_ptr<IceLearner> learner;
     ChcSolution candidate;
-    for (const RelSym& r : prob.rels) {
-        candidate.set(r.id, r.fn, r.canonical_params, th.true_term());
+
+    uint32_t iterations = 0;
+    uint32_t quals_mined = 0;
+    uint32_t quals_synthesized = 0;
+
+    Impl(const ChcProblem& p, const IceConfig& c) : prob(p), cfg(c) {}
+
+    void fill_stats(IceResult& res) const {
+        res.iterations = iterations;
+        res.quals_mined = quals_mined;
+        res.quals_synthesized = quals_synthesized;
+        if (data) {
+            res.pos_samples = static_cast<uint32_t>(data->total_pos());
+            res.neg_samples = static_cast<uint32_t>(data->total_neg());
+            res.constraints_added = static_cast<uint32_t>(data->total_constraints_added());
+        }
     }
 
-    auto finish_stats = [&]() {
-        res.pos_samples = static_cast<uint32_t>(data.total_pos());
-        res.neg_samples = static_cast<uint32_t>(data.total_neg());
-        res.constraints_added = static_cast<uint32_t>(data.total_constraints_added());
-    };
-
-    auto try_return_unsat = [&]() -> bool {
+    bool try_return_unsat(IceResult& res) {
         ChcCounterexample cex;
-        if (!data.build_counterexample(prob, cex)) {
+        if (!data || !data->build_counterexample(prob, cex)) {
             res.status = LBool::UNKNOWN;
             res.reason_unknown = "ice-cex-reconstruction-failed";
             return false;
         }
         if (cfg.verify_solution) {
             std::string verr;
-            if (!ChcVerifier::verify_counterexample(prob, cex, verr, timeout, cfg.sat_solver, &cex)) {
+            if (!ChcVerifier::verify_counterexample(prob, cex, verr, &timeout_proxy, cfg.sat_solver, &cex)) {
                 res.status = LBool::UNKNOWN;
                 res.reason_unknown = "cex-verification-failed: " + verr;
                 return false;
@@ -1019,84 +978,226 @@ IceResult ChcIce::solve(const ChcProblem& prob,
         res.status = LBool::UNSAT;
         res.cex = std::move(cex);
         return true;
-    };
+    }
 
-    const uint32_t max_iters = cfg.max_iterations;
+    IceResult run_slice(uint32_t max_iterations,
+                        uint32_t max_samples,
+                        const TimeoutHandler* timeout) {
+        if (finished) return terminal_res;
 
-    while (!is_timed_out(timeout)) {
-        if (max_iters > 0 && res.iterations >= max_iters) {
-            res.reason_unknown = "ice-iteration-limit";
-            break;
-        }
+        SessionTimeoutGuard guard(timeout_proxy, timeout);
+        const TimeoutHandler* tmo = &timeout_proxy;
+        cfg.max_iterations = max_iterations;
+        cfg.max_samples = max_samples;
 
-        bool added_data = false;
-        auto st = teacher.check_candidates(candidate, data, added_data);
+        IceResult res;
+        if (!initialized) {
+            if (!ChcIce::is_applicable(prob, &inapp_reason)) {
+                inapplicable = true;
+                finished = true;
+                terminal_res.status = LBool::UNKNOWN;
+                terminal_res.reason_unknown = inapp_reason;
+                return terminal_res;
+            }
 
-        if (st == IceTeacher::CheckStatus::AllSatisfied) {
-            std::string verr;
-            if (!cfg.verify_solution ||
-                ChcVerifier::verify_solution(prob, candidate, verr, timeout, cfg.sat_solver)) {
+            Theory& th = *prob.th;
+
+            if (!prob.has_queries()) {
+                ChcSolution sol;
+                for (const RelSym& r : prob.rels) {
+                    sol.set(r.id, r.fn, r.canonical_params, th.true_term());
+                }
+                std::string verr;
+                if (!cfg.verify_solution ||
+                    ChcVerifier::verify_solution(prob, sol, verr, tmo, cfg.sat_solver)) {
+                    res.status = LBool::SAT;
+                    res.solution = std::move(sol);
+                    finished = true;
+                    terminal_res = res;
+                } else {
+                    res.status = LBool::UNKNOWN;
+                    res.reason_unknown = "verification-failed: " + verr;
+                }
+                return res;
+            }
+
+            teacher = std::make_unique<IceTeacher>(prob, cfg, tmo);
+            ChcCounterexample ground_cex;
+            if (teacher->check_ground_queries(ground_cex)) {
+                std::string verr;
+                if (!cfg.verify_solution ||
+                    ChcVerifier::verify_counterexample(prob, ground_cex, verr, tmo, cfg.sat_solver, &ground_cex)) {
+                    res.status = LBool::UNSAT;
+                    res.cex = std::move(ground_cex);
+                    finished = true;
+                    terminal_res = res;
+                } else {
+                    res.status = LBool::UNKNOWN;
+                    res.reason_unknown = "cex-verification-failed: " + verr;
+                }
+                return res;
+            }
+
+            if (prob.rels.empty()) {
                 res.status = LBool::SAT;
-                res.solution = std::move(candidate);
-                finish_stats();
+                finished = true;
+                terminal_res = res;
                 return res;
             }
+
+            data = std::make_unique<IceData>(static_cast<uint32_t>(prob.rels.size()));
+            qual_store = std::make_unique<IceQualStore>(prob, cfg);
+            synth = std::make_unique<IceSynth>(prob, cfg);
+            learner = std::make_unique<IceLearner>(prob, cfg, *qual_store, *synth, tmo);
+
+            for (const RelSym& r : prob.rels) {
+                candidate.set(r.id, r.fn, r.canonical_params, th.true_term());
+            }
+            initialized = true;
+        }
+
+        if (inapplicable) {
             res.status = LBool::UNKNOWN;
-            res.reason_unknown = "verification-failed: " + verr;
-            finish_stats();
+            res.reason_unknown = inapp_reason;
             return res;
         }
 
-        if (st == IceTeacher::CheckStatus::Unsat || data.is_unsat()) {
-            try_return_unsat();
-            finish_stats();
-            return res;
-        }
-
-        if (st == IceTeacher::CheckStatus::Timeout) {
-            res.reason_unknown = "timeout";
-            break;
-        }
-
-        if (st == IceTeacher::CheckStatus::Unknown) {
-            res.reason_unknown = "ice-teacher-unknown";
-            break;
-        }
-
-        if (!added_data) {
-            res.reason_unknown = "ice-no-new-data";
-            break;
-        }
-
-        if (cfg.max_samples > 0 && data.num_samples() >= cfg.max_samples) {
-            res.reason_unknown = "ice-sample-limit";
-            break;
-        }
-
-        ++res.iterations;
-
-        ChcSolution next_cand;
-        std::string lrn_err;
-        if (!learner.learn(data, next_cand, lrn_err, res.quals_synthesized)) {
-            if (data.is_unsat()) {
-                try_return_unsat();
-                finish_stats();
+        if (!initial_mined) {
+            qual_store->mine_initial(cfg.precomputed_karr, tmo);
+            quals_mined = static_cast<uint32_t>(qual_store->total_quals());
+            if (is_timed_out(tmo)) {
+                res.status = LBool::UNKNOWN;
+                res.reason_unknown = "timeout";
+                fill_stats(res);
                 return res;
             }
-            res.reason_unknown = lrn_err.empty() ? "ice-learner-failed" : std::move(lrn_err);
-            break;
+            initial_mined = true;
         }
-        candidate = std::move(next_cand);
-    }
 
-    if (res.status == LBool::UNKNOWN) {
-        if (is_timed_out(timeout) && res.reason_unknown.empty()) {
-            res.reason_unknown = "timeout";
+        const uint32_t max_iters = cfg.max_iterations;
+
+        while (!is_timed_out(tmo)) {
+            if (max_iters > 0 && iterations >= max_iters) {
+                res.reason_unknown = "ice-iteration-limit";
+                break;
+            }
+
+            bool added_data = false;
+            auto st = teacher->check_candidates(candidate, *data, added_data);
+
+            if (st == IceTeacher::CheckStatus::AllSatisfied) {
+                std::string verr;
+                if (!cfg.verify_solution ||
+                    ChcVerifier::verify_solution(prob, candidate, verr, tmo, cfg.sat_solver)) {
+                    res.status = LBool::SAT;
+                    res.solution = candidate;
+                    fill_stats(res);
+                    finished = true;
+                    terminal_res = res;
+                    return res;
+                }
+                res.status = LBool::UNKNOWN;
+                res.reason_unknown = "verification-failed: " + verr;
+                fill_stats(res);
+                return res;
+            }
+
+            if (st == IceTeacher::CheckStatus::Unsat || data->is_unsat()) {
+                if (try_return_unsat(res)) {
+                    fill_stats(res);
+                    finished = true;
+                    terminal_res = res;
+                } else {
+                    fill_stats(res);
+                }
+                return res;
+            }
+
+            if (st == IceTeacher::CheckStatus::Timeout) {
+                res.reason_unknown = "timeout";
+                break;
+            }
+
+            if (st == IceTeacher::CheckStatus::Unknown) {
+                res.reason_unknown = "ice-teacher-unknown";
+                break;
+            }
+
+            if (!added_data) {
+                res.reason_unknown = "ice-no-new-data";
+                break;
+            }
+
+            if (cfg.max_samples > 0 && data->num_samples() >= cfg.max_samples) {
+                res.reason_unknown = "ice-sample-limit";
+                break;
+            }
+
+            ++iterations;
+
+            ChcSolution next_cand;
+            std::string lrn_err;
+            if (!learner->learn(*data, next_cand, lrn_err, quals_synthesized)) {
+                if (data->is_unsat()) {
+                    if (try_return_unsat(res)) {
+                        fill_stats(res);
+                        finished = true;
+                        terminal_res = res;
+                    } else {
+                        fill_stats(res);
+                    }
+                    return res;
+                }
+                res.reason_unknown = lrn_err.empty() ? "ice-learner-failed" : std::move(lrn_err);
+                break;
+            }
+            candidate = std::move(next_cand);
         }
-        collect_discovered_quals(prob, candidate, qual_store, res.discovered_quals);
+
+        if (res.status == LBool::UNKNOWN) {
+            if (is_timed_out(tmo) && res.reason_unknown.empty()) {
+                res.reason_unknown = "timeout";
+            }
+            collect_discovered_quals(prob, candidate, *qual_store, res.discovered_quals);
+        }
+        fill_stats(res);
+        return res;
     }
-    finish_stats();
-    return res;
+};
+
+ChcIceSession::ChcIceSession(const ChcProblem& prob, const IceConfig& cfg)
+    : impl_(std::make_unique<Impl>(prob, cfg)) {}
+
+ChcIceSession::~ChcIceSession() = default;
+
+void ChcIceSession::add_qualifiers(
+    const std::unordered_map<uint32_t, std::vector<Term*>>& quals) {
+    if (!impl_ || impl_->finished || quals.empty()) return;
+    for (const auto& [rid, qlist] : quals) {
+        if (impl_->qual_store) {
+            for (Term* q : qlist) {
+                impl_->qual_store->insert(rid, q);
+            }
+            impl_->quals_mined = static_cast<uint32_t>(impl_->qual_store->total_quals());
+        } else {
+            auto& dst = impl_->cfg.initial_quals[rid];
+            dst.insert(dst.end(), qlist.begin(), qlist.end());
+        }
+    }
+}
+
+IceResult ChcIceSession::run(uint32_t max_iterations,
+                             uint32_t max_samples,
+                             const TimeoutHandler* timeout) {
+    if (!impl_) return {};
+    return impl_->run_slice(max_iterations, max_samples, timeout);
+}
+
+IceResult ChcIce::solve(const ChcProblem& prob,
+                        const IceConfig& cfg,
+                        const TimeoutHandler* timeout) {
+    ChcIceSession session(prob, cfg);
+    return session.run(cfg.max_iterations, cfg.max_samples, timeout);
 }
 
 } // namespace helix::chc

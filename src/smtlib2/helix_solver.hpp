@@ -241,6 +241,7 @@ public:
     }
     void request_cancel() noexcept { timeout_.request_cancel(); }
     bool is_cancelled() const noexcept { return timeout_.is_cancelled(); }
+    uint64_t last_resource_used() const noexcept;
     uint32_t stack_level() const override { return stack_level_; }
 
 private:

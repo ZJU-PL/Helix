@@ -28,11 +28,12 @@ namespace helix::chc {
 
 namespace {
 
-// Top-level budget handler combining parent cancellation, wall-clock timeout, and resource limit.
+// Top-level budget handler combining parent cancellation, global wall-clock timeout,
+// and deterministic resource limit.
 class ScopedBudgetTimeout final : public TimeoutHandler {
 public:
     ScopedBudgetTimeout(const TimeoutHandler* parent, int64_t timeout_ms, int64_t rlimit)
-        : parent_(parent), rlimit_(rlimit) {
+        : parent_(parent), rlimit_(rlimit > 0 ? static_cast<uint64_t>(rlimit) : 0ULL) {
         int64_t eff_ms = timeout_ms;
         if (parent_ && parent_->has_timeout()) {
             int64_t rem = parent_->remaining_ms();
@@ -46,15 +47,35 @@ public:
     }
 
     bool is_resource_out() const noexcept {
-        return rlimit_ > 0 && ticks_.load(std::memory_order_relaxed) >= rlimit_;
+        if (rlimit_ > 0 && used_.load(std::memory_order_relaxed) >= rlimit_) return true;
+        return parent_ && parent_->has_resource_limit() && parent_->remaining_resource() == 0;
     }
 
     bool is_termination_requested() const override {
-        if (rlimit_ > 0) {
-            if (ticks_.fetch_add(1, std::memory_order_relaxed) >= rlimit_) return true;
-        }
+        if (is_resource_out()) return true;
         return TimeoutHandler::is_termination_requested() ||
                (parent_ && parent_->is_termination_requested());
+    }
+
+    bool has_resource_limit() const noexcept override {
+        return rlimit_ > 0 || (parent_ && parent_->has_resource_limit());
+    }
+
+    uint64_t remaining_resource() const noexcept override {
+        uint64_t rem = UINT64_MAX;
+        if (rlimit_ > 0) {
+            uint64_t u = used_.load(std::memory_order_relaxed);
+            rem = (u >= rlimit_) ? 0ULL : (rlimit_ - u);
+        }
+        if (parent_ && parent_->has_resource_limit()) {
+            rem = std::min(rem, parent_->remaining_resource());
+        }
+        return (rem == UINT64_MAX) ? 0ULL : rem;
+    }
+
+    void charge_resource(uint64_t amount) const noexcept override {
+        used_.fetch_add(amount, std::memory_order_relaxed);
+        if (parent_) parent_->charge_resource(amount);
     }
 
     std::string termination_reason() const {
@@ -65,33 +86,70 @@ public:
 
 private:
     const TimeoutHandler* parent_ = nullptr;
-    int64_t rlimit_ = 0;
-    mutable std::atomic<int64_t> ticks_{0};
+    uint64_t rlimit_ = 0;
+    mutable std::atomic<uint64_t> used_{0};
 };
 
-// Per-stage time-slice timeout clamped to a parent budget (propagating parent cancel/rlimit).
-class ScopedSliceTimeout final : public TimeoutHandler {
+// Per-stage deterministic resource-first slice budget, with an optional proportional
+// wall-clock safety cap enabled ONLY when the parent carries a global timeout.
+class ScopedSliceBudget final : public TimeoutHandler {
 public:
-    ScopedSliceTimeout(const TimeoutHandler* parent, int64_t slice_ms) : parent_(parent) {
-        int64_t eff_ms = slice_ms;
+    ScopedSliceBudget(const TimeoutHandler* parent, int64_t wall_cap_ms, uint64_t slice_rlimit)
+        : parent_(parent), rlimit_(slice_rlimit) {
         if (parent_ && parent_->has_timeout()) {
             int64_t rem = parent_->remaining_ms();
-            eff_ms = (eff_ms > 0) ? std::min(eff_ms, rem) : rem;
+            int64_t eff_ms = (wall_cap_ms > 0) ? std::min(wall_cap_ms, rem) : rem;
+            if (eff_ms > 0) set_timeout_ms(eff_ms);
         }
-        if (eff_ms > 0) set_timeout_ms(eff_ms);
     }
 
     bool is_cancelled() const noexcept override {
         return TimeoutHandler::is_cancelled() || (parent_ && parent_->is_cancelled());
     }
 
+    bool is_slice_rlimit_out() const noexcept {
+        return rlimit_ > 0 && used_.load(std::memory_order_relaxed) >= rlimit_;
+    }
+
+    bool is_wall_timed_out() const noexcept {
+        return TimeoutHandler::is_termination_requested();
+    }
+
     bool is_termination_requested() const override {
+        if (is_slice_rlimit_out()) return true;
         return TimeoutHandler::is_termination_requested() ||
                (parent_ && parent_->is_termination_requested());
     }
 
+    bool has_resource_limit() const noexcept override {
+        return rlimit_ > 0 || (parent_ && parent_->has_resource_limit());
+    }
+
+    uint64_t remaining_resource() const noexcept override {
+        uint64_t rem = UINT64_MAX;
+        if (rlimit_ > 0) {
+            uint64_t u = used_.load(std::memory_order_relaxed);
+            rem = (u >= rlimit_) ? 0ULL : (rlimit_ - u);
+        }
+        if (parent_ && parent_->has_resource_limit()) {
+            rem = std::min(rem, parent_->remaining_resource());
+        }
+        return (rem == UINT64_MAX) ? 0ULL : rem;
+    }
+
+    void charge_resource(uint64_t amount) const noexcept override {
+        used_.fetch_add(amount, std::memory_order_relaxed);
+        if (parent_) parent_->charge_resource(amount);
+    }
+
+    uint64_t resource_used() const noexcept {
+        return used_.load(std::memory_order_relaxed);
+    }
+
 private:
     const TimeoutHandler* parent_ = nullptr;
+    uint64_t rlimit_ = 0;
+    mutable std::atomic<uint64_t> used_{0};
 };
 
 struct ProblemProfile {
@@ -307,20 +365,13 @@ ProblemProfile analyze_problem_profile(const ChcProblem& prob) {
     return pf;
 }
 
-int64_t compute_bounded_slice_ms(const TimeoutHandler* parent,
-                                 int pct_of_rem,
-                                 int64_t min_ms,
-                                 int64_t max_ms,
-                                 int64_t unbounded_ms) {
-    if (parent && parent->has_timeout()) {
-        int64_t rem = parent->remaining_ms();
-        if (rem <= 30) return rem;
-        int64_t ms = (rem * pct_of_rem) / 100;
-        int64_t hi = (max_ms > 0) ? std::min(max_ms, rem) : rem;
-        int64_t lo = std::min(min_ms, hi);
-        return std::clamp(ms, lo, hi);
-    }
-    return unbounded_ms;
+// Proportional wall-clock safety cap, active ONLY when a global timeout is set.
+// Returns 0 when unbounded so portfolio slicing is 100% deterministic (rlimit + step limits).
+int64_t compute_proportional_wall_cap_ms(const TimeoutHandler* parent, int pct_of_rem) {
+    if (!parent || !parent->has_timeout()) return 0;
+    int64_t rem = parent->remaining_ms();
+    if (rem <= 20) return rem;
+    return std::max<int64_t>(20, (rem * pct_of_rem) / 100);
 }
 
 void merge_term_hints(
@@ -357,9 +408,9 @@ void harvest_spacer_frames(
             auto& out = dst[r];
             std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen(out.begin(), out.end());
             for (Term* l : rf[lv]) {
-                if (out.size() >= 24u) break;
+                if (out.size() >= 16u) break;
                 if (!l || l == th.true_term() || l == th.false_term() ||
-                    term_has_leaked_aux_symbol(l) || dag_size(l) > 48) {
+                    term_has_leaked_aux_symbol(l) || dag_size(l) > 32) {
                     continue;
                 }
                 if (seen.insert(l).second) out.push_back(l);
@@ -397,12 +448,14 @@ bool is_inapplicable_reason(std::string_view r) noexcept {
 
 std::string classify_stage_outcome(LBool status,
                                    std::string_view reason,
-                                   bool timed_out,
+                                   bool wall_timed_out,
+                                   bool rlimit_out = false,
                                    bool inapplicable = false) {
     if (status == LBool::SAT) return "sat";
     if (status == LBool::UNSAT) return "unsat";
     if (inapplicable) return "inapplicable";
-    if (timed_out || reason == "timeout" || reason == "cancelled" || reason == "resource-out") {
+    if (rlimit_out || reason == "resource-out") return "rlimit";
+    if (wall_timed_out || reason == "timeout" || reason == "cancelled") {
         return "timeout";
     }
     if (is_inapplicable_reason(reason)) return "inapplicable";
@@ -422,7 +475,10 @@ std::string format_stage_trace_log(LBool status, const ChcStats& st) {
         if (i > 0) oss << ", ";
         const auto& tr = st.stage_trace[i];
         oss << "r" << tr.round << ":" << tr.engine
-            << "(slice=" << tr.slice_ms << "ms,elapsed=" << tr.elapsed_ms << "ms)=" << tr.outcome;
+            << "(rlimit=" << tr.slice_rlimit
+            << ",used=" << tr.resource_used
+            << ",cap=" << tr.slice_ms << "ms"
+            << ",elapsed=" << tr.elapsed_ms << "ms)=" << tr.outcome;
     }
     oss << "]";
     return oss.str();
@@ -440,40 +496,44 @@ ChcRoundBudget compute_escalation_round_budget(uint32_t round,
     const uint32_t engs = std::max<uint32_t>(engines_left, 1u);
     rb.round = r;
 
-    // Geometric base slice duration:
-    //   r=2 -> 2s, r=3 -> 6s, r=4 -> 18s, r=5 -> 54s, r=6 -> 162s (capped at 600s)
-    int64_t geo_ms = 2000;
+    // Deterministic geometric resource budget per engine slice (3x per round, capped at 100M):
+    //   r=2 -> 300k, r=3 -> 900k, r=4 -> 2.7M, r=5 -> 8.1M, r=6 -> 24.3M
+    constexpr uint64_t kMaxSliceRlimit = 100000000ULL;
+    uint64_t geo_rlimit = 300000ULL;
     for (uint32_t step = 2; step < r; ++step) {
-        if (geo_ms >= 600000) {
-            geo_ms = 600000;
+        if (geo_rlimit >= kMaxSliceRlimit / 3ULL) {
+            geo_rlimit = kMaxSliceRlimit;
             break;
         }
-        geo_ms = std::min<int64_t>(geo_ms * 3, 600000);
+        geo_rlimit *= 3ULL;
     }
+    rb.base_slice_rlimit = geo_rlimit;
+    rb.symex_slice_rlimit = std::min<uint64_t>(std::max<uint64_t>(30000ULL, geo_rlimit / 3ULL),
+                                               3000000ULL);
 
-    if (remaining_ms < 0) {
-        rb.base_slice_ms = geo_ms;
-    } else if (remaining_ms <= 0) {
+    // Optional proportional wall-clock safety cap:
+    //   - remaining_ms < 0  => NO global timeout => 0ms (pure deterministic rlimit + step slicing)
+    //   - remaining_ms >= 0 => scale-invariant geometric round weight (2^rounds_left - 1),
+    //                          divided evenly across remaining engines in the round.
+    if (remaining_ms <= 0) {
         rb.base_slice_ms = 0;
-    } else {
-        const int64_t fair_share = remaining_ms / static_cast<int64_t>(engs);
-        const int64_t floor_ms = std::min<int64_t>(120, remaining_ms);
-        if (r >= eff_max) {
-            rb.base_slice_ms = (engs == 1u) ? remaining_ms : std::min(remaining_ms, std::max(fair_share, floor_ms));
-        } else {
-            const int64_t target = std::min(geo_ms, fair_share);
-            rb.base_slice_ms = std::min(remaining_ms, std::max(target, floor_ms));
-        }
-    }
-
-    // Symex receives an escalating but bounded fraction so invariant engines retain priority.
-    if (rb.base_slice_ms <= 0) {
         rb.symex_slice_ms = 0;
     } else {
-        const int64_t sym_cap = std::min<int64_t>(1000 + static_cast<int64_t>(r - 2) * 2000, 10000);
-        const int64_t sym_share = std::max<int64_t>(std::min<int64_t>(rb.base_slice_ms, 150),
-                                                    rb.base_slice_ms / 3);
-        rb.symex_slice_ms = std::min(rb.base_slice_ms, std::min(sym_share, sym_cap));
+        const uint32_t rounds_left = eff_max - r + 1u;
+        const uint32_t w_exp = std::min<uint32_t>(rounds_left, 20u);
+        const int64_t weight_sum = (int64_t{1} << w_exp) - 1;
+        const int64_t round_share =
+            (rounds_left <= 1u) ? remaining_ms : std::max<int64_t>(1, remaining_ms / weight_sum);
+        const int64_t fair_share = round_share / static_cast<int64_t>(engs);
+        const int64_t floor_ms = std::min<int64_t>(50, remaining_ms);
+        if (rounds_left <= 1u && engs == 1u) {
+            rb.base_slice_ms = remaining_ms;
+        } else {
+            rb.base_slice_ms = std::clamp(fair_share, floor_ms, remaining_ms);
+        }
+        rb.symex_slice_ms = std::min(
+            rb.base_slice_ms,
+            std::max<int64_t>(std::min<int64_t>(rb.base_slice_ms, 50), rb.base_slice_ms / 3));
     }
 
     const uint32_t shift = std::min<uint32_t>(r - 2u, 6u);
@@ -519,6 +579,7 @@ ChcParams ChcParams::from_option_map(const OptionMap& opts) {
     p.accel = opts.chc_accel();
     p.bv_encoding = opts.chc_bv_encoding();
     p.verify_solution = opts.chc_verify_solution();
+    p.produce_proofs = opts.produce_proofs() || opts.effective_proof_mode() != ProofMode::NONE;
     p.max_iterations = static_cast<uint32_t>(opts.chc_max_iterations());
     p.symex_max_depth = static_cast<uint32_t>(opts.chc_symex_max_depth());
     p.symex_timeout_ms = opts.chc_symex_timeout_ms();
@@ -530,6 +591,7 @@ ChcParams ChcParams::from_option_map(const OptionMap& opts) {
     p.enable_tpa = opts.chc_tpa();
     p.enable_kind = opts.chc_kind();
     p.enable_ice = opts.chc_ice();
+    p.share_hints = opts.chc_share_hints();
     p.portfolio_max_rounds = static_cast<uint32_t>(opts.chc_portfolio_max_rounds());
     p.timeout_ms = opts.timeout_ms();
     p.resource_limit = opts.resource_limit();
@@ -576,13 +638,16 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
     auto& shared_spacer_lemmas = opts.shared_spacer_inout ? *opts.shared_spacer_inout : local_spacer_lemmas;
 
     auto ensure_karr_analyzed = [&]() {
-        if (karr_computed || terminated()) return;
+        if (karr_computed || terminated() || !params_.share_hints) return;
         if (params_.engine != "symex" && params_.engine != "kind" && params_.engine != "tpa" &&
             params_.engine != "bit-ic3" && params_.engine != "quic3" &&
             (prob.has_ints() || prob.has_reals()) && !prob.has_bv() &&
             prob.rels.size() <= 256) {
-            ScopedSliceTimeout karr_tmo(timeout, 150);
-            karr_invs = KarrAffineAnalyzer::analyze(prob, &karr_tmo);
+            // Only apply a proportional wall-clock safety cap when a global timeout is set;
+            // otherwise Karr runs deterministically under its built-in step bound.
+            const int64_t karr_cap_ms = compute_proportional_wall_cap_ms(timeout, 10);
+            ScopedSliceBudget karr_budget(timeout, karr_cap_ms, 0);
+            karr_invs = KarrAffineAnalyzer::analyze(prob, &karr_budget);
             karr_computed = true;
             auto karr_exported = KarrAffineAnalyzer::export_invariants(
                 prob, karr_invs, /*include_unreachable_false=*/true);
@@ -595,8 +660,8 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
         ensure_karr_analyzed();
     }
 
-    auto compute_slice_ms = [&](int pct_of_rem, int64_t min_ms, int64_t max_ms, int64_t unbounded_ms) -> int64_t {
-        return compute_bounded_slice_ms(timeout, pct_of_rem, min_ms, max_ms, unbounded_ms);
+    auto wall_cap_ms = [&](int pct_of_rem) -> int64_t {
+        return compute_proportional_wall_cap_ms(timeout, pct_of_rem);
     };
 
     bool kind_inapplicable = false;
@@ -604,25 +669,36 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
     bool bit_ic3_inapplicable = false;
     bool ice_inapplicable = false;
 
-    auto run_symex = [&](uint32_t depth, uint32_t max_states, int64_t ms, bool dfs, uint32_t round) -> bool {
+    // Persistent, resumable engine sessions across Round 1 and Rounds 2..N
+    std::unique_ptr<ChcSpacerSession> spacer_sess;
+    std::unique_ptr<ChcKindSession> kind_sess;
+    std::unique_ptr<ChcTpaSession> tpa_sess;
+    std::unique_ptr<ChcIceSession> ice_sess;
+    uint32_t spacer_prev_lemmas = 0;
+    uint32_t tpa_prev_refs = 0;
+    uint32_t ice_prev_iters = 0;
+
+    auto run_symex = [&](uint32_t depth, uint32_t max_states, int64_t cap_ms,
+                         uint64_t slice_rlimit, bool dfs, uint32_t round) -> bool {
         if (terminated()) return false;
         const auto t_start = Clock::now();
-        ScopedSliceTimeout slice(timeout, ms);
-        const TimeoutHandler* eff = (ms > 0) ? static_cast<const TimeoutHandler*>(&slice) : timeout;
+        ScopedSliceBudget slice(timeout, cap_ms, slice_rlimit);
         SymexConfig sc;
         sc.max_depth = depth;
         sc.max_states = max_states;
-        sc.timeout_ms = ms;
+        sc.max_states_per_rel = (max_states == 0u) ? 0u : std::max<uint32_t>(128u, max_states / 2u);
+        sc.timeout_ms = 0; // Governed by ScopedSliceBudget (rlimit + optional global wall cap)
         sc.use_dfs = dfs;
         sc.use_loop_acceleration = params_.accel;
         sc.sat_solver = params_.sat_solver;
-        SymexResult sr = ChcSymex::solve(prob, sc, eff);
+        SymexResult sr = ChcSymex::solve(prob, sc, &slice);
         out.stats.symex_states += sr.states_explored;
         out.stats.accel_clauses = std::max<uint64_t>(out.stats.accel_clauses, sr.accel_clauses_added);
-        const bool timed_out = (ms > 0 && slice.is_termination_requested()) || terminated();
+        const bool wall_tmo = slice.is_wall_timed_out() || terminated();
+        const bool rlim_out = slice.is_slice_rlimit_out();
         trace.push_back(ChcStageTrace{
-            "symex", round, ms, elapsed_ms_since(t_start),
-            classify_stage_outcome(sr.status, "", timed_out)});
+            "symex", round, cap_ms, slice_rlimit, slice.resource_used(), elapsed_ms_since(t_start),
+            classify_stage_outcome(sr.status, "", wall_tmo, rlim_out)});
         if (sr.status == LBool::UNSAT) {
             out.status = LBool::UNSAT;
             out.cex = std::move(sr.cex);
@@ -638,27 +714,30 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
         return false;
     };
 
-    auto run_cegar = [&](bool use_tmpl, uint32_t max_iters, int64_t slice_ms, uint32_t round) -> bool {
+    auto run_cegar = [&](bool use_tmpl, uint32_t max_iters, int64_t cap_ms,
+                         uint64_t slice_rlimit, uint32_t round,
+                         uint32_t max_abs_states = 4096u) -> bool {
         if (terminated()) return false;
         const auto t_start = Clock::now();
-        ScopedSliceTimeout slice(timeout, slice_ms);
-        const TimeoutHandler* eff = (slice_ms > 0) ? static_cast<const TimeoutHandler*>(&slice) : timeout;
+        ScopedSliceBudget slice(timeout, cap_ms, slice_rlimit);
         CegarConfig cc;
         cc.use_template_interp = use_tmpl;
         cc.use_interval_mining = true;
         cc.use_loop_acceleration = params_.accel;
         cc.max_iterations = max_iters;
+        cc.max_abstract_states = max_abs_states;
         cc.sat_solver = params_.sat_solver;
-        cc.initial_preds = shared_cegar_preds;
-        cc.precomputed_karr = karr_computed ? &karr_invs : nullptr;
-        CegarResult cr = ChcCegar::solve(prob, cc, eff);
+        cc.initial_preds = params_.share_hints ? shared_cegar_preds : seed_preds;
+        cc.precomputed_karr = (params_.share_hints && karr_computed) ? &karr_invs : nullptr;
+        CegarResult cr = ChcCegar::solve(prob, cc, &slice);
         out.stats.cegar_refinements += cr.refinements;
         out.stats.cegar_preds = std::max<uint64_t>(out.stats.cegar_preds, cr.total_preds);
         out.stats.accel_clauses = std::max<uint64_t>(out.stats.accel_clauses, cr.accel_clauses_added);
-        const bool timed_out = (slice_ms > 0 && slice.is_termination_requested()) || terminated();
+        const bool wall_tmo = slice.is_wall_timed_out() || terminated();
+        const bool rlim_out = slice.is_slice_rlimit_out();
         trace.push_back(ChcStageTrace{
-            "cegar", round, slice_ms, elapsed_ms_since(t_start),
-            classify_stage_outcome(cr.status, cr.reason_unknown, timed_out)});
+            "cegar", round, cap_ms, slice_rlimit, slice.resource_used(), elapsed_ms_since(t_start),
+            classify_stage_outcome(cr.status, cr.reason_unknown, wall_tmo, rlim_out)});
         if (cr.status == LBool::SAT) {
             out.status = LBool::SAT;
             out.solution = std::move(cr.solution);
@@ -671,52 +750,65 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
             out.stats.winning_engine = "cegar";
             return true;
         }
-        // Keep CEGAR predicate hints separate from clean Karr/cover Spacer lemmas so noisy
-        // CEGAR predicates (especially on ADT/Array or high-arity LRA) never poison Spacer's
-        // clean trajectory on Round 1 or Round 3+.
-        if (!cr.discovered_preds.empty()) {
+        // Keep CEGAR predicate hints separate from clean Karr/cover Spacer lemmas; live Spacer
+        // sessions only accept hints proven globally 1-inductive (INF_LEVEL).
+        if (params_.share_hints && !cr.discovered_preds.empty()) {
             if (!prob.has_datatypes() && !prob.has_arrays() && !prob.has_bv()) {
                 merge_term_hints(cegar_spacer_hints, cr.discovered_preds, 8u, 14u,
                                  /*allow_false=*/false, th_);
             }
-            merge_term_hints(shared_cegar_preds, cr.discovered_preds, 32u, 32u,
+            merge_term_hints(shared_cegar_preds, cr.discovered_preds, 24u, 24u,
                              /*allow_false=*/false, th_);
         }
         if (!cr.reason_unknown.empty()) out.reason_unknown = cr.reason_unknown;
         return false;
     };
 
-    auto run_spacer = [&](uint32_t max_lvl, uint32_t max_pobs, int64_t slice_ms, uint32_t round) -> bool {
+    auto run_spacer = [&](uint32_t max_lvl, uint32_t max_pobs, int64_t cap_ms,
+                          uint64_t slice_rlimit, uint32_t round) -> bool {
         if (terminated()) return false;
         const auto t_start = Clock::now();
-        ScopedSliceTimeout slice(timeout, slice_ms);
-        const TimeoutHandler* eff = (slice_ms > 0) ? static_cast<const TimeoutHandler*>(&slice) : timeout;
-        SpacerConfig sc;
-        sc.max_level = max_lvl;
-        sc.max_pobs = max_pobs;
-        sc.use_mbp = true;
-        sc.use_interp_gen = true;
-        sc.use_global_guidance = params_.use_global_guidance;
-        sc.use_karr_invariants = !karr_computed;
-        sc.sat_solver = params_.sat_solver;
-        // Pass verified Karr invariants & user covers; only try compact CEGAR hints on Round 2
-        // (never poisoning Round 1 or Round 3+ clean Spacer runs!).
-        sc.initial_lemmas = shared_spacer_lemmas;
-        if (round == 2u && !cegar_spacer_hints.empty() && !prob.has_datatypes() && !prob.has_arrays()) {
-            merge_term_hints(sc.initial_lemmas, cegar_spacer_hints, 12u, 14u,
-                             /*allow_false=*/false, th_);
+        ScopedSliceBudget slice(timeout, cap_ms, slice_rlimit);
+        if (!spacer_sess) {
+            SpacerConfig sc;
+            sc.max_level = max_lvl;
+            sc.max_pobs = max_pobs;
+            sc.use_mbp = true;
+            sc.use_interp_gen = true;
+            sc.use_global_guidance = params_.use_global_guidance;
+            sc.use_karr_invariants = !(params_.share_hints && karr_computed);
+            sc.sat_solver = params_.sat_solver;
+            sc.initial_lemmas = params_.share_hints ? shared_spacer_lemmas : spacer_covers;
+            spacer_sess = std::make_unique<ChcSpacerSession>(prob, sc);
+        } else if (params_.share_hints && !shared_spacer_lemmas.empty()) {
+            // Only inject proven globally 1-inductive (INF_LEVEL) hints into a live session.
+            spacer_sess->add_hints(shared_spacer_lemmas, &slice, /*inductive_only=*/true);
         }
-        SpacerResult sr = ChcSpacer::solve(prob, sc, eff);
-        out.stats.spacer_lemmas += sr.lemmas_learned;
+        // Only try compact CEGAR hints on Round 2, strictly filtered to globally 1-inductive lemmas.
+        if (params_.share_hints && round == 2u && !cegar_spacer_hints.empty() &&
+            !prob.has_datatypes() && !prob.has_arrays()) {
+            std::unordered_map<uint32_t, std::vector<Term*>> compact_hints;
+            merge_term_hints(compact_hints, cegar_spacer_hints, 8u, 14u,
+                             /*allow_false=*/false, th_);
+            spacer_sess->add_hints(compact_hints, &slice, /*inductive_only=*/true);
+        }
+        SpacerResult sr = spacer_sess->run(max_lvl, max_pobs, &slice);
+        if (sr.lemmas_learned > spacer_prev_lemmas) {
+            out.stats.spacer_lemmas += (sr.lemmas_learned - spacer_prev_lemmas);
+            spacer_prev_lemmas = sr.lemmas_learned;
+        }
         out.stats.spacer_max_level = std::max<uint64_t>(out.stats.spacer_max_level, sr.max_level_reached);
         if (!sr.frames.empty()) {
-            harvest_spacer_frames(sr.frames, shared_cegar_preds, th_);
+            if (params_.share_hints) {
+                harvest_spacer_frames(sr.frames, shared_cegar_preds, th_);
+            }
             out.spacer_frames = std::move(sr.frames);
         }
-        const bool timed_out = (slice_ms > 0 && slice.is_termination_requested()) || terminated();
+        const bool wall_tmo = slice.is_wall_timed_out() || terminated();
+        const bool rlim_out = slice.is_slice_rlimit_out();
         trace.push_back(ChcStageTrace{
-            "spacer", round, slice_ms, elapsed_ms_since(t_start),
-            classify_stage_outcome(sr.status, sr.reason_unknown, timed_out)});
+            "spacer", round, cap_ms, slice_rlimit, slice.resource_used(), elapsed_ms_since(t_start),
+            classify_stage_outcome(sr.status, sr.reason_unknown, wall_tmo, rlim_out)});
         if (sr.status == LBool::SAT) {
             out.status = LBool::SAT;
             out.solution = std::move(sr.solution);
@@ -733,27 +825,32 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
         return false;
     };
 
-    auto run_kind = [&](uint32_t max_k, int64_t slice_ms, uint32_t round) -> bool {
+    auto run_kind = [&](uint32_t max_k, int64_t cap_ms, uint64_t slice_rlimit, uint32_t round) -> bool {
         if (terminated()) return false;
         const auto t_start = Clock::now();
-        ScopedSliceTimeout slice(timeout, slice_ms);
-        const TimeoutHandler* eff = (slice_ms > 0) ? static_cast<const TimeoutHandler*>(&slice) : timeout;
-        KindConfig kc;
-        kc.max_k = max_k;
-        kc.use_karr_invariants = true;
-        kc.use_interval_bounds = true;
-        kc.use_inductive_strengthening = true;
-        kc.use_cti_strengthening = true;
-        kc.use_mbp_synthesis = true;
-        kc.inline_chains = true;
-        kc.verify_solution = params_.verify_solution;
-        kc.sat_solver = params_.sat_solver;
-        KindResult kr = ChcKind::solve(prob, kc, eff);
+        ScopedSliceBudget slice(timeout, cap_ms, slice_rlimit);
+        if (!kind_sess) {
+            KindConfig kc;
+            kc.max_k = max_k;
+            kc.use_karr_invariants = true;
+            kc.use_interval_bounds = true;
+            kc.use_inductive_strengthening = true;
+            kc.use_cti_strengthening = true;
+            kc.use_mbp_synthesis = true;
+            kc.inline_chains = true;
+            kc.verify_solution = params_.verify_solution;
+            kc.sat_solver = params_.sat_solver;
+            kind_sess = std::make_unique<ChcKindSession>(prob, kc);
+        }
+        KindResult kr = kind_sess->run(max_k, &slice);
         out.stats.kind_k_reached = std::max<uint64_t>(out.stats.kind_k_reached, kr.k_reached);
-        const bool timed_out = (slice_ms > 0 && slice.is_termination_requested()) || terminated();
-        std::string outcome = classify_stage_outcome(kr.status, kr.reason_unknown, timed_out);
+        const bool wall_tmo = slice.is_wall_timed_out() || terminated();
+        const bool rlim_out = slice.is_slice_rlimit_out();
+        std::string outcome = classify_stage_outcome(kr.status, kr.reason_unknown, wall_tmo, rlim_out);
         if (outcome == "inapplicable") kind_inapplicable = true;
-        trace.push_back(ChcStageTrace{"kind", round, slice_ms, elapsed_ms_since(t_start), std::move(outcome)});
+        trace.push_back(ChcStageTrace{
+            "kind", round, cap_ms, slice_rlimit, slice.resource_used(),
+            elapsed_ms_since(t_start), std::move(outcome)});
         if (kr.status == LBool::SAT) {
             out.status = LBool::SAT;
             out.solution = std::move(kr.solution);
@@ -770,25 +867,34 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
         return false;
     };
 
-    auto run_tpa = [&](uint32_t max_lvl, uint32_t max_refs, int64_t slice_ms, uint32_t round) -> bool {
+    auto run_tpa = [&](uint32_t max_lvl, uint32_t max_refs, int64_t cap_ms,
+                       uint64_t slice_rlimit, uint32_t round) -> bool {
         if (terminated()) return false;
         const auto t_start = Clock::now();
-        ScopedSliceTimeout slice(timeout, slice_ms);
-        const TimeoutHandler* eff = (slice_ms > 0) ? static_cast<const TimeoutHandler*>(&slice) : timeout;
-        TpaConfig tc;
-        tc.max_level = max_lvl;
-        tc.max_refinements = max_refs;
-        tc.inline_chains = true;
-        tc.use_karr_invariants = true;
-        tc.use_mbp = true;
-        tc.verify_solution = params_.verify_solution;
-        tc.sat_solver = params_.sat_solver;
-        TpaResult tr = ChcTpa::solve(prob, tc, eff);
-        out.stats.tpa_refinements += tr.refinements;
-        const bool timed_out = (slice_ms > 0 && slice.is_termination_requested()) || terminated();
-        std::string outcome = classify_stage_outcome(tr.status, tr.reason_unknown, timed_out);
+        ScopedSliceBudget slice(timeout, cap_ms, slice_rlimit);
+        if (!tpa_sess) {
+            TpaConfig tc;
+            tc.max_level = max_lvl;
+            tc.max_refinements = max_refs;
+            tc.inline_chains = true;
+            tc.use_karr_invariants = true;
+            tc.use_mbp = true;
+            tc.verify_solution = params_.verify_solution;
+            tc.sat_solver = params_.sat_solver;
+            tpa_sess = std::make_unique<ChcTpaSession>(prob, tc);
+        }
+        TpaResult tr = tpa_sess->run(max_lvl, max_refs, &slice);
+        if (tr.refinements > tpa_prev_refs) {
+            out.stats.tpa_refinements += (tr.refinements - tpa_prev_refs);
+            tpa_prev_refs = tr.refinements;
+        }
+        const bool wall_tmo = slice.is_wall_timed_out() || terminated();
+        const bool rlim_out = slice.is_slice_rlimit_out();
+        std::string outcome = classify_stage_outcome(tr.status, tr.reason_unknown, wall_tmo, rlim_out);
         if (outcome == "inapplicable") tpa_inapplicable = true;
-        trace.push_back(ChcStageTrace{"tpa", round, slice_ms, elapsed_ms_since(t_start), std::move(outcome)});
+        trace.push_back(ChcStageTrace{
+            "tpa", round, cap_ms, slice_rlimit, slice.resource_used(),
+            elapsed_ms_since(t_start), std::move(outcome)});
         if (tr.status == LBool::SAT) {
             out.status = LBool::SAT;
             out.solution = std::move(tr.solution);
@@ -805,7 +911,8 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
         return false;
     };
 
-    auto run_bit_ic3 = [&](uint32_t max_lvl, uint32_t max_pobs, int64_t slice_ms, uint32_t round) -> bool {
+    auto run_bit_ic3 = [&](uint32_t max_lvl, uint32_t max_pobs, int64_t cap_ms,
+                           uint64_t slice_rlimit, uint32_t round) -> bool {
         if (terminated()) return false;
         const auto t_start = Clock::now();
         BitIc3Config bc;
@@ -816,17 +923,20 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
         std::string inapp;
         if (!ChcBitIc3::is_applicable(prob, bc, &inapp)) {
             bit_ic3_inapplicable = true;
-            trace.push_back(ChcStageTrace{"bit-ic3", round, slice_ms, elapsed_ms_since(t_start), "inapplicable"});
+            trace.push_back(ChcStageTrace{
+                "bit-ic3", round, cap_ms, slice_rlimit, 0, elapsed_ms_since(t_start), "inapplicable"});
             return false;
         }
-        ScopedSliceTimeout slice(timeout, slice_ms);
-        const TimeoutHandler* eff = (slice_ms > 0) ? static_cast<const TimeoutHandler*>(&slice) : timeout;
-        BitIc3Result br = ChcBitIc3::solve(prob, bc, eff);
+        ScopedSliceBudget slice(timeout, cap_ms, slice_rlimit);
+        BitIc3Result br = ChcBitIc3::solve(prob, bc, &slice);
         out.stats.bit_ic3_lemmas += br.lemmas_learned;
-        const bool timed_out = (slice_ms > 0 && slice.is_termination_requested()) || terminated();
-        std::string outcome = classify_stage_outcome(br.status, br.reason_unknown, timed_out);
+        const bool wall_tmo = slice.is_wall_timed_out() || terminated();
+        const bool rlim_out = slice.is_slice_rlimit_out();
+        std::string outcome = classify_stage_outcome(br.status, br.reason_unknown, wall_tmo, rlim_out);
         if (outcome == "inapplicable") bit_ic3_inapplicable = true;
-        trace.push_back(ChcStageTrace{"bit-ic3", round, slice_ms, elapsed_ms_since(t_start), std::move(outcome)});
+        trace.push_back(ChcStageTrace{
+            "bit-ic3", round, cap_ms, slice_rlimit, slice.resource_used(),
+            elapsed_ms_since(t_start), std::move(outcome)});
         if (br.status == LBool::SAT) {
             out.status = LBool::SAT;
             out.solution = std::move(br.solution);
@@ -843,35 +953,51 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
         return false;
     };
 
-    auto run_ice = [&](uint32_t max_iters, uint32_t max_samples, int64_t slice_ms, uint32_t round) -> bool {
+    auto run_ice = [&](uint32_t max_iters, uint32_t max_samples, int64_t cap_ms,
+                       uint64_t slice_rlimit, uint32_t round) -> bool {
         if (terminated()) return false;
         const auto t_start = Clock::now();
         std::string inapp;
         if (!ChcIce::is_applicable(prob, &inapp)) {
             ice_inapplicable = true;
-            trace.push_back(ChcStageTrace{"ice", round, slice_ms, elapsed_ms_since(t_start), "inapplicable"});
+            trace.push_back(ChcStageTrace{
+                "ice", round, cap_ms, slice_rlimit, 0, elapsed_ms_since(t_start), "inapplicable"});
             if (out.reason_unknown.empty() && !inapp.empty()) out.reason_unknown = inapp;
             return false;
         }
-        ScopedSliceTimeout slice(timeout, slice_ms);
-        const TimeoutHandler* eff = (slice_ms > 0) ? static_cast<const TimeoutHandler*>(&slice) : timeout;
-        IceConfig ic;
-        ic.max_iterations = max_iters;
-        ic.max_samples = max_samples;
-        ic.use_karr_invariants = !karr_computed;
-        ic.precomputed_karr = karr_computed ? &karr_invs : nullptr;
-        ic.verify_solution = params_.verify_solution;
-        ic.sat_solver = params_.sat_solver;
-        ic.initial_quals = shared_cegar_preds;
-        merge_term_hints(ic.initial_quals, shared_spacer_lemmas, 32u, 48u, /*allow_false=*/false, th_);
-        IceResult ir = ChcIce::solve(prob, ic, eff);
-        out.stats.ice_iterations += ir.iterations;
+        ScopedSliceBudget slice(timeout, cap_ms, slice_rlimit);
+        if (!ice_sess) {
+            IceConfig ic;
+            ic.max_iterations = max_iters;
+            ic.max_samples = max_samples;
+            ic.use_karr_invariants = !(params_.share_hints && karr_computed);
+            ic.precomputed_karr = (params_.share_hints && karr_computed) ? &karr_invs : nullptr;
+            ic.verify_solution = params_.verify_solution;
+            ic.sat_solver = params_.sat_solver;
+            ic.initial_quals = params_.share_hints ? shared_cegar_preds : seed_preds;
+            if (params_.share_hints) {
+                merge_term_hints(ic.initial_quals, shared_spacer_lemmas, 24u, 32u,
+                                 /*allow_false=*/false, th_);
+            }
+            ice_sess = std::make_unique<ChcIceSession>(prob, ic);
+        } else if (params_.share_hints) {
+            ice_sess->add_qualifiers(shared_cegar_preds);
+            ice_sess->add_qualifiers(shared_spacer_lemmas);
+        }
+        IceResult ir = ice_sess->run(max_iters, max_samples, &slice);
+        if (ir.iterations > ice_prev_iters) {
+            out.stats.ice_iterations += (ir.iterations - ice_prev_iters);
+            ice_prev_iters = ir.iterations;
+        }
         out.stats.ice_samples = std::max<uint64_t>(out.stats.ice_samples,
                                                    static_cast<uint64_t>(ir.pos_samples) + ir.neg_samples);
-        const bool timed_out = (slice_ms > 0 && slice.is_termination_requested()) || terminated();
-        std::string outcome = classify_stage_outcome(ir.status, ir.reason_unknown, timed_out);
+        const bool wall_tmo = slice.is_wall_timed_out() || terminated();
+        const bool rlim_out = slice.is_slice_rlimit_out();
+        std::string outcome = classify_stage_outcome(ir.status, ir.reason_unknown, wall_tmo, rlim_out);
         if (outcome == "inapplicable") ice_inapplicable = true;
-        trace.push_back(ChcStageTrace{"ice", round, slice_ms, elapsed_ms_since(t_start), std::move(outcome)});
+        trace.push_back(ChcStageTrace{
+            "ice", round, cap_ms, slice_rlimit, slice.resource_used(),
+            elapsed_ms_since(t_start), std::move(outcome)});
         if (ir.status == LBool::SAT) {
             out.status = LBool::SAT;
             out.solution = std::move(ir.solution);
@@ -884,19 +1010,20 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
             out.stats.winning_engine = "ice";
             return true;
         }
-        if (!ir.discovered_quals.empty()) {
-            merge_term_hints(shared_cegar_preds, ir.discovered_quals, 32u, 32u,
+        if (params_.share_hints && !ir.discovered_quals.empty()) {
+            merge_term_hints(shared_cegar_preds, ir.discovered_quals, 16u, 24u,
                              /*allow_false=*/false, th_);
         }
         if (!ir.reason_unknown.empty()) out.reason_unknown = ir.reason_unknown;
         return false;
     };
 
-    // Single-engine explicit modes (strictly single-engine: never switch engines)
+    // Single-engine explicit modes (strictly single-engine: never switch engines,
+    // and uncap internal step/POB/sample limits unless explicitly bounded by user params)
     if (params_.engine == "symex") {
-        uint32_t d = params_.symex_max_depth > 0 ? params_.symex_max_depth : 64u;
-        int64_t ms = params_.timeout_ms > 0 ? params_.timeout_ms : 0;
-        if (!run_symex(d, 4096u, ms, false, 1u)) {
+        const uint32_t d =
+            params_.symex_max_depth > 0 ? params_.symex_max_depth : params_.max_iterations;
+        if (!run_symex(d, /*max_states=*/0u, 0, 0, false, 1u)) {
             out.status = LBool::UNKNOWN;
             if (terminated()) set_term_reason();
             else if (out.reason_unknown.empty()) out.reason_unknown = "symex-depth-limit";
@@ -905,7 +1032,8 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
     }
 
     if (params_.engine == "cegar") {
-        if (!run_cegar(params_.template_interp, params_.max_iterations, 0, 1u)) {
+        if (!run_cegar(params_.template_interp, params_.max_iterations, 0, 0, 1u,
+                       /*max_abs_states=*/0u)) {
             out.status = LBool::UNKNOWN;
             if (terminated()) set_term_reason();
         }
@@ -913,9 +1041,8 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
     }
 
     if (params_.engine == "spacer") {
-        uint32_t ml = params_.max_iterations > 0 ? params_.max_iterations : 96u;
-        uint32_t mp = (profile.num_rels >= 12 || profile.max_arity >= 12) ? 20000u : 12000u;
-        if (!run_spacer(ml, mp, 0, 1u)) {
+        const uint32_t ml = params_.max_iterations > 0 ? params_.max_iterations : 1000000u;
+        if (!run_spacer(ml, /*max_pobs=*/0u, 0, 0, 1u)) {
             out.status = LBool::UNKNOWN;
             if (terminated()) set_term_reason();
         }
@@ -923,8 +1050,8 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
     }
 
     if (params_.engine == "kind") {
-        uint32_t mk = params_.max_iterations > 0 ? params_.max_iterations : 64u;
-        if (!run_kind(mk, 0, 1u)) {
+        const uint32_t mk = params_.max_iterations > 0 ? params_.max_iterations : 1000000u;
+        if (!run_kind(mk, 0, 0, 1u)) {
             out.status = LBool::UNKNOWN;
             if (terminated()) set_term_reason();
         }
@@ -932,8 +1059,8 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
     }
 
     if (params_.engine == "tpa") {
-        uint32_t ml = params_.max_iterations > 0 ? params_.max_iterations : 30u;
-        if (!run_tpa(ml, 512u, 0, 1u)) {
+        const uint32_t ml = params_.max_iterations > 0 ? params_.max_iterations : 60u;
+        if (!run_tpa(ml, /*max_refs=*/0u, 0, 0, 1u)) {
             out.status = LBool::UNKNOWN;
             if (terminated()) set_term_reason();
         }
@@ -941,7 +1068,7 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
     }
 
     if (params_.engine == "ice") {
-        if (!run_ice(params_.max_iterations, 4096u, 0, 1u)) {
+        if (!run_ice(params_.max_iterations, /*max_samples=*/0u, 0, 0, 1u)) {
             out.status = LBool::UNKNOWN;
             if (terminated()) set_term_reason();
         }
@@ -958,18 +1085,15 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
                                         !prob.has_bv() && !prob.has_arrays() && !prob.has_datatypes() &&
                                         (profile.num_clauses >= 20 || profile.max_arity >= 8);
         // Alternate Spacer/CEGAR leadership across escalation rounds (r=2 Spacer-first, r=3 CEGAR-first, ...)
-        // so both engines receive primary slices inside BV-to-Int escalation without starving either.
         const bool spacer_lead =
             !opts.prefer_cegar && (r % 2u == 0u) &&
             (profile.spacer_first || profile.pure_lia_lin || large_nl_arith_esc);
         const bool try_lin_ts = !opts.prefer_cegar && (profile.pure_lia_lin || profile.linear_modulo_helpers);
         const uint32_t n_slots = try_lin_ts ? 3u : 2u;
 
-        auto inner_slice_ms = [&](uint32_t slots_left, int64_t rb_base) -> int64_t {
+        auto inner_wall_cap = [&](uint32_t slots_left, int64_t rb_base) -> int64_t {
             const int64_t rem = remaining_ms_or_unbounded(timeout);
-            if (rem < 0) return rb_base;
-            // The outer BV escalation loop has already sliced `timeout`; use the full
-            // proportional share of `rem` instead of doubly-capping via `rb_base`!
+            if (rem < 0) return 0; // Unbounded: deterministic rlimit/step budget only
             if (slots_left <= 1u) return rem;
             return std::max<int64_t>(rb_base, (rem * 65) / 100);
         };
@@ -977,15 +1101,17 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
             const int64_t rem = remaining_ms_or_unbounded(timeout);
             const ChcRoundBudget rb = compute_escalation_round_budget(r, max_r, rem, slots_left);
             const uint32_t sp_lvls = params_.max_iterations > 0 ? params_.max_iterations : rb.spacer_max_level;
-            const int64_t slice = inner_slice_ms(slots_left, rb.base_slice_ms);
-            return run_spacer(sp_lvls, rb.spacer_max_pobs, slice, r);
+            return run_spacer(sp_lvls, rb.spacer_max_pobs,
+                              inner_wall_cap(slots_left, rb.base_slice_ms),
+                              rb.base_slice_rlimit, r);
         };
         auto run_esc_cegar = [&](uint32_t slots_left) -> bool {
             const int64_t rem = remaining_ms_or_unbounded(timeout);
             const ChcRoundBudget rb = compute_escalation_round_budget(r, max_r, rem, slots_left);
             const uint32_t c_iters = params_.max_iterations > 0 ? params_.max_iterations : rb.cegar_max_iterations;
-            const int64_t slice = inner_slice_ms(slots_left, rb.base_slice_ms);
-            return run_cegar(use_tmpl, c_iters, slice, r);
+            return run_cegar(use_tmpl, c_iters,
+                             inner_wall_cap(slots_left, rb.base_slice_ms),
+                             rb.base_slice_rlimit, r);
         };
 
         if (spacer_lead) {
@@ -994,7 +1120,10 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
             if (try_lin_ts && params_.enable_tpa && !tpa_inapplicable) {
                 const int64_t rem = remaining_ms_or_unbounded(timeout);
                 const ChcRoundBudget rb = compute_escalation_round_budget(r, max_r, rem, 2u);
-                if (run_tpa(rb.tpa_max_level, rb.tpa_max_refinements, rb.base_slice_ms, r)) return out;
+                if (run_tpa(rb.tpa_max_level, rb.tpa_max_refinements, rb.base_slice_ms,
+                            rb.base_slice_rlimit, r)) {
+                    return out;
+                }
                 if (terminated()) { out.status = LBool::UNKNOWN; set_term_reason(); return out; }
             }
             if (run_esc_cegar(1u)) return out;
@@ -1006,7 +1135,7 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
             if (try_lin_ts && params_.enable_kind && !kind_inapplicable) {
                 const int64_t rem = remaining_ms_or_unbounded(timeout);
                 const ChcRoundBudget rb = compute_escalation_round_budget(r, max_r, rem, 1u);
-                if (run_kind(rb.kind_max_k, rb.base_slice_ms, r)) return out;
+                if (run_kind(rb.kind_max_k, rb.base_slice_ms, rb.base_slice_rlimit, r)) return out;
             }
         }
         out.status = LBool::UNKNOWN;
@@ -1020,19 +1149,20 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
     const uint32_t eff_max_rounds =
         (opts.fixed_round_scale == 1u) ? 1u : std::max<uint32_t>(1u, params_.portfolio_max_rounds);
     const bool can_escalate = (params_.max_iterations == 0 && eff_max_rounds > 1u);
+    const uint32_t r1_cegar_iters =
+        params_.max_iterations > 0 ? params_.max_iterations : (can_escalate ? 64u : 0u);
 
-    // Round 1, Stage 1: Fast shallow BFS Symex (with sound loop acceleration for deep counting loops)
-    if (params_.symex_max_depth > 0 && params_.symex_timeout_ms > 0 && !terminated()) {
+    // Round 1, Stage 1: Fast shallow BFS Symex (deterministic state/rlimit budget + optional wall cap)
+    if (params_.symex_timeout_ms > 0 && !terminated()) {
         const bool fast_ts_mode = profile.pure_lra_lin || profile.linear_modulo_helpers;
-        int64_t symex_cap = fast_ts_mode ? 50 : (profile.spacer_first ? 100 : 170);
-        int64_t quick_ms = std::min<int64_t>(params_.symex_timeout_ms, symex_cap);
-        int symex_pct = fast_ts_mode ? 4 : (profile.spacer_first ? 6 : 9);
-        quick_ms = compute_slice_ms(symex_pct, 25, symex_cap, quick_ms);
-        uint32_t quick_depth = fast_ts_mode
-                                   ? std::min<uint32_t>(params_.symex_max_depth, 6u)
-                                   : std::min<uint32_t>(params_.symex_max_depth, 10u);
-        uint32_t quick_states = (profile.spacer_first || fast_ts_mode) ? 256u : 512u;
-        if (run_symex(quick_depth, quick_states, quick_ms, false, 1u)) {
+        const int symex_pct = fast_ts_mode ? 4 : (profile.spacer_first ? 6 : 9);
+        const uint64_t symex_rlim = fast_ts_mode ? 15000ULL : (profile.spacer_first ? 30000ULL : 50000ULL);
+        const uint32_t base_sym_d = params_.symex_max_depth > 0 ? params_.symex_max_depth : 16u;
+        const uint32_t quick_depth = fast_ts_mode
+                                         ? std::min<uint32_t>(base_sym_d, 6u)
+                                         : std::min<uint32_t>(base_sym_d, 10u);
+        const uint32_t quick_states = (profile.spacer_first || fast_ts_mode) ? 256u : 512u;
+        if (run_symex(quick_depth, quick_states, wall_cap_ms(symex_pct), symex_rlim, false, 1u)) {
             return out;
         }
     }
@@ -1050,67 +1180,65 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
     };
     ProfileBranch branch = ProfileBranch::General;
 
-    // Round 1: Feature-routed fast probe slices (preserved verbatim for 1.5s-5s non-regression).
-    // When geometric escalation is enabled (eff_max_rounds > 1), cap Round 1's probe slices at
-    // their unbounded probe duration so 30s/300s timeouts enter Round 2+ promptly instead of
-    // letting a single Round-1 engine consume 65% of the entire budget!
+    // Round 1: Feature-routed fast probes driven primarily by deterministic (step, rlimit) budgets,
+    // with proportional wall-clock safety caps active ONLY when a global timeout is set.
     if (profile.linear_modulo_helpers && !profile.pure_bool && !opts.prefer_cegar) {
         branch = ProfileBranch::LinearModuloHelpers;
         if (params_.enable_kind) {
-            int64_t kind_s1 = compute_slice_ms(44, 200, 800, 800);
-            if (run_kind(32u, kind_s1, 1u)) return out;
+            if (run_kind(32u, wall_cap_ms(30), 150000ULL, 1u)) return out;
             if (terminated()) { out.status = LBool::UNKNOWN; set_term_reason(); return out; }
         }
         if (params_.enable_tpa) {
-            int64_t tpa_s1 = compute_slice_ms(34, 150, 550, 550);
-            if (run_tpa(18u, 320u, tpa_s1, 1u)) return out;
+            if (run_tpa(18u, 320u, wall_cap_ms(25), 150000ULL, 1u)) return out;
             if (terminated()) { out.status = LBool::UNKNOWN; set_term_reason(); return out; }
         }
         ensure_karr_analyzed();
         {
-            int64_t spacer_s1 = compute_slice_ms(45, 140, 650, 650);
             uint32_t sp_lvls = params_.max_iterations > 0 ? params_.max_iterations : 64u;
-            if (run_spacer(sp_lvls, 2500u, spacer_s1, 1u)) return out;
+            if (run_spacer(sp_lvls, 2500u, wall_cap_ms(30), 150000ULL, 1u)) return out;
             if (terminated()) { out.status = LBool::UNKNOWN; set_term_reason(); return out; }
         }
         {
-            int64_t cegar_s1 = compute_slice_ms(65, 140, can_escalate ? 1400 : 0, 1400);
-            if (run_cegar(params_.template_interp, params_.max_iterations, cegar_s1, 1u)) return out;
+            const uint64_t cegar_rlim = can_escalate ? 200000ULL : 0ULL;
+            if (run_cegar(params_.template_interp, r1_cegar_iters,
+                          wall_cap_ms(can_escalate ? 35 : 100), cegar_rlim, 1u)) {
+                return out;
+            }
             if (terminated()) { out.status = LBool::UNKNOWN; set_term_reason(); return out; }
         }
     } else if (profile.pure_lra_lin && !opts.prefer_cegar) {
         branch = ProfileBranch::PureLraLin;
         if (params_.enable_kind) {
-            int64_t kind_s1 = compute_slice_ms(45, 200, 780, 780);
-            if (run_kind(32u, kind_s1, 1u)) return out;
+            if (run_kind(32u, wall_cap_ms(30), 150000ULL, 1u)) return out;
             if (terminated()) { out.status = LBool::UNKNOWN; set_term_reason(); return out; }
         }
         if (params_.enable_tpa) {
-            int64_t tpa_s1 = compute_slice_ms(38, 160, 560, 560);
-            if (run_tpa(18u, 320u, tpa_s1, 1u)) return out;
+            if (run_tpa(18u, 320u, wall_cap_ms(25), 150000ULL, 1u)) return out;
             if (terminated()) { out.status = LBool::UNKNOWN; set_term_reason(); return out; }
         }
         ensure_karr_analyzed();
         {
             const bool complex_lra = (profile.max_arity >= 10 || profile.num_rels >= 3);
-            int64_t spacer_s1 = compute_slice_ms(
-                complex_lra ? 50 : 42, 140,
-                complex_lra ? 1200 : 700,
-                complex_lra ? 1200 : 700);
             uint32_t sp_lvls = params_.max_iterations > 0 ? params_.max_iterations : 64u;
-            if (run_spacer(sp_lvls, complex_lra ? 6000u : 3000u, spacer_s1, 1u)) return out;
+            if (run_spacer(sp_lvls, complex_lra ? 6000u : 3000u,
+                           wall_cap_ms(complex_lra ? 35 : 28),
+                           complex_lra ? 250000ULL : 150000ULL, 1u)) {
+                return out;
+            }
             if (terminated()) { out.status = LBool::UNKNOWN; set_term_reason(); return out; }
         }
         {
-            int64_t cegar_s1 = compute_slice_ms(60, 140, can_escalate ? 1500 : 0, 1500);
-            if (run_cegar(params_.template_interp, params_.max_iterations, cegar_s1, 1u)) return out;
+            const uint64_t cegar_rlim = can_escalate ? 200000ULL : 0ULL;
+            if (run_cegar(params_.template_interp, r1_cegar_iters,
+                          wall_cap_ms(can_escalate ? 35 : 100), cegar_rlim, 1u)) {
+                return out;
+            }
             if (terminated()) { out.status = LBool::UNKNOWN; set_term_reason(); return out; }
         }
     } else if (profile.spacer_first) {
         branch = ProfileBranch::SpacerFirst;
         if (profile.pure_bool && params_.enable_bit_ic3) {
-            int64_t bic_s1 = compute_slice_ms(28, 100, 400, 400);
-            if (run_bit_ic3(128u, 15000u, bic_s1, 1u)) return out;
+            if (run_bit_ic3(128u, 15000u, wall_cap_ms(20), 120000ULL, 1u)) return out;
             if (terminated()) {
                 out.status = LBool::UNKNOWN;
                 set_term_reason();
@@ -1119,13 +1247,9 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
         }
 
         const bool big_or_bool = profile.large_lia_lin || profile.pure_bool;
-        int64_t spacer_s1 = compute_slice_ms(
-            big_or_bool ? (portfolio ? 28 : 30) : (portfolio ? 25 : 28),
-            120,
-            big_or_bool ? 750 : 550,
-            big_or_bool ? (portfolio ? 750 : 850) : (portfolio ? 550 : 600));
         uint32_t sp_lvls = params_.max_iterations > 0 ? params_.max_iterations : 64u;
-        if (run_spacer(sp_lvls, 3000u, spacer_s1, 1u)) {
+        if (run_spacer(sp_lvls, 3000u, wall_cap_ms(big_or_bool ? 25 : 22),
+                       big_or_bool ? 200000ULL : 150000ULL, 1u)) {
             return out;
         }
         if (terminated()) {
@@ -1135,8 +1259,7 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
         }
 
         if (params_.enable_kind) {
-            int64_t kind_s1 = compute_slice_ms(profile.large_lia_lin ? 20 : 18, 90, 320, 320);
-            if (run_kind(24u, kind_s1, 1u)) return out;
+            if (run_kind(24u, wall_cap_ms(16), 100000ULL, 1u)) return out;
             if (terminated()) {
                 out.status = LBool::UNKNOWN;
                 set_term_reason();
@@ -1145,8 +1268,7 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
         }
 
         if (!profile.pure_bool && params_.enable_tpa) {
-            int64_t tpa_s1 = compute_slice_ms(profile.large_lia_lin ? 22 : 20, 100, 360, 360);
-            if (run_tpa(18u, 320u, tpa_s1, 1u)) return out;
+            if (run_tpa(18u, 320u, wall_cap_ms(18), 100000ULL, 1u)) return out;
             if (terminated()) {
                 out.status = LBool::UNKNOWN;
                 set_term_reason();
@@ -1154,13 +1276,9 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
             }
         }
 
-        const int64_t cegar_unb = big_or_bool ? (portfolio ? 1200 : 1500) : 2000;
-        int64_t cegar_s1 = compute_slice_ms(
-            big_or_bool ? 64 : 66,
-            150,
-            can_escalate ? cegar_unb : 0,
-            cegar_unb);
-        if (run_cegar(params_.template_interp, params_.max_iterations, cegar_s1, 1u)) {
+        const uint64_t cegar_rlim = can_escalate ? 200000ULL : 0ULL;
+        if (run_cegar(params_.template_interp, r1_cegar_iters,
+                      wall_cap_ms(can_escalate ? 35 : 100), cegar_rlim, 1u)) {
             return out;
         }
         if (terminated()) {
@@ -1171,8 +1289,7 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
     } else {
         branch = ProfileBranch::General;
         if (!opts.prefer_cegar && profile.pure_lia_lin && params_.enable_kind) {
-            int64_t kind_s1 = compute_slice_ms(12, 60, 200, 200);
-            if (run_kind(16u, kind_s1, 1u)) return out;
+            if (run_kind(16u, wall_cap_ms(12), 80000ULL, 1u)) return out;
             if (terminated()) {
                 out.status = LBool::UNKNOWN;
                 set_term_reason();
@@ -1180,8 +1297,7 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
             }
         }
         if (!opts.prefer_cegar && profile.pure_lia_lin && params_.enable_tpa) {
-            int64_t tpa_s1 = compute_slice_ms(14, 70, 220, 220);
-            if (run_tpa(16u, 256u, tpa_s1, 1u)) return out;
+            if (run_tpa(16u, 256u, wall_cap_ms(14), 80000ULL, 1u)) return out;
             if (terminated()) {
                 out.status = LBool::UNKNOWN;
                 set_term_reason();
@@ -1196,12 +1312,10 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
         const bool adt_spacer_first = !opts.prefer_cegar && prob.has_datatypes() && !prob.has_bv();
         const bool spacer_lead_general = large_nl_arith || adt_spacer_first;
         if (spacer_lead_general) {
-            const int64_t spacer_unb = portfolio ? 1500 : 1800;
-            int64_t spacer_s1 = compute_slice_ms(
-                65, 180, can_escalate ? spacer_unb : 0, spacer_unb);
             uint32_t sp_lvls = params_.max_iterations > 0 ? params_.max_iterations : 64u;
             uint32_t sp_pobs = (profile.num_rels >= 12 || profile.max_arity >= 12) ? 8000u : 4000u;
-            if (run_spacer(sp_lvls, sp_pobs, spacer_s1, 1u)) {
+            const uint64_t sp_rlim = can_escalate ? 250000ULL : 0ULL;
+            if (run_spacer(sp_lvls, sp_pobs, wall_cap_ms(can_escalate ? 35 : 65), sp_rlim, 1u)) {
                 return out;
             }
             if (terminated()) {
@@ -1211,13 +1325,10 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
             }
         }
 
-        const int64_t cegar_unb = opts.prefer_cegar ? 2000 : (portfolio ? 1000 : 1400);
-        int64_t cegar_s1 = compute_slice_ms(
-            opts.prefer_cegar ? 62 : (spacer_lead_general ? 80 : (portfolio ? 40 : 42)),
-            150,
-            can_escalate ? cegar_unb : 0,
-            cegar_unb);
-        if (run_cegar(params_.template_interp, params_.max_iterations, cegar_s1, 1u)) {
+        const uint64_t cegar_rlim = can_escalate ? (opts.prefer_cegar ? 250000ULL : 180000ULL) : 0ULL;
+        const int cegar_pct = opts.prefer_cegar ? 50 : (spacer_lead_general ? 35 : (portfolio ? 28 : 30));
+        if (run_cegar(params_.template_interp, r1_cegar_iters,
+                      wall_cap_ms(can_escalate ? cegar_pct : 100), cegar_rlim, 1u)) {
             return out;
         }
         if (terminated()) {
@@ -1227,14 +1338,9 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
         }
 
         if (!spacer_lead_general) {
-            const int64_t spacer_unb = portfolio ? 1200 : 1500;
-            int64_t spacer_s1 = compute_slice_ms(
-                portfolio ? 58 : 62,
-                150,
-                can_escalate ? spacer_unb : 0,
-                spacer_unb);
             uint32_t sp_lvls = params_.max_iterations > 0 ? params_.max_iterations : 64u;
-            if (run_spacer(sp_lvls, 2500u, spacer_s1, 1u)) {
+            const uint64_t sp_rlim = can_escalate ? 200000ULL : 0ULL;
+            if (run_spacer(sp_lvls, 2500u, wall_cap_ms(can_escalate ? 35 : 100), sp_rlim, 1u)) {
                 return out;
             }
             if (terminated()) {
@@ -1250,10 +1356,9 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
                                    (!profile.is_linear || profile.has_div_mod ||
                                     profile.has_nonlinear_arith || profile.has_datatypes);
         if (ice_r1_target) {
-            const int64_t ice_unb = (profile.has_div_mod || profile.has_nonlinear_arith) ? 500 : 400;
-            int64_t ice_s1 = compute_slice_ms(22, 120, can_escalate ? ice_unb : 0, ice_unb);
             uint32_t ice_iters = params_.max_iterations > 0 ? params_.max_iterations : 80u;
-            if (run_ice(ice_iters, 2048u, ice_s1, 1u)) {
+            const uint64_t ice_rlim = can_escalate ? 120000ULL : 0ULL;
+            if (run_ice(ice_iters, 2048u, wall_cap_ms(can_escalate ? 22 : 100), ice_rlim, 1u)) {
                 return out;
             }
             if (terminated()) {
@@ -1265,9 +1370,8 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
     }
 
     // Rounds 2 .. eff_max_rounds: Geometric Escalation Loop!
-    // Scales slice budgets (~2s -> 6s -> 18s -> 54s -> 162s, clamped to remaining budget)
-    // and proportionally scales per-engine search limits (max_pobs, max_k, max_level,
-    // max_refinements, max_iterations, max_states), while preserving cross-engine lemma sharing.
+    // Scales deterministic resource budgets (300k -> 900k -> 2.7M -> 8.1M -> 24.3M) and
+    // per-engine search limits, with proportional wall-clock caps ONLY when globally bounded.
     if (can_escalate && !terminated()) {
         enum class EscEngine : uint8_t {
             BitIc3,
@@ -1299,8 +1403,6 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
                 plan.push_back(EscEngine::Symex);
             } else if (branch == ProfileBranch::PureLraLin) {
                 plan.push_back(EscEngine::Spacer);
-                // High-arity LRA protocols (e.g. 20-60+ state vars) already probed Kind & TPA in Round 1;
-                // focus Round 2+ escalation on Spacer + CEGAR so Spacer reaches multi-second budgets cleanly.
                 if (profile.max_arity < 16u) {
                     if (params_.enable_tpa && !tpa_inapplicable) plan.push_back(EscEngine::Tpa);
                     if (params_.enable_kind && !kind_inapplicable) plan.push_back(EscEngine::Kind);
@@ -1361,40 +1463,45 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
 
                 switch (plan[idx]) {
                     case EscEngine::BitIc3:
-                        if (run_bit_ic3(rb.bit_ic3_max_level, rb.bit_ic3_max_pobs, rb.base_slice_ms, r)) {
+                        if (run_bit_ic3(rb.bit_ic3_max_level, rb.bit_ic3_max_pobs,
+                                        rb.base_slice_ms, rb.base_slice_rlimit, r)) {
                             return out;
                         }
                         break;
                     case EscEngine::Kind:
-                        if (run_kind(rb.kind_max_k, rb.base_slice_ms, r)) {
+                        if (run_kind(rb.kind_max_k, rb.base_slice_ms, rb.base_slice_rlimit, r)) {
                             return out;
                         }
                         break;
                     case EscEngine::Tpa:
-                        if (run_tpa(rb.tpa_max_level, rb.tpa_max_refinements, rb.base_slice_ms, r)) {
+                        if (run_tpa(rb.tpa_max_level, rb.tpa_max_refinements,
+                                    rb.base_slice_ms, rb.base_slice_rlimit, r)) {
                             return out;
                         }
                         break;
                     case EscEngine::Spacer:
-                        if (run_spacer(rb.spacer_max_level, rb.spacer_max_pobs, rb.base_slice_ms, r)) {
+                        if (run_spacer(rb.spacer_max_level, rb.spacer_max_pobs,
+                                       rb.base_slice_ms, rb.base_slice_rlimit, r)) {
                             return out;
                         }
                         break;
                     case EscEngine::Cegar: {
                         // Even rounds run plain tree-interp CEGAR; odd rounds re-enable template interp.
                         const bool use_tmpl = (r % 2u == 1u) ? params_.template_interp : false;
-                        if (run_cegar(use_tmpl, rb.cegar_max_iterations, rb.base_slice_ms, r)) {
+                        if (run_cegar(use_tmpl, rb.cegar_max_iterations,
+                                      rb.base_slice_ms, rb.base_slice_rlimit, r)) {
                             return out;
                         }
                         break;
                     }
                     case EscEngine::Ice:
-                        if (run_ice(rb.ice_max_iterations, rb.ice_max_samples, rb.base_slice_ms, r)) {
+                        if (run_ice(rb.ice_max_iterations, rb.ice_max_samples,
+                                    rb.base_slice_ms, rb.base_slice_rlimit, r)) {
                             return out;
                         }
                         break;
                     case EscEngine::ExtraHook:
-                        if (opts.extra_round_hook && opts.extra_round_hook(r, rb, rb.base_slice_ms)) {
+                        if (opts.extra_round_hook && opts.extra_round_hook(r, rb)) {
                             return out;
                         }
                         break;
@@ -1402,7 +1509,8 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
                         const bool is_last_overall = (r >= eff_max_rounds && idx + 1 == plan.size());
                         const int64_t sym_ms = (rem >= 0 && is_last_overall) ? rem : rb.symex_slice_ms;
                         const bool use_dfs = (r % 2u == 0u);
-                        if (run_symex(rb.symex_max_depth, rb.symex_max_states, sym_ms, use_dfs, r)) {
+                        if (run_symex(rb.symex_max_depth, rb.symex_max_states, sym_ms,
+                                      rb.symex_slice_rlimit, use_dfs, r)) {
                             return out;
                         }
                         break;
@@ -1489,13 +1597,13 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
         std::string verr;
         if (!params_.verify_solution ||
             ChcVerifier::verify_solution(prob, sol, verr, eff_timeout, params_.sat_solver)) {
-            res.stats.stage_trace.push_back(ChcStageTrace{"preprocess", 0u, 0, elapsed_ms_since(t_pp), "sat"});
+            res.stats.stage_trace.push_back(ChcStageTrace{"preprocess", 0u, 0, 0, 0, elapsed_ms_since(t_pp), "sat"});
             res.stats.winning_engine = "preprocess";
             res.status = LBool::SAT;
             res.solution = std::move(sol);
             return finish(std::move(res));
         }
-        res.stats.stage_trace.push_back(ChcStageTrace{"preprocess", 0u, 0, elapsed_ms_since(t_pp), "unknown"});
+        res.stats.stage_trace.push_back(ChcStageTrace{"preprocess", 0u, 0, 0, 0, elapsed_ms_since(t_pp), "unknown"});
         res.status = LBool::UNKNOWN;
         res.reason_unknown = "verification-failed: " + verr;
         return finish(std::move(res));
@@ -1568,10 +1676,11 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
         }
     };
 
+    const bool main_pp_array_split = params_.array_split && (params_.engine != "quic3");
     if (params_.preprocess) {
         const auto t_pp = Clock::now();
         PreprocConfig pcfg;
-        pcfg.enable_array_split = params_.array_split;
+        pcfg.enable_array_split = main_pp_array_split;
         pcfg.enable_unique_ctor_expand = params_.adt_expand;
         pcfg.enable_size_extend = params_.adt_expand;
         pcfg.sat_solver = params_.sat_solver;
@@ -1580,7 +1689,7 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
             std::string verr;
             if (!params_.verify_solution ||
                 ChcVerifier::verify_solution(prob, pp_res.trivial_solution, verr, eff_timeout, params_.sat_solver)) {
-                res.stats.stage_trace.push_back(ChcStageTrace{"preprocess", 0u, 0, elapsed_ms_since(t_pp), "sat"});
+                res.stats.stage_trace.push_back(ChcStageTrace{"preprocess", 0u, 0, 0, 0, elapsed_ms_since(t_pp), "sat"});
                 res.stats.winning_engine = "preprocess";
                 res.status = LBool::SAT;
                 res.solution = std::move(pp_res.trivial_solution);
@@ -1590,10 +1699,10 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
         if (pp_res.solved_trivially_unsat) {
             std::string verr;
             ChcCounterexample orig_cex = std::move(pp_res.trivial_cex);
-            if (!params_.verify_solution ||
+            if (!(params_.verify_solution || params_.produce_proofs) ||
                 ChcVerifier::verify_counterexample(prob, orig_cex, verr, eff_timeout,
                                                    params_.sat_solver, &orig_cex)) {
-                res.stats.stage_trace.push_back(ChcStageTrace{"preprocess", 0u, 0, elapsed_ms_since(t_pp), "unsat"});
+                res.stats.stage_trace.push_back(ChcStageTrace{"preprocess", 0u, 0, 0, 0, elapsed_ms_since(t_pp), "unsat"});
                 res.stats.winning_engine = "preprocess";
                 res.status = LBool::UNSAT;
                 res.cex = std::move(orig_cex);
@@ -1601,8 +1710,10 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
             }
         }
         res.stats.stage_trace.push_back(ChcStageTrace{
-            "preprocess", 0u, 0, elapsed_ms_since(t_pp),
-            budget.is_termination_requested() ? "timeout" : "unknown"});
+            "preprocess", 0u, 0, 0, 0, elapsed_ms_since(t_pp),
+            budget.is_resource_out()
+                ? "rlimit"
+                : (budget.is_termination_requested() ? "timeout" : "unknown")});
         if (pp_res.problem) {
             work_prob = pp_res.problem.get();
             seed_preds = std::move(pp_res.seed_preds);
@@ -1629,7 +1740,7 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
         ChcCounterexample orig_cex = params_.preprocess
                                          ? pp_res.back_translators.translate_cex(th_, std::move(inner_cex))
                                          : std::move(inner_cex);
-        if (params_.verify_solution) {
+        if (params_.verify_solution || params_.produce_proofs) {
             std::string verr;
             if (!ChcVerifier::verify_counterexample(prob, orig_cex, verr, eff_timeout,
                                                     params_.sat_solver, &orig_cex)) {
@@ -1702,7 +1813,7 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
     };
 
     auto verify_orig_unsat = [&](ChcCounterexample orig_cex, ChcSolveResult& out_r) -> bool {
-        if (params_.verify_solution) {
+        if (params_.verify_solution || params_.produce_proofs) {
             std::string verr;
             if (!ChcVerifier::verify_counterexample(prob, orig_cex, verr, eff_timeout,
                                                     params_.sat_solver, &orig_cex)) {
@@ -1715,11 +1826,73 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
         return true;
     };
 
-    auto run_quic3_orig = [&](uint32_t max_lvl, uint32_t max_pobs, int64_t slice_ms, uint32_t round) -> bool {
+    // Array-preserving lightweight preprocessing for Quic3: disables array cell splitting
+    // while retaining reachability, equality/constant propagation, slicing, and harmless inlining.
+    bool quic3_pp_ready = false;
+    PreprocResult quic3_pp_res;
+    const ChcProblem* quic3_prob = &prob;
+    const BackTranslatorStack* quic3_bts = nullptr;
+
+    auto ensure_quic3_preprocessed = [&]() -> bool {
+        if (quic3_pp_ready) return false;
+        quic3_pp_ready = true;
+        if (!params_.preprocess || !prob.has_arrays()) return false;
+        if (!main_pp_array_split && work_prob != &prob) {
+            quic3_prob = work_prob;
+            quic3_bts = &pp_res.back_translators;
+            return false;
+        }
+        const auto t_qpp = Clock::now();
+        PreprocConfig qcfg;
+        qcfg.enable_array_split = false;
+        qcfg.enable_unique_ctor_expand = params_.adt_expand;
+        qcfg.enable_size_extend = params_.adt_expand;
+        qcfg.sat_solver = params_.sat_solver;
+        quic3_pp_res = ChcPreprocessor::run(prob, qcfg, eff_timeout);
+        if (quic3_pp_res.solved_trivially_sat) {
+            std::string verr;
+            if (!params_.verify_solution ||
+                ChcVerifier::verify_solution(prob, quic3_pp_res.trivial_solution, verr,
+                                             eff_timeout, params_.sat_solver)) {
+                res.stats.stage_trace.push_back(
+                    ChcStageTrace{"quic3-preprocess", 0u, 0, 0, 0, elapsed_ms_since(t_qpp), "sat"});
+                res.stats.winning_engine = "preprocess";
+                res.status = LBool::SAT;
+                res.solution = std::move(quic3_pp_res.trivial_solution);
+                return true;
+            }
+        }
+        if (quic3_pp_res.solved_trivially_unsat) {
+            std::string verr;
+            ChcCounterexample orig_cex = std::move(quic3_pp_res.trivial_cex);
+            if (!(params_.verify_solution || params_.produce_proofs) ||
+                ChcVerifier::verify_counterexample(prob, orig_cex, verr, eff_timeout,
+                                                   params_.sat_solver, &orig_cex)) {
+                res.stats.stage_trace.push_back(
+                    ChcStageTrace{"quic3-preprocess", 0u, 0, 0, 0, elapsed_ms_since(t_qpp), "unsat"});
+                res.stats.winning_engine = "preprocess";
+                res.status = LBool::UNSAT;
+                res.cex = std::move(orig_cex);
+                return true;
+            }
+        }
+        if (quic3_pp_res.problem) {
+            quic3_prob = quic3_pp_res.problem.get();
+            quic3_bts = &quic3_pp_res.back_translators;
+        }
+        return false;
+    };
+
+    auto run_quic3_on = [&](const ChcProblem& target_prob,
+                            const BackTranslatorStack* bts,
+                            uint32_t max_lvl,
+                            uint32_t max_pobs,
+                            int64_t cap_ms,
+                            uint64_t slice_rlimit,
+                            uint32_t round) -> bool {
         if (budget.is_termination_requested()) return false;
         const auto t_start = Clock::now();
-        ScopedSliceTimeout slice(eff_timeout, slice_ms);
-        const TimeoutHandler* eff = (slice_ms > 0) ? static_cast<const TimeoutHandler*>(&slice) : eff_timeout;
+        ScopedSliceBudget slice(eff_timeout, cap_ms, slice_rlimit);
         QuantArrayConfig qc;
         qc.max_level = max_lvl;
         qc.max_pobs = max_pobs;
@@ -1727,33 +1900,51 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
         qc.use_two_var_quant = true;
         qc.use_range_widening = true;
         qc.use_incremental_solvers = true;
-        qc.verify_final = false; // Verified once below via verify_orig_sat/unsat
+        qc.verify_final = false; // Verified once below on original `prob` via verify_orig_sat/unsat
         qc.sat_solver = params_.sat_solver;
-        QuantArrayResult qr = ChcQuantArray::solve(prob, qc, eff);
+        QuantArrayResult qr = ChcQuantArray::solve(target_prob, qc, &slice);
         res.stats.quic3_quant_lemmas += qr.quant_lemmas_learned;
-        const bool timed_out = (slice_ms > 0 && slice.is_termination_requested()) || budget.is_termination_requested();
-        if (qr.status == LBool::SAT && verify_orig_sat(std::move(qr.solution), res)) {
-            res.stats.stage_trace.push_back(ChcStageTrace{"quic3", round, slice_ms, elapsed_ms_since(t_start), "sat"});
-            res.stats.winning_engine = "quic3";
-            return true;
+        const bool wall_tmo = slice.is_wall_timed_out() || budget.is_termination_requested();
+        const bool rlim_out = slice.is_slice_rlimit_out();
+        if (qr.status == LBool::SAT) {
+            ChcSolution orig_sol =
+                bts ? bts->translate_solution(th_, std::move(qr.solution)) : std::move(qr.solution);
+            if (verify_orig_sat(std::move(orig_sol), res)) {
+                res.stats.stage_trace.push_back(ChcStageTrace{
+                    "quic3", round, cap_ms, slice_rlimit, slice.resource_used(), elapsed_ms_since(t_start), "sat"});
+                res.stats.winning_engine = "quic3";
+                return true;
+            }
         }
-        if (qr.status == LBool::UNSAT && verify_orig_unsat(std::move(qr.cex), res)) {
-            res.stats.stage_trace.push_back(ChcStageTrace{"quic3", round, slice_ms, elapsed_ms_since(t_start), "unsat"});
-            res.stats.winning_engine = "quic3";
-            return true;
+        if (qr.status == LBool::UNSAT) {
+            ChcCounterexample orig_cex =
+                bts ? bts->translate_cex(th_, std::move(qr.cex)) : std::move(qr.cex);
+            if (verify_orig_unsat(std::move(orig_cex), res)) {
+                res.stats.stage_trace.push_back(ChcStageTrace{
+                    "quic3", round, cap_ms, slice_rlimit, slice.resource_used(), elapsed_ms_since(t_start), "unsat"});
+                res.stats.winning_engine = "quic3";
+                return true;
+            }
         }
         res.stats.stage_trace.push_back(ChcStageTrace{
-            "quic3", round, slice_ms, elapsed_ms_since(t_start),
-            classify_stage_outcome(LBool::UNKNOWN, qr.reason_unknown, timed_out)});
+            "quic3", round, cap_ms, slice_rlimit, slice.resource_used(), elapsed_ms_since(t_start),
+            classify_stage_outcome(LBool::UNKNOWN, qr.reason_unknown, wall_tmo, rlim_out)});
         if (!qr.reason_unknown.empty()) res.reason_unknown = qr.reason_unknown;
         return false;
+    };
+
+    auto run_quic3_orig = [&](uint32_t max_lvl, uint32_t max_pobs, int64_t cap_ms,
+                              uint64_t slice_rlimit, uint32_t round) -> bool {
+        if (ensure_quic3_preprocessed()) return true;
+        return run_quic3_on(*quic3_prob, quic3_bts, max_lvl, max_pobs, cap_ms, slice_rlimit, round);
     };
 
     auto run_bit_ic3_on = [&](const ChcProblem& target_prob,
                               bool needs_back_trans,
                               uint32_t max_lvl,
                               uint32_t max_pobs,
-                              int64_t slice_ms,
+                              int64_t cap_ms,
+                              uint64_t slice_rlimit,
                               uint32_t round) -> bool {
         if (budget.is_termination_requested()) return false;
         const auto t_start = Clock::now();
@@ -1765,21 +1956,22 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
         std::string inapp_reason;
         if (!ChcBitIc3::is_applicable(target_prob, bc, &inapp_reason)) {
             res.stats.stage_trace.push_back(ChcStageTrace{
-                "bit-ic3", round, slice_ms, elapsed_ms_since(t_start), "inapplicable"});
+                "bit-ic3", round, cap_ms, slice_rlimit, 0, elapsed_ms_since(t_start), "inapplicable"});
             if (res.reason_unknown.empty() && !inapp_reason.empty()) {
                 res.reason_unknown = inapp_reason;
             }
             return false;
         }
-        ScopedSliceTimeout slice(eff_timeout, slice_ms);
-        const TimeoutHandler* eff = (slice_ms > 0) ? static_cast<const TimeoutHandler*>(&slice) : eff_timeout;
-        BitIc3Result br = ChcBitIc3::solve(target_prob, bc, eff);
+        ScopedSliceBudget slice(eff_timeout, cap_ms, slice_rlimit);
+        BitIc3Result br = ChcBitIc3::solve(target_prob, bc, &slice);
         res.stats.bit_ic3_lemmas += br.lemmas_learned;
-        const bool timed_out = (slice_ms > 0 && slice.is_termination_requested()) || budget.is_termination_requested();
+        const bool wall_tmo = slice.is_wall_timed_out() || budget.is_termination_requested();
+        const bool rlim_out = slice.is_slice_rlimit_out();
         if (br.status == LBool::SAT) {
             if (needs_back_trans ? verify_and_return_sat(std::move(br.solution), res)
                                  : verify_orig_sat(std::move(br.solution), res)) {
-                res.stats.stage_trace.push_back(ChcStageTrace{"bit-ic3", round, slice_ms, elapsed_ms_since(t_start), "sat"});
+                res.stats.stage_trace.push_back(ChcStageTrace{
+                    "bit-ic3", round, cap_ms, slice_rlimit, slice.resource_used(), elapsed_ms_since(t_start), "sat"});
                 res.stats.winning_engine = "bit-ic3";
                 return true;
             }
@@ -1787,27 +1979,29 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
         if (br.status == LBool::UNSAT) {
             if (needs_back_trans ? verify_and_return_unsat(std::move(br.cex), res)
                                  : verify_orig_unsat(std::move(br.cex), res)) {
-                res.stats.stage_trace.push_back(ChcStageTrace{"bit-ic3", round, slice_ms, elapsed_ms_since(t_start), "unsat"});
+                res.stats.stage_trace.push_back(ChcStageTrace{
+                    "bit-ic3", round, cap_ms, slice_rlimit, slice.resource_used(), elapsed_ms_since(t_start), "unsat"});
                 res.stats.winning_engine = "bit-ic3";
                 return true;
             }
         }
         res.stats.stage_trace.push_back(ChcStageTrace{
-            "bit-ic3", round, slice_ms, elapsed_ms_since(t_start),
-            classify_stage_outcome(LBool::UNKNOWN, br.reason_unknown, timed_out)});
+            "bit-ic3", round, cap_ms, slice_rlimit, slice.resource_used(), elapsed_ms_since(t_start),
+            classify_stage_outcome(LBool::UNKNOWN, br.reason_unknown, wall_tmo, rlim_out)});
         if (!br.reason_unknown.empty()) res.reason_unknown = br.reason_unknown;
         return false;
     };
 
     // Explicit engine dispatch for engines that bypass BV-to-Int / array-splitting transforms
     if (params_.engine == "bit-ic3") {
-        uint32_t ml = params_.max_iterations > 0 ? params_.max_iterations : 256u;
-        if (run_bit_ic3_on(*work_prob, /*needs_back_trans=*/(work_prob != &prob), ml, 25000u, 0, 1u)) {
+        const uint32_t ml = params_.max_iterations > 0 ? params_.max_iterations : 1000000u;
+        if (run_bit_ic3_on(*work_prob, /*needs_back_trans=*/(work_prob != &prob), ml,
+                           /*max_pobs=*/0u, 0, 0, 1u)) {
             return finish(std::move(res));
         }
         if (work_prob != &prob && !budget.is_termination_requested() &&
             !ChcBitIc3::is_applicable(*work_prob) && ChcBitIc3::is_applicable(prob)) {
-            if (run_bit_ic3_on(prob, /*needs_back_trans=*/false, ml, 25000u, 0, 1u)) {
+            if (run_bit_ic3_on(prob, /*needs_back_trans=*/false, ml, /*max_pobs=*/0u, 0, 0, 1u)) {
                 return finish(std::move(res));
             }
         }
@@ -1818,9 +2012,16 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
     }
 
     if (params_.engine == "quic3") {
-        uint32_t ml = params_.max_iterations > 0 ? params_.max_iterations : 48u;
-        if (run_quic3_orig(ml, 2500u, 0, 1u)) {
+        const uint32_t ml = params_.max_iterations > 0 ? params_.max_iterations : 1000000u;
+        if (run_quic3_orig(ml, /*max_pobs=*/0u, 0, 0, 1u)) {
             return finish(std::move(res));
+        }
+        if (quic3_prob != &prob && !budget.is_termination_requested() &&
+            (res.reason_unknown.find("verification-failed") != std::string::npos ||
+             res.reason_unknown.find("cex-verification-failed") != std::string::npos)) {
+            if (run_quic3_on(prob, nullptr, ml, /*max_pobs=*/0u, 0, 0, 1u)) {
+                return finish(std::move(res));
+            }
         }
         res.status = LBool::UNKNOWN;
         if (budget.is_termination_requested()) res.reason_unknown = budget.termination_reason();
@@ -1832,25 +2033,29 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
     if (work_prob->has_bv() && params_.bv_encoding != "native") {
         if (params_.engine == "kind") {
             const auto t_start = Clock::now();
+            ScopedSliceBudget slice(eff_timeout, 0, 0);
             KindConfig kc;
-            kc.max_k = params_.max_iterations > 0 ? params_.max_iterations : 64u;
+            kc.max_k = params_.max_iterations > 0 ? params_.max_iterations : 1000000u;
             kc.verify_solution = params_.verify_solution;
             kc.sat_solver = params_.sat_solver;
-            KindResult kr = ChcKind::solve(*work_prob, kc, eff_timeout);
+            KindResult kr = ChcKind::solve(*work_prob, kc, &slice);
             res.stats.kind_k_reached = std::max<uint64_t>(res.stats.kind_k_reached, kr.k_reached);
             if (kr.status == LBool::SAT && verify_and_return_sat(std::move(kr.solution), res)) {
-                res.stats.stage_trace.push_back(ChcStageTrace{"kind", 1u, 0, elapsed_ms_since(t_start), "sat"});
+                res.stats.stage_trace.push_back(ChcStageTrace{
+                    "kind", 1u, 0, 0, slice.resource_used(), elapsed_ms_since(t_start), "sat"});
                 res.stats.winning_engine = "kind";
                 return finish(std::move(res));
             }
             if (kr.status == LBool::UNSAT && verify_and_return_unsat(std::move(kr.cex), res)) {
-                res.stats.stage_trace.push_back(ChcStageTrace{"kind", 1u, 0, elapsed_ms_since(t_start), "unsat"});
+                res.stats.stage_trace.push_back(ChcStageTrace{
+                    "kind", 1u, 0, 0, slice.resource_used(), elapsed_ms_since(t_start), "unsat"});
                 res.stats.winning_engine = "kind";
                 return finish(std::move(res));
             }
             res.stats.stage_trace.push_back(ChcStageTrace{
-                "kind", 1u, 0, elapsed_ms_since(t_start),
-                classify_stage_outcome(LBool::UNKNOWN, kr.reason_unknown, budget.is_termination_requested())});
+                "kind", 1u, 0, 0, slice.resource_used(), elapsed_ms_since(t_start),
+                classify_stage_outcome(LBool::UNKNOWN, kr.reason_unknown,
+                                       budget.is_termination_requested(), budget.is_resource_out())});
             res.status = LBool::UNKNOWN;
             if (budget.is_termination_requested()) res.reason_unknown = budget.termination_reason();
             else res.reason_unknown = kr.reason_unknown.empty() ? "kind-incomplete" : kr.reason_unknown;
@@ -1859,25 +2064,30 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
 
         if (params_.engine == "tpa") {
             const auto t_start = Clock::now();
+            ScopedSliceBudget slice(eff_timeout, 0, 0);
             TpaConfig tc;
-            tc.max_level = params_.max_iterations > 0 ? params_.max_iterations : 30u;
+            tc.max_level = params_.max_iterations > 0 ? params_.max_iterations : 60u;
+            tc.max_refinements = 0u;
             tc.verify_solution = params_.verify_solution;
             tc.sat_solver = params_.sat_solver;
-            TpaResult tr = ChcTpa::solve(*work_prob, tc, eff_timeout);
+            TpaResult tr = ChcTpa::solve(*work_prob, tc, &slice);
             res.stats.tpa_refinements += tr.refinements;
             if (tr.status == LBool::SAT && verify_and_return_sat(std::move(tr.solution), res)) {
-                res.stats.stage_trace.push_back(ChcStageTrace{"tpa", 1u, 0, elapsed_ms_since(t_start), "sat"});
+                res.stats.stage_trace.push_back(ChcStageTrace{
+                    "tpa", 1u, 0, 0, slice.resource_used(), elapsed_ms_since(t_start), "sat"});
                 res.stats.winning_engine = "tpa";
                 return finish(std::move(res));
             }
             if (tr.status == LBool::UNSAT && verify_and_return_unsat(std::move(tr.cex), res)) {
-                res.stats.stage_trace.push_back(ChcStageTrace{"tpa", 1u, 0, elapsed_ms_since(t_start), "unsat"});
+                res.stats.stage_trace.push_back(ChcStageTrace{
+                    "tpa", 1u, 0, 0, slice.resource_used(), elapsed_ms_since(t_start), "unsat"});
                 res.stats.winning_engine = "tpa";
                 return finish(std::move(res));
             }
             res.stats.stage_trace.push_back(ChcStageTrace{
-                "tpa", 1u, 0, elapsed_ms_since(t_start),
-                classify_stage_outcome(LBool::UNKNOWN, tr.reason_unknown, budget.is_termination_requested())});
+                "tpa", 1u, 0, 0, slice.resource_used(), elapsed_ms_since(t_start),
+                classify_stage_outcome(LBool::UNKNOWN, tr.reason_unknown,
+                                       budget.is_termination_requested(), budget.is_resource_out())});
             res.status = LBool::UNKNOWN;
             if (budget.is_termination_requested()) res.reason_unknown = budget.termination_reason();
             else res.reason_unknown = tr.reason_unknown.empty() ? "tpa-incomplete" : tr.reason_unknown;
@@ -1896,85 +2106,92 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
         const bool bit_ic3_needs_bt = bit_ic3_work_ok && (work_prob != &prob);
         ProblemProfile bv_pf = auto_or_port ? analyze_problem_profile(*work_prob) : ProblemProfile{};
         BvSignedProfile bv_signed_pf = ChcBvSigned::analyze_profile(*work_prob);
-        // For wide signed-arithmetic BV CHCs (e.g. 32/64-bit C/program verification), word-level
-        // signed BV-to-LIA dominates bit-blasting on state-space size and relational invariants.
         const bool wide_signed_word_first =
             bv_signed_pf.signed_dominant &&
             (bv_signed_pf.no_overflow_eligible || bv_signed_pf.max_rel_bv_bits > 64u) &&
             bv_signed_pf.max_bv_width >= 16u;
-        // Guard BV k-induction in auto/portfolio against nonlinear BV ops (bvmul/bvudiv/bvsrem)
-        // and huge/nested-let DAGs to keep native-BV transition assertion fast.
         const bool bv_kind_ok = auto_or_port && params_.enable_kind &&
                                 bv_pf.is_linear && !bv_pf.has_arrays && !bv_pf.has_datatypes &&
                                 !bv_pf.has_bg_funs && !bv_pf.has_uninterp_sort &&
                                 !bv_pf.has_nonlinear_bv_or_let && bv_pf.total_dag_nodes <= 1500;
         bool bv_kind_inapplicable = false;
+        std::unique_ptr<ChcKindSession> bv_kind_sess;
 
-        auto run_bv_kind = [&](uint32_t max_k, int64_t slice_ms, uint32_t round) -> bool {
+        auto run_bv_kind = [&](uint32_t max_k, int64_t cap_ms, uint64_t slice_rlimit, uint32_t round) -> bool {
             if (budget.is_termination_requested()) return false;
             const auto t_start = Clock::now();
-            ScopedSliceTimeout bk_slice(eff_timeout, slice_ms);
-            const TimeoutHandler* eff = (slice_ms > 0) ? static_cast<const TimeoutHandler*>(&bk_slice) : eff_timeout;
-            KindConfig kc;
-            kc.max_k = max_k;
-            kc.verify_solution = params_.verify_solution;
-            kc.sat_solver = params_.sat_solver;
-            KindResult kr = ChcKind::solve(*work_prob, kc, eff);
+            ScopedSliceBudget bk_slice(eff_timeout, cap_ms, slice_rlimit);
+            if (!bv_kind_sess) {
+                KindConfig kc;
+                kc.max_k = max_k;
+                kc.verify_solution = params_.verify_solution;
+                kc.sat_solver = params_.sat_solver;
+                bv_kind_sess = std::make_unique<ChcKindSession>(*work_prob, kc);
+            }
+            KindResult kr = bv_kind_sess->run(max_k, &bk_slice);
             res.stats.kind_k_reached = std::max<uint64_t>(res.stats.kind_k_reached, kr.k_reached);
-            const bool timed_out = (slice_ms > 0 && bk_slice.is_termination_requested()) || budget.is_termination_requested();
+            const bool wall_tmo = bk_slice.is_wall_timed_out() || budget.is_termination_requested();
+            const bool rlim_out = bk_slice.is_slice_rlimit_out();
             if (kr.status == LBool::SAT && verify_and_return_sat(std::move(kr.solution), res)) {
-                res.stats.stage_trace.push_back(ChcStageTrace{"kind", round, slice_ms, elapsed_ms_since(t_start), "sat"});
+                res.stats.stage_trace.push_back(ChcStageTrace{
+                    "kind", round, cap_ms, slice_rlimit, bk_slice.resource_used(), elapsed_ms_since(t_start), "sat"});
                 res.stats.winning_engine = "kind";
                 return true;
             }
             if (kr.status == LBool::UNSAT && verify_and_return_unsat(std::move(kr.cex), res)) {
-                res.stats.stage_trace.push_back(ChcStageTrace{"kind", round, slice_ms, elapsed_ms_since(t_start), "unsat"});
+                res.stats.stage_trace.push_back(ChcStageTrace{
+                    "kind", round, cap_ms, slice_rlimit, bk_slice.resource_used(), elapsed_ms_since(t_start), "unsat"});
                 res.stats.winning_engine = "kind";
                 return true;
             }
-            std::string outcome = classify_stage_outcome(LBool::UNKNOWN, kr.reason_unknown, timed_out);
+            std::string outcome = classify_stage_outcome(LBool::UNKNOWN, kr.reason_unknown, wall_tmo, rlim_out);
             if (outcome == "inapplicable") bv_kind_inapplicable = true;
-            res.stats.stage_trace.push_back(ChcStageTrace{"kind", round, slice_ms, elapsed_ms_since(t_start), std::move(outcome)});
+            res.stats.stage_trace.push_back(ChcStageTrace{
+                "kind", round, cap_ms, slice_rlimit, bk_slice.resource_used(),
+                elapsed_ms_since(t_start), std::move(outcome)});
             return false;
         };
 
-        auto run_bv_symex = [&](uint32_t depth, uint32_t max_states, int64_t sym_ms, bool dfs, uint32_t round) -> bool {
+        auto run_bv_symex = [&](uint32_t depth, uint32_t max_states, int64_t cap_ms,
+                                uint64_t slice_rlimit, bool dfs, uint32_t round) -> bool {
             if (budget.is_termination_requested()) return false;
             const auto t_start = Clock::now();
-            ScopedSliceTimeout sym_slice(eff_timeout, sym_ms);
-            const TimeoutHandler* eff = (sym_ms > 0) ? static_cast<const TimeoutHandler*>(&sym_slice) : eff_timeout;
+            ScopedSliceBudget sym_slice(eff_timeout, cap_ms, slice_rlimit);
             SymexConfig sc;
             sc.max_depth = depth;
             sc.max_states = max_states;
-            sc.timeout_ms = sym_ms;
+            sc.max_states_per_rel = (max_states == 0u) ? 0u : std::max<uint32_t>(128u, max_states / 2u);
+            sc.timeout_ms = 0;
             sc.use_dfs = dfs;
             sc.sat_solver = params_.sat_solver;
-            SymexResult sr = ChcSymex::solve(*work_prob, sc, eff);
+            SymexResult sr = ChcSymex::solve(*work_prob, sc, &sym_slice);
             res.stats.symex_states += sr.states_explored;
-            const bool timed_out = (sym_ms > 0 && sym_slice.is_termination_requested()) || budget.is_termination_requested();
+            const bool wall_tmo = sym_slice.is_wall_timed_out() || budget.is_termination_requested();
+            const bool rlim_out = sym_slice.is_slice_rlimit_out();
             if (sr.status == LBool::UNSAT && verify_and_return_unsat(std::move(sr.cex), res)) {
-                res.stats.stage_trace.push_back(ChcStageTrace{"symex", round, sym_ms, elapsed_ms_since(t_start), "unsat"});
+                res.stats.stage_trace.push_back(ChcStageTrace{
+                    "symex", round, cap_ms, slice_rlimit, sym_slice.resource_used(), elapsed_ms_since(t_start), "unsat"});
                 res.stats.winning_engine = "symex";
                 return true;
             }
             if (sr.status == LBool::SAT && verify_and_return_sat(std::move(sr.solution), res)) {
-                res.stats.stage_trace.push_back(ChcStageTrace{"symex", round, sym_ms, elapsed_ms_since(t_start), "sat"});
+                res.stats.stage_trace.push_back(ChcStageTrace{
+                    "symex", round, cap_ms, slice_rlimit, sym_slice.resource_used(), elapsed_ms_since(t_start), "sat"});
                 res.stats.winning_engine = "symex";
                 return true;
             }
             res.stats.stage_trace.push_back(ChcStageTrace{
-                "symex", round, sym_ms, elapsed_ms_since(t_start),
-                classify_stage_outcome(LBool::UNKNOWN, "", timed_out)});
+                "symex", round, cap_ms, slice_rlimit, sym_slice.resource_used(), elapsed_ms_since(t_start),
+                classify_stage_outcome(LBool::UNKNOWN, "", wall_tmo, rlim_out)});
             return false;
         };
 
         BvSignedSession bv_signed_session;
-        auto run_bv_int = [&](int64_t bv_int_slice_ms, uint32_t round, uint32_t inner_round_scale) -> bool {
+        auto run_bv_int = [&](int64_t bv_int_cap_ms, uint64_t bv_int_rlimit,
+                              uint32_t round, uint32_t inner_round_scale) -> bool {
             if (budget.is_termination_requested()) return false;
             const auto t_start = Clock::now();
-            ScopedSliceTimeout bv_int_slice(eff_timeout, bv_int_slice_ms);
-            const TimeoutHandler* bv_int_tmo =
-                (bv_int_slice_ms > 0) ? static_cast<const TimeoutHandler*>(&bv_int_slice) : eff_timeout;
+            ScopedSliceBudget bv_int_slice(eff_timeout, bv_int_cap_ms, bv_int_rlimit);
 
             auto run_int_core = [&](const ChcProblem& int_prob,
                                     bool prefer_cegar,
@@ -2008,38 +2225,44 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
             if (bv_signed_pf.signed_dominant) {
                 std::tie(bstatus, bsol, bcex) = ChcBvSigned::solve_with_refinement(
                     *work_prob, bv_signed_pf, run_int_core, params_.preprocess,
-                    bv_int_tmo, params_.sat_solver, 24u, &bv_signed_session);
+                    &bv_int_slice, params_.sat_solver, 24u, &bv_signed_session);
             } else {
                 std::unordered_map<uint32_t, std::vector<Term*>> tmp_c, tmp_s;
                 auto int_solver_cb = [&](const ChcProblem& int_prob) {
-                    return run_int_core(int_prob, /*prefer_cegar=*/true, bv_int_tmo, tmp_c, tmp_s);
+                    return run_int_core(int_prob, /*prefer_cegar=*/true, &bv_int_slice, tmp_c, tmp_s);
                 };
                 std::tie(bstatus, bsol, bcex) = ChcBvEncoding::solve_with_refinement(
-                    *work_prob, int_solver_cb, bv_int_tmo, params_.sat_solver);
+                    *work_prob, int_solver_cb, &bv_int_slice, params_.sat_solver);
             }
-            const bool timed_out =
-                (bv_int_slice_ms > 0 && bv_int_slice.is_termination_requested()) || budget.is_termination_requested();
+            const bool wall_tmo = bv_int_slice.is_wall_timed_out() || budget.is_termination_requested();
+            const bool rlim_out = bv_int_slice.is_slice_rlimit_out();
             const std::string win_name = auto_or_port ? std::string("bv-int") : params_.engine;
             if (bstatus == LBool::SAT && verify_and_return_sat(std::move(bsol), res)) {
-                res.stats.stage_trace.push_back(ChcStageTrace{"bv-int", round, bv_int_slice_ms, elapsed_ms_since(t_start), "sat"});
+                res.stats.stage_trace.push_back(ChcStageTrace{
+                    "bv-int", round, bv_int_cap_ms, bv_int_rlimit, bv_int_slice.resource_used(),
+                    elapsed_ms_since(t_start), "sat"});
                 res.stats.winning_engine = win_name;
                 return true;
             }
             if (bstatus == LBool::UNSAT && verify_and_return_unsat(std::move(bcex), res)) {
-                res.stats.stage_trace.push_back(ChcStageTrace{"bv-int", round, bv_int_slice_ms, elapsed_ms_since(t_start), "unsat"});
+                res.stats.stage_trace.push_back(ChcStageTrace{
+                    "bv-int", round, bv_int_cap_ms, bv_int_rlimit, bv_int_slice.resource_used(),
+                    elapsed_ms_since(t_start), "unsat"});
                 res.stats.winning_engine = win_name;
                 return true;
             }
             res.stats.stage_trace.push_back(ChcStageTrace{
-                "bv-int", round, bv_int_slice_ms, elapsed_ms_since(t_start),
-                classify_stage_outcome(LBool::UNKNOWN, res.reason_unknown, timed_out)});
+                "bv-int", round, bv_int_cap_ms, bv_int_rlimit, bv_int_slice.resource_used(),
+                elapsed_ms_since(t_start),
+                classify_stage_outcome(LBool::UNKNOWN, res.reason_unknown, wall_tmo, rlim_out)});
             return false;
         };
 
         // Explicit single-engine symex on BV (strictly single-engine)
         if (params_.engine == "symex") {
-            const uint32_t d = params_.max_iterations > 0 ? params_.max_iterations : 64u;
-            if (run_bv_symex(d, 4096u, params_.timeout_ms, false, 1u)) {
+            const uint32_t d =
+                params_.symex_max_depth > 0 ? params_.symex_max_depth : params_.max_iterations;
+            if (run_bv_symex(d, /*max_states=*/0u, 0, 0, false, 1u)) {
                 return finish(std::move(res));
             }
             res.status = LBool::UNKNOWN;
@@ -2051,7 +2274,7 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
 
         // Explicit single-engine cegar, spacer, or ice on BV (strictly single-engine via BV-to-Int)
         if (params_.engine == "cegar" || params_.engine == "spacer" || params_.engine == "ice") {
-            if (run_bv_int(0, 1u, 0u)) {
+            if (run_bv_int(0, 0, 1u, 0u)) {
                 return finish(std::move(res));
             }
             res.status = LBool::UNKNOWN;
@@ -2060,14 +2283,11 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
             return finish(std::move(res));
         }
 
-        // Round 1 (auto/portfolio BV fast probes — preserve fast Bit-IC3/Kind/Symex probes for
-        // zero regression on COI-reducible BV benchmarks, followed by cached Signed/Unsigned BV-Int):
-        // BV-1: Fast native bit-level IC3/PDR v2 slice when applicable (linear AND nonlinear pure BV/Bool)
+        // Round 1 (auto/portfolio BV fast probes driven by deterministic rlimit + optional wall cap):
         if (bit_ic3_ok && !budget.is_termination_requested()) {
-            int64_t bic_s1 = bv_pf.is_linear
-                                 ? compute_bounded_slice_ms(eff_timeout, 30, 160, 520, 480)
-                                 : compute_bounded_slice_ms(eff_timeout, 38, 200, 700, 650);
-            if (run_bit_ic3_on(bit_ic3_prob, bit_ic3_needs_bt, 128u, 15000u, bic_s1, 1u)) {
+            const int64_t bic_cap = compute_proportional_wall_cap_ms(eff_timeout, bv_pf.is_linear ? 25 : 32);
+            const uint64_t bic_rlim = bv_pf.is_linear ? 120000ULL : 180000ULL;
+            if (run_bit_ic3_on(bit_ic3_prob, bit_ic3_needs_bt, 128u, 15000u, bic_cap, bic_rlim, 1u)) {
                 return finish(std::move(res));
             }
             if (budget.is_termination_requested()) {
@@ -2077,10 +2297,9 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
             }
         }
 
-        // BV-2: Fast guarded native-BV k-induction slice for clean linear BV transition loops
         if (bv_kind_ok && !budget.is_termination_requested()) {
-            int64_t bk_s1 = compute_bounded_slice_ms(eff_timeout, 12, 70, 200, 200);
-            if (run_bv_kind(16u, bk_s1, 1u)) {
+            const int64_t bk_cap = compute_proportional_wall_cap_ms(eff_timeout, 12);
+            if (run_bv_kind(16u, bk_cap, 80000ULL, 1u)) {
                 return finish(std::move(res));
             }
             if (budget.is_termination_requested()) {
@@ -2090,17 +2309,14 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
             }
         }
 
-        // BV-3: Fast native-BV Symex pass using BvTheory (CaDiCaL) for quick shallow/medium BV UNSAT
         if (!budget.is_termination_requested()) {
             uint32_t d = bit_ic3_ok
                              ? std::min<uint32_t>(std::max<uint32_t>(params_.symex_max_depth, 16u), 20u)
                              : std::max<uint32_t>(params_.symex_max_depth, 20u);
             uint32_t st = bit_ic3_ok ? 256u : 512u;
-            int64_t ms = bit_ic3_ok
-                             ? compute_bounded_slice_ms(eff_timeout, 10, 60, 180, 200)
-                             : compute_bounded_slice_ms(
-                                   eff_timeout, 20, 80, 450, std::max<int64_t>(params_.symex_timeout_ms, 500));
-            if (run_bv_symex(d, st, ms, false, 1u)) {
+            const int64_t sym_cap = compute_proportional_wall_cap_ms(eff_timeout, bit_ic3_ok ? 10 : 18);
+            const uint64_t sym_rlim = bit_ic3_ok ? 30000ULL : 60000ULL;
+            if (run_bv_symex(d, st, sym_cap, sym_rlim, false, 1u)) {
                 return finish(std::move(res));
             }
             if (budget.is_termination_requested()) {
@@ -2110,21 +2326,15 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
             }
         }
 
-        // BV-4: Word-level BV-to-Int Round 1 slice (uses cached Signed NoOverflow/ExactModulo when signed-dominant)
         {
-            int64_t bv_int_slice_ms = 0;
-            if (bit_ic3_ok) {
-                bv_int_slice_ms = wide_signed_word_first
-                                      ? compute_bounded_slice_ms(eff_timeout, 55, 250, 8000, 6000)
-                                      : compute_bounded_slice_ms(
-                                            eff_timeout, bv_pf.is_linear ? 72 : 50, 220, 3500, 3500);
-            } else if (bv_can_escalate) {
-                bv_int_slice_ms = wide_signed_word_first
-                                      ? compute_bounded_slice_ms(eff_timeout, 65, 250, 8000, 6000)
-                                      : compute_bounded_slice_ms(eff_timeout, 75, 220, 3500, 3500);
-            }
+            const int bv_int_pct =
+                wide_signed_word_first ? 55 : (bit_ic3_ok ? (bv_pf.is_linear ? 45 : 35) : 55);
+            const int64_t bv_int_cap =
+                bv_can_escalate ? compute_proportional_wall_cap_ms(eff_timeout, bv_int_pct) : 0;
+            const uint64_t bv_int_rlim =
+                bv_can_escalate ? (wide_signed_word_first ? 450000ULL : 300000ULL) : 0ULL;
             const uint32_t inner_scale = bv_can_escalate ? 1u : 0u;
-            if (run_bv_int(bv_int_slice_ms, 1u, inner_scale)) {
+            if (run_bv_int(bv_int_cap, bv_int_rlim, 1u, inner_scale)) {
                 return finish(std::move(res));
             }
             if (budget.is_termination_requested()) {
@@ -2145,9 +2355,6 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
                 std::vector<BvEscEngine> plan;
                 if (wide_signed_word_first) {
                     plan.push_back(BvEscEngine::BvInt);
-                    // On wide word-level signed arithmetic (>64 relation bits, e.g. multi-var
-                    // 32/64-bit C loops), Round 1 already probed Bit-IC3 & BV k-induction for
-                    // COI-reducible / shallow cases; concentrate Round 2+ budget on word-level LIA!
                     if (bit_ic3_ok && bv_signed_pf.max_rel_bv_bits <= 64u) {
                         plan.push_back(BvEscEngine::BitIc3);
                     }
@@ -2156,8 +2363,6 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
                     }
                     plan.push_back(BvEscEngine::Symex);
                 } else if (bv_pf.has_nonlinear_bv_op) {
-                    // For nonlinear BV ops (bvmul/bvudiv/bvsrem), prioritize native-BV Symex & BV-Int
-                    // ahead of retrying bit-blasted Bit-IC3.
                     plan.push_back(BvEscEngine::Symex);
                     plan.push_back(BvEscEngine::BvInt);
                     if (bit_ic3_ok) plan.push_back(BvEscEngine::BitIc3);
@@ -2183,17 +2388,17 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
                         case BvEscEngine::BitIc3:
                             if (run_bit_ic3_on(bit_ic3_prob, bit_ic3_needs_bt,
                                                rb.bit_ic3_max_level, rb.bit_ic3_max_pobs,
-                                               rb.base_slice_ms, r)) {
+                                               rb.base_slice_ms, rb.base_slice_rlimit, r)) {
                                 return finish(std::move(res));
                             }
                             break;
                         case BvEscEngine::Kind:
-                            if (run_bv_kind(rb.kind_max_k, rb.base_slice_ms, r)) {
+                            if (run_bv_kind(rb.kind_max_k, rb.base_slice_ms, rb.base_slice_rlimit, r)) {
                                 return finish(std::move(res));
                             }
                             break;
                         case BvEscEngine::BvInt:
-                            if (run_bv_int(rb.base_slice_ms, r, r)) {
+                            if (run_bv_int(rb.base_slice_ms, rb.base_slice_rlimit, r, r)) {
                                 return finish(std::move(res));
                             }
                             break;
@@ -2204,8 +2409,12 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
                                                             std::max<int64_t>(rb.symex_slice_ms, rb.base_slice_ms / 2))
                                                  : rb.symex_slice_ms;
                             if (rem >= 0 && is_last_overall) sym_ms = rem;
+                            const uint64_t sym_rlim = bv_pf.has_nonlinear_bv_op
+                                                          ? std::max(rb.symex_slice_rlimit, rb.base_slice_rlimit / 2)
+                                                          : rb.symex_slice_rlimit;
                             const bool use_dfs = (r % 2u == 0u);
-                            if (run_bv_symex(rb.symex_max_depth, rb.symex_max_states, sym_ms, use_dfs, r)) {
+                            if (run_bv_symex(rb.symex_max_depth, rb.symex_max_states, sym_ms,
+                                             sym_rlim, use_dfs, r)) {
                                 return finish(std::move(res));
                             }
                             break;
@@ -2221,21 +2430,27 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
     }
 
     // 2b. Quantified array invariant slice (Quic3 v2: 2-var/2D + incremental + nonlinear tree CEX)
-    //     for both linear and nonlinear Array+LIA CHCs in auto/portfolio mode
-    const bool try_quic3_slice =
+    //     running on array-preserving lightweight-preprocessed problem when available.
+    bool try_quic3_slice =
         (params_.engine == "auto" || params_.engine == "portfolio") &&
         params_.enable_quic3 && prob.has_arrays() && !prob.has_bv();
     if (try_quic3_slice && !budget.is_termination_requested()) {
-        const bool lin_arr = prob.is_linear() && prob.rels.size() <= 64;
-        const bool nonlin_arr = !prob.is_linear() && prob.rels.size() <= 64;
-        int64_t q_s1 = lin_arr
-                           ? compute_bounded_slice_ms(eff_timeout, 42, 180, 750, 700)
-                           : (nonlin_arr
-                                  ? compute_bounded_slice_ms(eff_timeout, 26, 120, 420, 420)
-                                  : compute_bounded_slice_ms(eff_timeout, 12, 70, 180, 180));
+        if (ensure_quic3_preprocessed()) {
+            return finish(std::move(res));
+        }
+        if (!quic3_prob->has_arrays()) {
+            try_quic3_slice = false;
+        }
+    }
+    if (try_quic3_slice && !budget.is_termination_requested()) {
+        const bool lin_arr = quic3_prob->is_linear() && quic3_prob->rels.size() <= 64;
+        const bool nonlin_arr = !quic3_prob->is_linear() && quic3_prob->rels.size() <= 64;
+        const int64_t q_cap = compute_proportional_wall_cap_ms(
+            eff_timeout, lin_arr ? 30 : (nonlin_arr ? 22 : 12));
+        const uint64_t q_rlim = lin_arr ? 150000ULL : (nonlin_arr ? 100000ULL : 60000ULL);
         uint32_t q_lvls = lin_arr ? 40u : 32u;
         uint32_t q_pobs = lin_arr ? 2500u : (nonlin_arr ? 1500u : 800u);
-        if (run_quic3_orig(q_lvls, q_pobs, q_s1, 1u)) {
+        if (run_quic3_on(*quic3_prob, quic3_bts, q_lvls, q_pobs, q_cap, q_rlim, 1u)) {
             return finish(std::move(res));
         }
         if (budget.is_termination_requested()) {
@@ -2253,8 +2468,9 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
     CoreNonBvOptions core_opts;
     core_opts.trace_sink = &res.stats.stage_trace;
     if (try_quic3_slice && params_.max_iterations == 0 && eff_max_rounds > 1u) {
-        core_opts.extra_round_hook = [&](uint32_t round, const ChcRoundBudget& rb, int64_t slice_ms) -> bool {
-            if (run_quic3_orig(rb.quic3_max_level, rb.quic3_max_pobs, slice_ms, round)) {
+        core_opts.extra_round_hook = [&](uint32_t round, const ChcRoundBudget& rb) -> bool {
+            if (run_quic3_orig(rb.quic3_max_level, rb.quic3_max_pobs,
+                               rb.base_slice_ms, rb.base_slice_rlimit, round)) {
                 quic3_solved_orig = true;
                 return true;
             }
@@ -2301,7 +2517,7 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
                 }
             } else if (raw_r.status == LBool::UNSAT) {
                 std::string verr;
-                if (!params_.verify_solution ||
+                if (!(params_.verify_solution || params_.produce_proofs) ||
                     ChcVerifier::verify_counterexample(prob, raw_r.cex, verr, eff_timeout,
                                                        params_.sat_solver, &raw_r.cex)) {
                     res.status = LBool::UNSAT;
@@ -2337,7 +2553,7 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
                 }
             } else if (raw_r.status == LBool::UNSAT) {
                 std::string verr;
-                if (!params_.verify_solution ||
+                if (!(params_.verify_solution || params_.produce_proofs) ||
                     ChcVerifier::verify_counterexample(prob, raw_r.cex, verr, eff_timeout,
                                                        params_.sat_solver, &raw_r.cex)) {
                     res.status = LBool::UNSAT;
@@ -2379,6 +2595,21 @@ ChcSolveResult ChcSolver::solve_assertions(std::span<Term* const> assertions,
 std::string ChcSolver::format_last_model() const {
     if (last_status_ != LBool::SAT || !last_problem_) return "(\n)";
     return last_solution_.format_model(th_, *last_problem_);
+}
+
+bool ChcSolver::has_last_proof() const noexcept {
+    return last_status_ == LBool::UNSAT && last_problem_ && last_cex_.valid &&
+           !last_cex_.nodes.empty();
+}
+
+Term* ChcSolver::get_last_proof() const {
+    if (!has_last_proof()) return nullptr;
+    return last_cex_.to_proof_term(th_, *last_problem_);
+}
+
+std::string ChcSolver::format_last_proof(bool use_cse) const {
+    if (!has_last_proof()) return "(unsat)";
+    return last_cex_.format_proof(th_, *last_problem_, use_cse);
 }
 
 // =========================================================================

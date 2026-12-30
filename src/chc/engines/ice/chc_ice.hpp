@@ -4,6 +4,7 @@
 #include "util/timeout.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -14,7 +15,7 @@ struct RelAffineInvariant;
 
 struct IceConfig {
     uint32_t max_iterations = 0;        // 0 = unlimited (timeout-bound)
-    uint32_t max_samples = 4096;        // Guard against unbounded sample growth
+    uint32_t max_samples = 0;           // 0 = unlimited (timeout-bound)
     uint32_t max_tree_depth = 24;       // Guard against degenerate decision trees
     bool mine_qualifiers = true;        // Mine qualifiers from signatures, clauses, Karr, intervals
     bool mine_conjunctions = true;      // Mine conjunctions of clause atoms (HoIce mine_conjs)
@@ -64,6 +65,29 @@ public:
     static IceResult solve(const ChcProblem& prob,
                            const IceConfig& cfg = {},
                            const TimeoutHandler* timeout = nullptr);
+};
+
+// Persistent, resumable ICE-DT session preserving samples, implication constraints,
+// mined/synthesized qualifiers, candidate invariants, and incremental Teacher solvers across slices.
+class ChcIceSession {
+public:
+    ChcIceSession(const ChcProblem& prob, const IceConfig& cfg = {});
+    ~ChcIceSession();
+
+    ChcIceSession(const ChcIceSession&) = delete;
+    ChcIceSession& operator=(const ChcIceSession&) = delete;
+
+    // Inject newly discovered qualifiers from other engines between slices.
+    void add_qualifiers(const std::unordered_map<uint32_t, std::vector<Term*>>& quals);
+
+    // Run or resume ICE-DT up to cumulative `max_iterations` and `max_samples` under `timeout`.
+    IceResult run(uint32_t max_iterations,
+                  uint32_t max_samples,
+                  const TimeoutHandler* timeout = nullptr);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
 };
 
 } // namespace helix::chc

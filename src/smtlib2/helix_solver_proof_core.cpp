@@ -75,6 +75,15 @@ Term* HelixSolver::get_proof() {
     if (last_result_ != LBool::UNSAT) {
         throw SMTLIBException("No proof available (formula is not unsat)");
     }
+    if (backend_.is_proof(ActiveProofBackend::Chc) && chc_solver_) {
+        const auto& hooks = side_engine_hooks();
+        if (hooks.chc_get_last_proof) {
+            if (Term* pf = hooks.chc_get_last_proof(chc_solver_)) {
+                return pf;
+            }
+        }
+        throw SMTLIBException("No CHC refutation proof available");
+    }
     return ProofEngine::build_proof_term(theory_, engine_->get_proof(),
                                          options_.proof_transformation(),
                                          options_.effective_proof_mode());
@@ -131,6 +140,13 @@ std::string HelixSolver::get_proof_string() {
     }
     if (last_result_ != LBool::UNSAT) {
         throw SMTLIBException("No proof available (formula is not unsat)");
+    }
+    if (backend_.is_proof(ActiveProofBackend::Chc) && chc_solver_) {
+        const auto& hooks = side_engine_hooks();
+        if (hooks.chc_format_last_proof) {
+            return hooks.chc_format_last_proof(chc_solver_, options_.print_terms_cse());
+        }
+        throw SMTLIBException("No CHC refutation proof available");
     }
     if (options_.proof_format() == "lrat" && backend_.is_proof(ActiveProofBackend::FastBvLrat)) {
         return bv_theory_->last_lrat_proof();

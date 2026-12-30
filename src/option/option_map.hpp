@@ -273,6 +273,7 @@ public:
     bool chc_tpa() const noexcept { return chc_tpa_; }
     bool chc_kind() const noexcept { return chc_kind_; }
     bool chc_ice() const noexcept { return chc_ice_; }
+    bool chc_share_hints() const noexcept { return chc_share_hints_; }
     int64_t chc_portfolio_max_rounds() const noexcept { return chc_portfolio_max_rounds_; }
 
     // String theory options
@@ -414,7 +415,7 @@ private:
     std::string chc_bv_encoding_ = "auto";
     bool chc_verify_solution_ = true;
     int64_t chc_max_iterations_ = 0;
-    int64_t chc_symex_max_depth_ = 16;
+    int64_t chc_symex_max_depth_ = 0;
     int64_t chc_symex_timeout_ms_ = 500;
     bool chc_array_split_ = true;
     bool chc_adt_expand_ = true;
@@ -424,6 +425,7 @@ private:
     bool chc_tpa_ = true;
     bool chc_kind_ = true;
     bool chc_ice_ = true;
+    bool chc_share_hints_ = true;
     int64_t chc_portfolio_max_rounds_ = 6;
     bool strings_exp_ = true;
     bool strings_parikh_ = true;

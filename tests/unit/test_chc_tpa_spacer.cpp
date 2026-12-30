@@ -1161,19 +1161,24 @@ void test_v45_portfolio_observability_and_escalation() {
         CHECK(threw);
     }
 
-    // 3. Geometric escalation budget helper: unbounded, bounded, final-round, overflow safety
+    // 3. Geometric escalation budget helper: deterministic rlimit-first unbounded,
+    //    proportional wall-clock bounded, final-round, and overflow safety
     {
-        // Unbounded: r=2..6 -> 2s, 6s, 18s, 54s, 162s
-        const int64_t expected_ms[] = {2000, 6000, 18000, 54000, 162000};
+        // Unbounded (remaining_ms == -1): zero wall-clock slicing, 3x geometric rlimit
+        const uint64_t expected_rlimit[] = {300000ULL, 900000ULL, 2700000ULL, 8100000ULL, 24300000ULL};
         ChcRoundBudget prev;
         for (uint32_t r = 2; r <= 6; ++r) {
             ChcRoundBudget rb = compute_escalation_round_budget(r, 6u, -1, 4u);
             CHECK_MSG(rb.round == r, "round index");
-            CHECK_MSG(rb.base_slice_ms == expected_ms[r - 2],
-                      "unbounded geo slice r=" + std::to_string(r) + " got " + std::to_string(rb.base_slice_ms));
-            CHECK_MSG(rb.symex_slice_ms > 0 && rb.symex_slice_ms <= rb.base_slice_ms,
-                      "symex slice bounded by base slice");
+            CHECK_MSG(rb.base_slice_ms == 0 && rb.symex_slice_ms == 0,
+                      "unbounded escalation must NOT set wall-clock slices");
+            CHECK_MSG(rb.base_slice_rlimit == expected_rlimit[r - 2],
+                      "unbounded geo rlimit r=" + std::to_string(r) + " got " +
+                          std::to_string(rb.base_slice_rlimit));
+            CHECK_MSG(rb.symex_slice_rlimit > 0 && rb.symex_slice_rlimit <= rb.base_slice_rlimit,
+                      "symex rlimit bounded by base rlimit");
             if (r > 2) {
+                CHECK(rb.base_slice_rlimit > prev.base_slice_rlimit);
                 CHECK(rb.spacer_max_pobs > prev.spacer_max_pobs);
                 CHECK(rb.spacer_max_level > prev.spacer_max_level);
                 CHECK(rb.kind_max_k > prev.kind_max_k);
@@ -1188,11 +1193,13 @@ void test_v45_portfolio_observability_and_escalation() {
             prev = rb;
         }
 
-        // Bounded fair sharing & clamping
-        ChcRoundBudget b2 = compute_escalation_round_budget(2u, 6u, 20000, 4u);
-        CHECK(b2.base_slice_ms == 2000); // min(2000, 20000/4)
-        ChcRoundBudget b3 = compute_escalation_round_budget(3u, 6u, 20000, 4u);
-        CHECK(b3.base_slice_ms == 5000); // min(6000, 20000/4)
+        // Bounded proportional wall-clock safety cap (2^rounds_left - 1 geometric share)
+        ChcRoundBudget b2 = compute_escalation_round_budget(2u, 6u, 31000, 4u);
+        ChcRoundBudget b3 = compute_escalation_round_budget(3u, 6u, 31000, 4u);
+        ChcRoundBudget b5 = compute_escalation_round_budget(5u, 6u, 31000, 4u);
+        CHECK(b2.base_slice_ms > 0 && b2.base_slice_ms < b3.base_slice_ms &&
+              b3.base_slice_ms < b5.base_slice_ms);
+        CHECK(b2.symex_slice_ms > 0 && b2.symex_slice_ms <= b2.base_slice_ms);
         ChcRoundBudget b_final = compute_escalation_round_budget(6u, 6u, 15000, 1u);
         CHECK(b_final.base_slice_ms == 15000); // final round, last engine gets full remainder
         ChcRoundBudget b_zero = compute_escalation_round_budget(3u, 6u, 0, 2u);
@@ -1200,7 +1207,8 @@ void test_v45_portfolio_observability_and_escalation() {
 
         // High round number must never overflow
         ChcRoundBudget b_high = compute_escalation_round_budget(20u, 20u, -1, 2u);
-        CHECK(b_high.base_slice_ms == 600000);
+        CHECK(b_high.base_slice_ms == 0);
+        CHECK(b_high.base_slice_rlimit == 100000000ULL);
     }
 
     // 4. winning_engine + stage_trace + strict single-engine modes

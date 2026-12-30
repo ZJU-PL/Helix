@@ -58,123 +58,148 @@ public:
     }
 
     TpaResult run() {
+        return run_until(cfg_.max_level, cfg_.max_refinements);
+    }
+
+    TpaResult run_until(uint32_t max_level, uint32_t max_refinements) {
         TpaResult res;
+        cfg_.max_level = max_level;
+        cfg_.max_refinements = max_refinements;
+        res.max_level_reached = max_level_reached_;
+        res.refinements = refinements_;
+        res.power_lemmas = total_power_lemmas();
+
         if (is_timed_out(timeout_)) {
             res.reason_unknown = "timeout";
             return res;
         }
 
-        // 1. Discover Houdini-verified 1-inductive auxiliary invariants (guarded on huge TS)
-        AuxInvResult aux;
-        aux.conjunction = th_.true_term();
-        if (cfg_.use_karr_invariants) {
-            aux = discover_aux_invariants(ts_, /*use_karr=*/true, /*use_interval=*/true,
-                                          timeout_, cfg_.sat_solver);
-        } else if (ts_.loc_enc == LocEncoding::IntLoc || ts_.loc_enc == LocEncoding::RealLoc) {
-            aux.conjunction = ts_.loc_domain_formula(x0_);
-        }
-        aux_inv_ = aux.conjunction;
-        aux_inv_x1_ = rename_state_vars(th_, aux_inv_, x0_, x1_);
-
-        // Immediate safety check with Aux alone
-        if (aux_inv_ != th_.true_term()) {
-            ChcWorkerSolver w(th_, WorkerMode::Standard, 0, timeout_, cfg_.sat_solver);
-            w.assert_formula(aux_inv_);
-            w.assert_formula(ts_.instantiate_bad(x0_, nullptr, "tpa_aux_b"));
-            if (w.check_sat() == LBool::UNSAT) {
-                if (try_finalize_sat(aux_inv_, res)) return res;
+        if (!initialized_) {
+            // 1. Discover Houdini-verified 1-inductive auxiliary invariants (guarded on huge TS)
+            AuxInvResult aux;
+            aux.conjunction = th_.true_term();
+            if (cfg_.use_karr_invariants) {
+                aux = discover_aux_invariants(ts_, /*use_karr=*/true, /*use_interval=*/true,
+                                              timeout_, cfg_.sat_solver);
+            } else if (ts_.loc_enc == LocEncoding::IntLoc || ts_.loc_enc == LocEncoding::RealLoc) {
+                aux.conjunction = ts_.loc_domain_formula(x0_);
             }
-        }
-
-        // Build effective Init, Trans, Bad restricted to verified 1-inductive Aux
-        init_eff_ = simplify_chc_term(
-            th_, mk_conj(th_, std::vector<Term*>{
-                                  aux_inv_, ts_.instantiate_init(x0_, nullptr, "tpa_init")}));
-        bad_eff_ = simplify_chc_term(
-            th_, mk_conj(th_, std::vector<Term*>{
-                                  aux_inv_, ts_.instantiate_bad(x0_, nullptr, "tpa_bad")}));
-        trans_eff_ = simplify_chc_term(
-            th_, mk_conj(th_, std::vector<Term*>{
-                                  aux_inv_,
-                                  ts_.instantiate_trans(x0_, x1_, nullptr, "tpa_tr"),
-                                  aux_inv_x1_}));
-        large_ts_ = (x0_.size() > 36 || dag_size(trans_eff_) > 600);
-
-        // 2. Initialize persistent Init, Base-Trans (exact 1-step!), and Inductiveness solvers
-        init_persistent_solvers();
-
-        // 3. Check 0-step reachability: Init_eff(X0) /\ Bad_eff(X0)
-        {
-            std::vector<Term*> bad_sels;
-            init_solver_->push(1);
-            init_solver_->assert_formula(ts_.instantiate_bad(x0_, &bad_sels, "tpa0_b"));
-            LBool r0 = init_solver_->check_sat();
-            if (r0 == LBool::SAT) {
-                size_t ii = pick_firing_index(th_, *init_solver_, init_fact_sels_, ts_.facts.size());
-                size_t bi = pick_firing_index(th_, *init_solver_, bad_sels, ts_.bads.size());
-                init_solver_->pop(1);
-                if (auto cex = ts_.build_cex(ii, {}, bi, timeout_, cfg_.sat_solver)) {
-                    if (try_finalize_unsat(std::move(*cex), res)) return res;
-                }
-                res.reason_unknown = is_timed_out(timeout_) ? "timeout" : "cex-verification-failed";
-                return res;
-            }
-            init_solver_->pop(1);
-            if (r0 != LBool::UNSAT) {
-                res.reason_unknown = is_timed_out(timeout_) ? "timeout" : "init-bad-unknown";
-                return res;
-            }
-        }
-
-        if (ts_.trans.empty()) {
-            // 0-transition system with verified UNSAT Init /\ Bad
-            if (ts_.bad_qf_exact) {
-                Term* cand = simplify_chc_term(
-                    th_, mk_conj(th_, std::vector<Term*>{
-                                          aux_inv_, th_.mk_not(ts_.instantiate_bad_qf(x0_))}));
-                if (try_finalize_sat(cand, res)) return res;
-            }
-            if (Term* itp0 = compute_clean_interpolant(
-                    th_, init_eff_, bad_eff_, x0_, ItpStrength::Weak, timeout_, cfg_.sat_solver, 250)) {
-                Term* cand = simplify_chc_term(th_, mk_conj(th_, std::vector<Term*>{aux_inv_, itp0}));
-                if (try_finalize_sat(cand, res)) return res;
-            }
-            res.reason_unknown = is_timed_out(timeout_) ? "timeout" : "empty-trans-invariant-failed";
-            return res;
-        }
-
-        // 3b. Immediate 1-inductiveness check for `Aux /\ !Bad_qf` (1 SMT call!)
-        if (cfg_.use_karr_invariants && ts_.bad_qf_exact && !ts_.trans.empty() &&
-            !is_timed_out(timeout_)) {
-            Term* prop_p = simplify_chc_term(
-                th_, mk_conj(th_, std::vector<Term*>{
-                                      aux_inv_, th_.mk_not(ts_.instantiate_bad_qf(x0_))}));
-            Term* prop_p_x1 = rename_state_vars(th_, prop_p, x0_, x1_);
-            ind_check_solver_->push(1);
-            ind_check_solver_->assert_formula(prop_p);
-            ind_check_solver_->assert_formula(th_.mk_not(prop_p_x1));
-            LBool r1 = ind_check_solver_->check_sat();
-            ind_check_solver_->pop(1);
-            if (r1 == LBool::UNSAT) {
-                if (try_finalize_sat(prop_p, res)) return res;
-            }
-        }
-
-        // 4. Batch-mine frame equalities, monotonicity, and exact constant step deltas (3-8 SMT calls!)
-        mine_transition_invariants();
-
-        // 5. Main Split-TPA Loop over levels k = 0 .. cfg_.max_level
-        //    Level k covers ALL step counts in [0, 2^k - 1] via unary U_k(x) and exact powers E_j(x, x')!
-        for (uint32_t k = 0; k <= cfg_.max_level; ++k) {
             if (is_timed_out(timeout_)) {
                 res.reason_unknown = "timeout";
                 return res;
             }
-            if (refinements_ >= cfg_.max_refinements) {
+            aux_inv_ = aux.conjunction;
+            aux_inv_x1_ = rename_state_vars(th_, aux_inv_, x0_, x1_);
+
+            // Immediate safety check with Aux alone
+            if (aux_inv_ != th_.true_term()) {
+                ChcWorkerSolver w(th_, WorkerMode::Standard, 0, timeout_, cfg_.sat_solver);
+                w.assert_formula(aux_inv_);
+                w.assert_formula(ts_.instantiate_bad(x0_, nullptr, "tpa_aux_b"));
+                if (w.check_sat() == LBool::UNSAT) {
+                    if (try_finalize_sat(aux_inv_, res)) return res;
+                }
+            }
+
+            // Build effective Init, Trans, Bad restricted to verified 1-inductive Aux
+            init_eff_ = simplify_chc_term(
+                th_, mk_conj(th_, std::vector<Term*>{
+                                      aux_inv_, ts_.instantiate_init(x0_, nullptr, "tpa_init")}));
+            bad_eff_ = simplify_chc_term(
+                th_, mk_conj(th_, std::vector<Term*>{
+                                      aux_inv_, ts_.instantiate_bad(x0_, nullptr, "tpa_bad")}));
+            trans_eff_ = simplify_chc_term(
+                th_, mk_conj(th_, std::vector<Term*>{
+                                      aux_inv_,
+                                      ts_.instantiate_trans(x0_, x1_, nullptr, "tpa_tr"),
+                                      aux_inv_x1_}));
+            large_ts_ = (x0_.size() > 36 || dag_size(trans_eff_) > 600);
+
+            // 2. Initialize persistent Init, Base-Trans (exact 1-step!), and Inductiveness solvers
+            init_persistent_solvers();
+
+            // 3. Check 0-step reachability: Init_eff(X0) /\ Bad_eff(X0)
+            {
+                std::vector<Term*> bad_sels;
+                init_solver_->push(1);
+                init_solver_->assert_formula(ts_.instantiate_bad(x0_, &bad_sels, "tpa0_b"));
+                LBool r0 = init_solver_->check_sat();
+                if (r0 == LBool::SAT) {
+                    size_t ii = pick_firing_index(th_, *init_solver_, init_fact_sels_, ts_.facts.size());
+                    size_t bi = pick_firing_index(th_, *init_solver_, bad_sels, ts_.bads.size());
+                    init_solver_->pop(1);
+                    if (auto cex = ts_.build_cex(ii, {}, bi, timeout_, cfg_.sat_solver)) {
+                        if (try_finalize_unsat(std::move(*cex), res)) return res;
+                    }
+                    res.reason_unknown = is_timed_out(timeout_) ? "timeout" : "cex-verification-failed";
+                    return res;
+                }
+                init_solver_->pop(1);
+                if (r0 != LBool::UNSAT) {
+                    res.reason_unknown = is_timed_out(timeout_) ? "timeout" : "init-bad-unknown";
+                    return res;
+                }
+            }
+
+            if (ts_.trans.empty()) {
+                // 0-transition system with verified UNSAT Init /\ Bad
+                if (ts_.bad_qf_exact) {
+                    Term* cand = simplify_chc_term(
+                        th_, mk_conj(th_, std::vector<Term*>{
+                                              aux_inv_, th_.mk_not(ts_.instantiate_bad_qf(x0_))}));
+                    if (try_finalize_sat(cand, res)) return res;
+                }
+                if (Term* itp0 = compute_clean_interpolant(
+                        th_, init_eff_, bad_eff_, x0_, ItpStrength::Weak, timeout_, cfg_.sat_solver, 250)) {
+                    Term* cand = simplify_chc_term(th_, mk_conj(th_, std::vector<Term*>{aux_inv_, itp0}));
+                    if (try_finalize_sat(cand, res)) return res;
+                }
+                res.reason_unknown = is_timed_out(timeout_) ? "timeout" : "empty-trans-invariant-failed";
+                return res;
+            }
+
+            // 3b. Immediate 1-inductiveness check for `Aux /\ !Bad_qf` (1 SMT call!)
+            if (cfg_.use_karr_invariants && ts_.bad_qf_exact && !ts_.trans.empty() &&
+                !is_timed_out(timeout_)) {
+                Term* prop_p = simplify_chc_term(
+                    th_, mk_conj(th_, std::vector<Term*>{
+                                          aux_inv_, th_.mk_not(ts_.instantiate_bad_qf(x0_))}));
+                Term* prop_p_x1 = rename_state_vars(th_, prop_p, x0_, x1_);
+                ind_check_solver_->push(1);
+                ind_check_solver_->assert_formula(prop_p);
+                ind_check_solver_->assert_formula(th_.mk_not(prop_p_x1));
+                LBool r1 = ind_check_solver_->check_sat();
+                ind_check_solver_->pop(1);
+                if (r1 == LBool::UNSAT) {
+                    if (try_finalize_sat(prop_p, res)) return res;
+                }
+            }
+
+            // 4. Batch-mine frame equalities, monotonicity, and exact constant step deltas (3-8 SMT calls!)
+            mine_transition_invariants();
+            initialized_ = true;
+        }
+
+        // 5. Main Split-TPA Loop: resume from `cur_k_` up to `cfg_.max_level`
+        //    Level k covers ALL step counts in [0, 2^k - 1] via unary U_k(x) and exact powers E_j(x, x')!
+        for (; cur_k_ <= cfg_.max_level; ++cur_k_) {
+            const uint32_t k = cur_k_;
+            if (is_timed_out(timeout_)) {
+                res.max_level_reached = max_level_reached_;
+                res.refinements = refinements_;
+                res.power_lemmas = total_power_lemmas();
+                res.reason_unknown = "timeout";
+                return res;
+            }
+            if (cfg_.max_refinements > 0 && refinements_ >= cfg_.max_refinements) {
+                res.max_level_reached = max_level_reached_;
+                res.refinements = refinements_;
+                res.power_lemmas = total_power_lemmas();
                 res.reason_unknown = "refinement-limit";
                 return res;
             }
-            res.max_level_reached = k;
+            max_level_reached_ = std::max(max_level_reached_, k);
+            res.max_level_reached = max_level_reached_;
             ensure_reach_level(k);
             if (k > 0) ensure_exact_level(k - 1);
 
@@ -208,8 +233,15 @@ public:
             // U_k(X0) /\ Bad_eff(X0) is UNSAT and Init_eff(X0) => U_k(X0)!
             // Check 1-inductiveness, run bounded CTI/PDR strengthening, and check fixedpoint extraction!
             if (try_extract_inductive_invariant(k, res)) return res;
+            if (is_timed_out(timeout_)) {
+                res.reason_unknown = "timeout";
+                return res;
+            }
         }
 
+        res.max_level_reached = max_level_reached_;
+        res.refinements = refinements_;
+        res.power_lemmas = total_power_lemmas();
         res.reason_unknown = "max-level-reached";
         return res;
     }
@@ -835,7 +867,8 @@ private:
                             bool probe,
                             ProbeBudget& budget,
                             ConcreteTrace& out_trace) {
-        if (is_timed_out(timeout_) || refinements_ >= cfg_.max_refinements) {
+        if (is_timed_out(timeout_) ||
+            (cfg_.max_refinements > 0 && refinements_ >= cfg_.max_refinements)) {
             return PowerStatus::Failed;
         }
         if (probe) {
@@ -931,7 +964,8 @@ private:
         // Recursive case level >= 2: `From(X0) /\ E_{k-1}(X0, X1) /\ E_{k-1}(X1, X2) /\ To(X2)`
         const uint32_t max_iters = probe ? 20u : 56u;
         for (uint32_t iter = 0; iter < max_iters; ++iter) {
-            if (is_timed_out(timeout_) || refinements_ >= cfg_.max_refinements) {
+            if (is_timed_out(timeout_) ||
+            (cfg_.max_refinements > 0 && refinements_ >= cfg_.max_refinements)) {
                 return PowerStatus::Failed;
             }
             if (probe && (budget.leaf_budget <= 0 || budget.node_budget <= 0)) {
@@ -1102,7 +1136,8 @@ private:
         const auto from_locs = state_locals(from_x0);
         const auto to_locs = state_locals(to_x0);
         for (uint32_t iter = 0; iter < 32; ++iter) {
-            if (is_timed_out(timeout_) || refinements_ >= cfg_.max_refinements) {
+            if (is_timed_out(timeout_) ||
+            (cfg_.max_refinements > 0 && refinements_ >= cfg_.max_refinements)) {
                 return PowerStatus::Failed;
             }
             sync_exact_comp_solver(level);
@@ -1164,7 +1199,8 @@ private:
                             bool probe,
                             ProbeBudget& budget,
                             ConcreteTrace& out_trace) {
-        if (is_timed_out(timeout_) || refinements_ >= cfg_.max_refinements) {
+        if (is_timed_out(timeout_) ||
+            (cfg_.max_refinements > 0 && refinements_ >= cfg_.max_refinements)) {
             return PowerStatus::Failed;
         }
         if (probe) {
@@ -1223,7 +1259,8 @@ private:
         const uint32_t max_iters = probe ? 20u : 56u;
 
         for (uint32_t iter = 0; iter < max_iters; ++iter) {
-            if (is_timed_out(timeout_) || refinements_ >= cfg_.max_refinements) {
+            if (is_timed_out(timeout_) ||
+            (cfg_.max_refinements > 0 && refinements_ >= cfg_.max_refinements)) {
                 return PowerStatus::Failed;
             }
             if (probe && (budget.leaf_budget <= 0 || budget.node_budget <= 0)) {
@@ -1522,7 +1559,8 @@ private:
         const auto tgt_locs = state_locals(target_x0);
 
         for (uint32_t iter = 0; iter < 32; ++iter) {
-            if (is_timed_out(timeout_) || refinements_ >= cfg_.max_refinements) {
+            if (is_timed_out(timeout_) ||
+            (cfg_.max_refinements > 0 && refinements_ >= cfg_.max_refinements)) {
                 return PowerStatus::Failed;
             }
             // Check < 2^{k-1} first
@@ -1887,7 +1925,7 @@ private:
     const ChcProblem& prob_;
     const LinearTS& ts_;
     Theory& th_;
-    const TpaConfig& cfg_;
+    TpaConfig cfg_;
     const TimeoutHandler* timeout_ = nullptr;
 
     std::vector<TermVariable*> x0_, x1_, x2_;
@@ -1914,9 +1952,117 @@ private:
     std::vector<std::unique_ptr<ExactLevel>> exact_levels_;
     std::unique_ptr<BoundedPdrStrengthener> pdr_;
     uint32_t refinements_ = 0;
+    bool initialized_ = false;
+    uint32_t cur_k_ = 0;
+    uint32_t max_level_reached_ = 0;
 };
 
 } // namespace
+
+// =========================================================================
+// ChcTpaSession (Resumable Split-TPA Session)
+// =========================================================================
+
+struct ChcTpaSession::Impl {
+    const ChcProblem& prob;
+    TpaConfig cfg;
+    SessionTimeoutProxy timeout_proxy;
+
+    bool built = false;
+    bool inapplicable = false;
+    std::string reject_reason;
+    bool finished = false;
+    TpaResult terminal_res;
+
+    ts_detail::LinearTS ts;
+    std::unique_ptr<SplitTpaEngine> engine;
+
+    Impl(const ChcProblem& p, const TpaConfig& c) : prob(p), cfg(c) {}
+
+    TpaResult run_slice(uint32_t max_level,
+                        uint32_t max_refinements,
+                        const TimeoutHandler* timeout) {
+        using namespace ts_detail;
+        if (finished) return terminal_res;
+
+        SessionTimeoutGuard guard(timeout_proxy, timeout);
+        const TimeoutHandler* tmo = &timeout_proxy;
+        cfg.max_level = max_level;
+        cfg.max_refinements = max_refinements;
+
+        TpaResult res;
+        if (is_timed_out(tmo)) {
+            res.reason_unknown = "timeout";
+            return res;
+        }
+
+        if (!built) {
+            if (!LinearTS::build(prob, /*allow_bv=*/false, cfg.inline_chains, tmo, cfg.sat_solver, ts)) {
+                inapplicable = true;
+                reject_reason = ts.reject_reason.empty() ? "unsupported-chc" : ts.reject_reason;
+                finished = true;
+                terminal_res.status = LBool::UNKNOWN;
+                terminal_res.reason_unknown = reject_reason;
+                return terminal_res;
+            }
+            if (ts.trivial_sat) {
+                if (cfg.verify_solution) {
+                    std::string err;
+                    if (!ChcVerifier::verify_solution(prob, ts.trivial_solution, err, tmo, cfg.sat_solver)) {
+                        res.reason_unknown = "verification-failed: " + err;
+                        return res;
+                    }
+                }
+                res.status = LBool::SAT;
+                res.solution = std::move(ts.trivial_solution);
+                finished = true;
+                terminal_res = res;
+                return res;
+            }
+            if (ts.trivial_unsat) {
+                if (cfg.verify_solution) {
+                    std::string err;
+                    if (!ChcVerifier::verify_counterexample(prob, ts.trivial_cex, err, tmo,
+                                                            cfg.sat_solver, &ts.trivial_cex)) {
+                        res.reason_unknown = "cex-verification-failed: " + err;
+                        return res;
+                    }
+                }
+                res.status = LBool::UNSAT;
+                res.cex = std::move(ts.trivial_cex);
+                finished = true;
+                terminal_res = res;
+                return res;
+            }
+            engine = std::make_unique<SplitTpaEngine>(prob, ts, cfg, tmo);
+            built = true;
+        }
+
+        if (inapplicable || !engine) {
+            res.reason_unknown = reject_reason;
+            return res;
+        }
+
+        TpaResult r = engine->run_until(max_level, max_refinements);
+        if (r.status == LBool::SAT || r.status == LBool::UNSAT) {
+            finished = true;
+            terminal_res = r;
+        }
+        return r;
+    }
+};
+
+ChcTpaSession::ChcTpaSession(const ChcProblem& prob, const TpaConfig& cfg)
+    : impl_(std::make_unique<Impl>(prob, cfg)) {}
+
+ChcTpaSession::~ChcTpaSession() = default;
+
+TpaResult ChcTpaSession::run(uint32_t max_level,
+                             uint32_t max_refinements,
+                             const TimeoutHandler* timeout) {
+    if (!impl_) return {};
+    return impl_->run_slice(max_level, max_refinements, timeout);
+}
 
 // =========================================================================
 // ChcTpa::solve
@@ -1925,47 +2071,8 @@ private:
 TpaResult ChcTpa::solve(const ChcProblem& prob,
                         const TpaConfig& cfg,
                         const TimeoutHandler* timeout) {
-    using namespace ts_detail;
-    TpaResult res;
-    if (is_timed_out(timeout)) {
-        res.reason_unknown = "timeout";
-        return res;
-    }
-
-    LinearTS ts;
-    if (!LinearTS::build(prob, /*allow_bv=*/false, cfg.inline_chains, timeout, cfg.sat_solver, ts)) {
-        res.reason_unknown = ts.reject_reason.empty() ? "unsupported-chc" : ts.reject_reason;
-        return res;
-    }
-
-    if (ts.trivial_sat) {
-        if (cfg.verify_solution) {
-            std::string err;
-            if (!ChcVerifier::verify_solution(prob, ts.trivial_solution, err, timeout, cfg.sat_solver)) {
-                res.reason_unknown = "verification-failed: " + err;
-                return res;
-            }
-        }
-        res.status = LBool::SAT;
-        res.solution = std::move(ts.trivial_solution);
-        return res;
-    }
-    if (ts.trivial_unsat) {
-        if (cfg.verify_solution) {
-            std::string err;
-            if (!ChcVerifier::verify_counterexample(prob, ts.trivial_cex, err, timeout,
-                                                    cfg.sat_solver, &ts.trivial_cex)) {
-                res.reason_unknown = "cex-verification-failed: " + err;
-                return res;
-            }
-        }
-        res.status = LBool::UNSAT;
-        res.cex = std::move(ts.trivial_cex);
-        return res;
-    }
-
-    SplitTpaEngine engine(prob, ts, cfg, timeout);
-    return engine.run();
+    ChcTpaSession session(prob, cfg);
+    return session.run(cfg.max_level, cfg.max_refinements, timeout);
 }
 
 } // namespace helix::chc

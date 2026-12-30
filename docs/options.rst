@@ -533,11 +533,11 @@ Constrained Horn Clauses (CHC / Horn)
    * - ``:chc.max-iterations``
      - int
      - ``0``
-     - Maximum refinement iterations (``0`` = unlimited)
+     - Maximum refinement / level / depth bound (``0`` = unlimited)
    * - ``:chc.symex-max-depth``
      - int
-     - ``16``
-     - Maximum symbolic execution depth (≥ 0)
+     - ``0``
+     - Maximum symbolic execution depth (``0`` = unlimited in single-engine ``symex``; portfolio fast-probe defaults to ``16``)
    * - ``:chc.symex-timeout-ms``
      - int
      - ``500``
@@ -574,6 +574,10 @@ Constrained Horn Clauses (CHC / Horn)
      - bool
      - ``true``
      - Enable ICE-DT learning engine in portfolio
+   * - ``:chc.share-hints``
+     - bool
+     - ``true``
+     - Enable conservative cross-engine hint sharing in CHC portfolio (globally 1-inductive hints into live Spacer sessions, compact predicates into CEGAR/ICE)
    * - ``:chc.portfolio-max-rounds``
      - int
      - ``6``

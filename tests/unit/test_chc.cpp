@@ -2215,6 +2215,10 @@ void test_spacer_expand_bnd_concretize_and_mbi();
 void test_ice_data_hornsat_and_eval();
 void test_ice_engine_lia_nonlinear_disjunctive_mod_lra_bool_adt();
 void test_ice_options_inapplicable_portfolio_and_smtlib();
+void test_resumable_engine_sessions();
+void test_quic3_lightweight_preprocessing();
+void test_chc_refutation_proof_export();
+void test_single_engine_uncapped_defaults();
 
 } // namespace helix_chc_test
 
@@ -2271,6 +2275,11 @@ int run_chc_tests() {
     test_ice_data_hornsat_and_eval();
     test_ice_engine_lia_nonlinear_disjunctive_mod_lra_bool_adt();
     test_ice_options_inapplicable_portfolio_and_smtlib();
+    // Resumable engine sessions, Quic3 lightweight preprocessing, and CHC proof export tests
+    test_resumable_engine_sessions();
+    test_quic3_lightweight_preprocessing();
+    test_chc_refutation_proof_export();
+    test_single_engine_uncapped_defaults();
     std::cout << "All " << g_passed << " CHC unit tests passed!\n";
     return 0;
 }

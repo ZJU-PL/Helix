@@ -80,6 +80,70 @@ private:
 };
 
 // =========================================================================
+// Rebindable Timeout Proxy for Persistent / Resumable Engine Sessions
+// =========================================================================
+
+// Allows a persistent engine session (and all child ChcWorkerSolver / ChcPropSolver
+// instances pointing to `&proxy`) to pause at the end of a time slice and cleanly
+// resume under a new slice timeout in a later portfolio round without dangling pointers.
+class SessionTimeoutProxy final : public TimeoutHandler {
+public:
+    void bind(const TimeoutHandler* active) noexcept {
+        active_ = active;
+        reset_cancel();
+        if (active_ && active_->has_timeout()) {
+            set_timeout_ms(active_->remaining_ms());
+        } else {
+            clear_timeout();
+        }
+    }
+
+    void unbind() noexcept {
+        active_ = nullptr;
+        reset_cancel();
+        clear_timeout();
+    }
+
+    bool is_cancelled() const noexcept override {
+        return TimeoutHandler::is_cancelled() || (active_ && active_->is_cancelled());
+    }
+
+    bool is_termination_requested() const override {
+        return TimeoutHandler::is_termination_requested() ||
+               (active_ && active_->is_termination_requested());
+    }
+
+    bool has_resource_limit() const noexcept override {
+        return active_ && active_->has_resource_limit();
+    }
+
+    uint64_t remaining_resource() const noexcept override {
+        return active_ ? active_->remaining_resource() : 0ULL;
+    }
+
+    void charge_resource(uint64_t amount) const noexcept override {
+        if (active_) active_->charge_resource(amount);
+    }
+
+private:
+    const TimeoutHandler* active_ = nullptr;
+};
+
+class SessionTimeoutGuard {
+public:
+    SessionTimeoutGuard(SessionTimeoutProxy& proxy, const TimeoutHandler* active) noexcept
+        : proxy_(proxy) {
+        proxy_.bind(active);
+    }
+    ~SessionTimeoutGuard() noexcept { proxy_.unbind(); }
+    SessionTimeoutGuard(const SessionTimeoutGuard&) = delete;
+    SessionTimeoutGuard& operator=(const SessionTimeoutGuard&) = delete;
+
+private:
+    SessionTimeoutProxy& proxy_;
+};
+
+// =========================================================================
 // Worker SMT Solver (owns isolated Theory + HelixSolver)
 // =========================================================================
 
@@ -131,6 +195,7 @@ private:
 
     Theory& parent_th_;
     const TimeoutHandler* parent_timeout_ = nullptr;
+    int64_t base_timeout_ms_ = 0;
     std::unique_ptr<NullLogger> logger_;
     std::unique_ptr<OptionMap> opts_;
     std::unique_ptr<HelixSolver> solver_;
@@ -253,6 +318,10 @@ struct ChcCounterexample {
 
     std::string to_string(const ChcProblem& prob) const;
     Term* to_answer_term(Theory& th, const ChcProblem& prob) const;
+    // Build a hyper-resolution refutation proof Term* deriving `false` from `prob`'s Horn clauses.
+    Term* to_proof_term(Theory& th, const ChcProblem& prob) const;
+    // Format the CHC refutation proof as a flat SMT-LIB2 `(let ...)` hyper-resolution DAG.
+    std::string format_proof(Theory& th, const ChcProblem& prob, bool use_cse = true) const;
 };
 
 // =========================================================================

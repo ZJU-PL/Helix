@@ -13,8 +13,8 @@ struct BitIc3Config {
     uint32_t max_state_bits = 4096;       // Max live bit-width of any single relation
     uint32_t max_total_state_bits = 8192; // Max total live state bits summed across all relations
     uint32_t max_aig_nodes = 2000000;     // Guard against AIG blowup on wide nonlinear BV ops
-    uint32_t max_level = 256;             // Max IC3 frame depth
-    uint32_t max_pobs = 25000;            // Max proof obligations processed
+    uint32_t max_level = 1000000u;        // Max IC3 frame depth
+    uint32_t max_pobs = 0u;               // Max proof obligations processed (0 = unlimited)
     uint32_t max_ctg_depth = 2;           // Max recursion depth for CTG strengthening in MIC
     uint32_t max_ctgs = 5;                // Max CTGs attempted per literal in MIC
     uint32_t max_mic_attempts = 6;        // Max consecutive failed drops in inner MIC (0 = full scan)

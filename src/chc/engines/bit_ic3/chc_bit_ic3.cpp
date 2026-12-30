@@ -1452,7 +1452,7 @@ void BitIc3Engine::run_ic3(BitIc3Result& res) {
                 res.reason_unknown = timeout_reason();
                 return;
             }
-            if (pobs_processed >= cfg_.max_pobs) {
+            if (cfg_.max_pobs > 0 && pobs_processed >= cfg_.max_pobs) {
                 res.status = LBool::UNKNOWN;
                 res.reason_unknown = "pob-limit";
                 return;
@@ -1615,7 +1615,8 @@ void BitIc3Engine::run_ic3(BitIc3Result& res) {
                     res.reason_unknown = timeout_reason();
                     return;
                 }
-                if (++pobs_processed > cfg_.max_pobs) {
+                ++pobs_processed;
+                if (cfg_.max_pobs > 0 && pobs_processed > cfg_.max_pobs) {
                     res.status = LBool::UNKNOWN;
                     res.reason_unknown = "pob-limit";
                     return;

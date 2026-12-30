@@ -64,6 +64,11 @@ public:
 
     bool has_timeout() const noexcept { return has_timeout_; }
 
+    // Optional deterministic resource budget hooks (used by CHC slice/global budgets).
+    virtual bool has_resource_limit() const noexcept { return false; }
+    virtual uint64_t remaining_resource() const noexcept { return 0; }
+    virtual void charge_resource(uint64_t /*amount*/) const noexcept {}
+
 private:
     bool has_timeout_ = false;
     std::atomic<bool> cancelled_{false};

@@ -4,6 +4,7 @@
 #include "util/timeout.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 
 namespace helix::chc {
@@ -13,8 +14,8 @@ namespace helix::chc {
 // =========================================================================
 
 struct TpaConfig {
-    uint32_t max_level = 30;            // Covers transition depths up to 2^max_level
-    uint32_t max_refinements = 512;     // Cap total abstraction refinements
+    uint32_t max_level = 60u;           // Covers transition depths up to 2^max_level
+    uint32_t max_refinements = 0u;      // Cap total abstraction refinements (0 = unlimited)
     uint32_t max_lemmas_per_level = 96; // Cap learned conjuncts per level
     uint32_t max_cex_steps = 4094;      // Max concrete CEX steps (within verifier node cap)
     bool inline_chains = true;          // Prune dead relations and inline acyclic helpers / linear chains
@@ -43,6 +44,26 @@ public:
     static TpaResult solve(const ChcProblem& prob,
                            const TpaConfig& cfg = {},
                            const TimeoutHandler* timeout = nullptr);
+};
+
+// Persistent, resumable Split-TPA session preserving LinearTS lowering, Houdini auxiliary
+// invariants, unary/binary power abstractions (U_k / E_k), and incremental solvers across slices.
+class ChcTpaSession {
+public:
+    ChcTpaSession(const ChcProblem& prob, const TpaConfig& cfg = {});
+    ~ChcTpaSession();
+
+    ChcTpaSession(const ChcTpaSession&) = delete;
+    ChcTpaSession& operator=(const ChcTpaSession&) = delete;
+
+    // Run or resume Split-TPA up to `max_level` and `max_refinements` under `timeout`.
+    TpaResult run(uint32_t max_level,
+                  uint32_t max_refinements,
+                  const TimeoutHandler* timeout = nullptr);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
 };
 
 } // namespace helix::chc

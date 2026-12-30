@@ -1037,7 +1037,7 @@ bool SpacerEngine::run_global_guidance(uint32_t rel_id,
         if (!allow_may_pob_tier || active_pobs_ptr == nullptr || active_pq_ptr == nullptr ||
             active_total_pobs_ptr == nullptr ||
             gg_may_pobs_spawned >= cfg.gg_max_may_pobs ||
-            *active_total_pobs_ptr >= cfg.max_pobs || spawn_vec.empty()) {
+            (cfg.max_pobs > 0 && *active_total_pobs_ptr >= cfg.max_pobs) || spawn_vec.empty()) {
             return;
         }
         Term* spawn_cube = simplify_chc_term(th, mk_conj(th, spawn_vec));

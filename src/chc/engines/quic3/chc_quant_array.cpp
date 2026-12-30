@@ -203,7 +203,7 @@ public:
             // 1. Check all query clauses at `level`; block any reachable error POBs!
             bool progress_ok = true;
             bool queries_blocked = false;
-            for (uint32_t q_iter = 0; q_iter < cfg_.max_pobs; ++q_iter) {
+            for (uint32_t q_iter = 0; cfg_.max_pobs == 0 || q_iter < cfg_.max_pobs; ++q_iter) {
                 if (is_cancelled()) {
                     res.reason_unknown = "timeout";
                     return res;
@@ -2894,7 +2894,8 @@ private:
 
         uint32_t popped = 0;
         while (!pq.empty()) {
-            if (is_cancelled() || ++popped > cfg_.max_pobs) return LBool::UNKNOWN;
+            ++popped;
+            if (is_cancelled() || (cfg_.max_pobs > 0 && popped > cfg_.max_pobs)) return LBool::UNKNOWN;
 
             uint32_t pid = pq.top();
             pq.pop();

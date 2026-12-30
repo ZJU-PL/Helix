@@ -25,8 +25,8 @@ param_descrs_ref* mk_fp_param_descrs(context* ctx) {
         {"accel", HELIX_PK_BOOL, "enable linear loop acceleration (default true)"},
         {"bv_encoding", HELIX_PK_SYMBOL, "BitVec CHC encoding: 'auto' (default), 'int', or 'native'"},
         {"verify_solution", HELIX_PK_BOOL, "independently verify synthesized CHC invariants and counterexamples (default true)"},
-        {"max_iterations", HELIX_PK_UINT, "maximum CEGAR refinements / Spacer levels (0 = unlimited)"},
-        {"symex_max_depth", HELIX_PK_UINT, "maximum depth for fast forward symex / BMC stage (default 16)"},
+        {"max_iterations", HELIX_PK_UINT, "maximum refinement / level / k bound (0 = unlimited)"},
+        {"symex_max_depth", HELIX_PK_UINT, "maximum depth for symex / BMC (0 = unlimited in single-engine symex; portfolio probe defaults to 16)"},
         {"symex_timeout_ms", HELIX_PK_UINT, "time budget in ms for forward symex pre-stage (default 500)"},
         {"array_split", HELIX_PK_BOOL, "enable array relation-argument splitting in preprocessor (default true)"},
         {"adt_expand", HELIX_PK_BOOL, "enable ADT constructor expansion and size-argument extension (default true)"},
@@ -594,6 +594,8 @@ void HELIX_API Helix_fixedpoint_set_params(Helix_context c, Helix_fixedpoint d, 
                 if (param_val_to_bool(ctx, val, bv)) cp.enable_kind = bv;
             } else if (k == "ice" || k == "enable_ice") {
                 if (param_val_to_bool(ctx, val, bv)) cp.enable_ice = bv;
+            } else if (k == "share_hints") {
+                if (param_val_to_bool(ctx, val, bv)) cp.share_hints = bv;
             } else if (k == "portfolio_max_rounds") {
                 if (param_val_to_uint(val, uv)) cp.portfolio_max_rounds = static_cast<uint32_t>(uv);
             } else if (k == "timeout") {

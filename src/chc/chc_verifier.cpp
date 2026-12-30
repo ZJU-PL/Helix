@@ -770,6 +770,7 @@ bool ChcVerifier::verify_counterexample(const ChcProblem& prob,
         const size_t kMaxNodes = memoize_dag ? 65536u : 4096u;
         std::unordered_map<uint32_t, std::vector<Term*>> memo_head;
         std::unordered_map<uint32_t, std::pair<uint32_t, std::vector<Term*>>> node_head_terms;
+        std::unordered_map<uint32_t, std::unordered_map<TermVariable*, Term*>> node_var_renames;
 
         std::function<bool(uint32_t, std::vector<Term*>&)> unfold =
             [&](uint32_t nid, std::vector<Term*>& out_head_args) -> bool {
@@ -790,6 +791,9 @@ bool ChcVerifier::verify_counterexample(const ChcProblem& prob,
             std::unordered_map<TermVariable*, Term*> rename;
             for (TermVariable* v : c.vars) {
                 rename[v] = th.create_fresh_term_variable("cx", v->sort());
+            }
+            if (populate_instances && !node_var_renames.count(nid)) {
+                node_var_renames.emplace(nid, rename);
             }
             if (c.constraint && c.constraint != th.true_term()) {
                 constraints.push_back(substitute_term(th, c.constraint, rename));
@@ -843,6 +847,7 @@ bool ChcVerifier::verify_counterexample(const ChcProblem& prob,
         if (populate_instances) {
             for (CexNode& pn : populate_instances->nodes) {
                 pn.head_instance.reset();
+                pn.model_subst.clear();
             }
             for (const auto& [nid, r_args] : node_head_terms) {
                 if (nid >= populate_instances->nodes.size()) continue;
@@ -864,6 +869,17 @@ bool ChcVerifier::verify_counterexample(const ChcProblem& prob,
                 }
                 if (all_ok) {
                     populate_instances->nodes[nid].head_instance = RelApp{rid, std::move(ground_args)};
+                }
+            }
+            for (const auto& [nid, ren] : node_var_renames) {
+                if (nid >= populate_instances->nodes.size()) continue;
+                auto& dst = populate_instances->nodes[nid].model_subst;
+                for (const auto& [orig_v, fresh_t] : ren) {
+                    Term* ev = worker.eval(fresh_t);
+                    if (ev && ev->free_vars().empty() &&
+                        ev->sort()->real_sort()->equals_sort(orig_v->sort()->real_sort())) {
+                        dst[orig_v] = ev;
+                    }
                 }
             }
         }

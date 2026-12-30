@@ -4,6 +4,7 @@
 #include "util/timeout.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 
 namespace helix::chc {
@@ -13,7 +14,7 @@ namespace helix::chc {
 // =========================================================================
 
 struct KindConfig {
-    uint32_t max_k = 64;
+    uint32_t max_k = 1000000u;
     bool use_karr_invariants = true;
     bool use_interval_bounds = true;
     bool use_simple_path = false;
@@ -44,6 +45,24 @@ public:
     static KindResult solve(const ChcProblem& prob,
                             const KindConfig& cfg = {},
                             const TimeoutHandler* timeout = nullptr);
+};
+
+// Persistent, resumable k-induction session preserving LinearTS lowering, Houdini auxiliary
+// invariants, incrementally unrolled BMC/Induction solvers, and PD-KIND frames across slices.
+class ChcKindSession {
+public:
+    ChcKindSession(const ChcProblem& prob, const KindConfig& cfg = {});
+    ~ChcKindSession();
+
+    ChcKindSession(const ChcKindSession&) = delete;
+    ChcKindSession& operator=(const ChcKindSession&) = delete;
+
+    // Run or resume k-induction up to depth `max_k` under `timeout`.
+    KindResult run(uint32_t max_k, const TimeoutHandler* timeout = nullptr);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
 };
 
 } // namespace helix::chc

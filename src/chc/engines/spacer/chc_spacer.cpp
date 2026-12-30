@@ -38,7 +38,8 @@ SpacerEngine::SpacerEngine(const ChcProblem& prob_in, const SpacerConfig& cfg_in
       rel_nonfact_clauses(num_rels),
       rel_body_rels_uniq(num_rels),
       gg_failed_cache(num_rels),
-      rel_nonneg_seeded(num_rels, false) {
+      rel_nonneg_seeded(num_rels, false),
+      seeded_hint_seen(num_rels) {
     for (uint32_t r = 0; r < num_rels; ++r) {
         std::unordered_set<uint32_t> brels;
         max_problem_arity = std::max<size_t>(max_problem_arity, prob.rels[r].arity());
@@ -229,7 +230,7 @@ ChcCounterexample SpacerEngine::build_cex_from_reach(uint32_t query_cid, const s
     return cex;
 }
 
-void SpacerEngine::verify_and_seed_initial(uint32_t rid, Term* l) {
+void SpacerEngine::verify_and_seed_initial(uint32_t rid, Term* l, bool inductive_only) {
     if (rid >= num_rels || !l || l == th.true_term() || term_has_leaked_aux_symbol(l)) return;
     if (timeout && timeout->is_termination_requested()) return;
     const auto& cparams = prob.rels[rid].canonical_params;
@@ -242,6 +243,20 @@ void SpacerEngine::verify_and_seed_initial(uint32_t rid, Term* l) {
     PropCheckResult cr = prop.check_rel_transition(rid, 0, neg_lits, false);
     if (cr.status != LBool::UNSAT) return;
     uint32_t seed_lvl = cr.block_level > 0 ? cr.block_level : 1u;
+    if (inductive_only) {
+        if (seed_lvl != ChcPropSolver::INF_LEVEL) {
+            if (prop.head_clauses(rid).size() > 16 || cparams.size() > 16 ||
+                rel_total_clause_dag[rid] > 600) {
+                return;
+            }
+            PropCheckResult ir = prop.check_rel_transition(
+                rid, ChcPropSolver::INF_LEVEL, neg_lits, /*use_self_inductive=*/true);
+            if (ir.status != LBool::UNSAT) return;
+            seed_lvl = ChcPropSolver::INF_LEVEL;
+        }
+        add_lemma_up_to(rid, ChcPropSolver::INF_LEVEL, l);
+        return;
+    }
     if (seed_lvl != ChcPropSolver::INF_LEVEL && gg_enabled && prob_is_linear &&
         init_inf_checks < 24u && prop.head_clauses(rid).size() <= 6 &&
         cparams.size() <= 10 && rel_total_clause_dag[rid] <= 400) {
@@ -583,9 +598,26 @@ bool SpacerEngine::try_commit_unsat(uint32_t qci,
     return true;
 }
 
+void SpacerEngine::seed_verified_hints(
+    const std::unordered_map<uint32_t, std::vector<Term*>>& hints,
+    bool inductive_only) {
+    for (const auto& [rid, llist] : hints) {
+        if (rid >= num_rels) continue;
+        for (Term* l : llist) {
+            if (timeout && timeout->is_termination_requested()) return;
+            if (!l || !seeded_hint_seen[rid].insert(l).second) continue;
+            verify_and_seed_initial(rid, l, inductive_only);
+        }
+    }
+}
+
 SpacerResult SpacerEngine::solve() {
-    // Seed Karr affine equality invariants when enabled (bounded sub-timeout; verified on base facts).
-    if (cfg.use_karr_invariants && (prob.has_ints() || prob.has_reals()) &&
+    if (terminal) return res;
+    res.status = LBool::UNKNOWN;
+    res.reason_unknown.clear();
+
+    // Seed Karr affine equality invariants once (bounded sub-timeout; verified on base facts).
+    if (!karr_seeded && cfg.use_karr_invariants && (prob.has_ints() || prob.has_reals()) &&
         !prob.has_bv() && num_rels <= 256 &&
         (!timeout || !timeout->is_termination_requested())) {
         class KarrSubTimeout final : public TimeoutHandler {
@@ -617,31 +649,34 @@ SpacerResult SpacerEngine::solve() {
             for (Term* l : llist) {
                 if (cnt >= max_karr_per_rel) break;
                 if (timeout && timeout->is_termination_requested()) break;
-                verify_and_seed_initial(rid, l);
+                if (seeded_hint_seen[rid].insert(l).second) {
+                    verify_and_seed_initial(rid, l);
+                }
                 ++cnt;
             }
         }
+        karr_seeded = true;
     }
 
     // Seed caller-provided initial cover lemmas at level 1 (or INF if inductive) ONLY if verified sound!
-    for (const auto& [rid, llist] : cfg.initial_lemmas) {
-        if (rid >= num_rels) continue;
-        for (Term* l : llist) {
-            if (timeout && timeout->is_termination_requested()) break;
-            verify_and_seed_initial(rid, l);
+    if (!initial_lemmas_seeded) {
+        seed_verified_hints(cfg.initial_lemmas);
+        if (!timeout || !timeout->is_termination_requested()) {
+            initial_lemmas_seeded = true;
         }
     }
 
-    // 1. Main Spacer/PDR frontier loop: N = 0, 1, 2, ...
+    // 1. Main Spacer/PDR frontier loop: resume from `cur_frontier_N` up to `cfg.max_level`
     const auto& qclauses = prop.query_clauses();
-    for (uint32_t N = 0; N <= cfg.max_level; ++N) {
+    for (; cur_frontier_N <= cfg.max_level; ++cur_frontier_N) {
+        const uint32_t N = cur_frontier_N;
         if (timeout && timeout->is_termination_requested()) {
             res.status = LBool::UNKNOWN;
             res.reason_unknown = timeout->is_cancelled() ? "cancelled" : "timeout";
             res.frames = export_frames(N);
             return res;
         }
-        res.max_level_reached = N;
+        res.max_level_reached = std::max(res.max_level_reached, N);
 
         uint32_t total_pobs_created = 0;
 
@@ -652,7 +687,7 @@ SpacerResult SpacerEngine::solve() {
                 res.frames = export_frames(N);
                 return res;
             }
-            if (total_pobs_created >= cfg.max_pobs) {
+            if (cfg.max_pobs > 0 && total_pobs_created >= cfg.max_pobs) {
                 res.status = LBool::UNKNOWN;
                 res.reason_unknown = "max-pobs";
                 res.frames = export_frames(N);
@@ -697,6 +732,9 @@ SpacerResult SpacerEngine::solve() {
                         pobs[pq.top()].in_queue = false;
                         pq.pop();
                     }
+                    active_pobs_ptr = nullptr;
+                    active_pq_ptr = nullptr;
+                    active_total_pobs_ptr = nullptr;
                 };
                 active_pobs_ptr = &pobs;
                 active_pq_ptr = &pq;
@@ -752,7 +790,7 @@ SpacerResult SpacerEngine::solve() {
                         res.frames = export_frames(N);
                         return res;
                     }
-                    if (total_pobs_created >= cfg.max_pobs) {
+                    if (cfg.max_pobs > 0 && total_pobs_created >= cfg.max_pobs) {
                         drain_pq();
                         res.status = LBool::UNKNOWN;
                         res.reason_unknown = "max-pobs";
@@ -905,7 +943,8 @@ SpacerResult SpacerEngine::solve() {
                             if (!is_conj || !gg_enabled || pobs[pid].split_vars.empty() ||
                                 pobs[pid].concretize_count >= 2u ||
                                 gg_may_pobs_spawned >= cfg.gg_max_may_pobs ||
-                                total_pobs_created >= cfg.max_pobs || ref_mvals.empty()) {
+                                (cfg.max_pobs > 0 && total_pobs_created >= cfg.max_pobs) ||
+                                ref_mvals.empty()) {
                                 return;
                             }
                             std::vector<Term*> conc_lits;
@@ -1257,17 +1296,67 @@ SpacerResult SpacerEngine::solve() {
 
     res.status = LBool::UNKNOWN;
     res.reason_unknown = "max-level";
-    res.frames = export_frames(cfg.max_level);
+    res.frames = export_frames(res.max_level_reached);
     return res;
 }
 
 } // namespace spacer_detail
 
+struct ChcSpacerSession::Impl {
+    SessionTimeoutProxy timeout_proxy;
+    spacer_detail::SpacerEngine engine;
+    bool has_run = false;
+
+    Impl(const ChcProblem& prob, const SpacerConfig& cfg)
+        : engine(prob, cfg, &timeout_proxy) {}
+};
+
+ChcSpacerSession::ChcSpacerSession(const ChcProblem& prob, const SpacerConfig& cfg)
+    : impl_(std::make_unique<Impl>(prob, cfg)) {}
+
+ChcSpacerSession::~ChcSpacerSession() = default;
+
+void ChcSpacerSession::add_hints(const std::unordered_map<uint32_t, std::vector<Term*>>& lemmas,
+                                 const TimeoutHandler* timeout,
+                                 bool inductive_only) {
+    if (!impl_ || impl_->engine.terminal || lemmas.empty()) return;
+    SessionTimeoutGuard guard(impl_->timeout_proxy, timeout);
+    impl_->engine.seed_verified_hints(lemmas, inductive_only);
+}
+
+SpacerResult ChcSpacerSession::run(uint32_t max_level,
+                                   uint32_t max_pobs,
+                                   const TimeoutHandler* timeout) {
+    if (!impl_) return {};
+    if (impl_->engine.terminal) return impl_->engine.res;
+    SessionTimeoutGuard guard(impl_->timeout_proxy, timeout);
+    if (impl_->has_run) {
+        impl_->engine.cfg.max_level = std::max(impl_->engine.cfg.max_level, max_level);
+        impl_->engine.cfg.max_pobs =
+            (impl_->engine.cfg.max_pobs == 0u || max_pobs == 0u)
+                ? 0u
+                : std::max(impl_->engine.cfg.max_pobs, max_pobs);
+        // Refresh per-slice Global Guidance time/check budgets on escalation rounds.
+        impl_->engine.gg_elapsed_us = 0;
+        impl_->engine.gg_verifications /= 2;
+        impl_->engine.gg_clause_checks /= 2;
+    } else {
+        impl_->engine.cfg.max_level = max_level;
+        impl_->engine.cfg.max_pobs = max_pobs;
+        impl_->has_run = true;
+    }
+    SpacerResult r = impl_->engine.solve();
+    if (r.status == LBool::SAT || r.status == LBool::UNSAT) {
+        impl_->engine.terminal = true;
+    }
+    return r;
+}
+
 SpacerResult ChcSpacer::solve(const ChcProblem& prob,
                               const SpacerConfig& cfg,
                               const TimeoutHandler* timeout) {
-    spacer_detail::SpacerEngine engine(prob, cfg, timeout);
-    return engine.solve();
+    ChcSpacerSession session(prob, cfg);
+    return session.run(cfg.max_level, cfg.max_pobs, timeout);
 }
 
 } // namespace helix::chc

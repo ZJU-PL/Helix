@@ -25,7 +25,7 @@ struct CegarConfig {
     uint32_t max_disj_split_preds = 10;        // Max indeterminate predicates split per post#
     uint32_t max_multi_cex_batch = 4;          // Max CEX DAGs jointly refined in one round
     uint32_t max_iterations = 0;               // 0 = unlimited (timeout-bound)
-    uint32_t max_abstract_states = 4096;
+    uint32_t max_abstract_states = 0;          // 0 = unlimited (timeout-bound)
     uint32_t max_states_per_rel = 256;
     std::string sat_solver = "auto";
     std::unordered_map<uint32_t, std::vector<Term*>> initial_preds;

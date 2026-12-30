@@ -4,6 +4,7 @@
 #include "util/timeout.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -11,8 +12,8 @@
 namespace helix::chc {
 
 struct SpacerConfig {
-    uint32_t max_level = 64;
-    uint32_t max_pobs = 2000;
+    uint32_t max_level = 1000000u;
+    uint32_t max_pobs = 0u;             // 0 = unlimited per frontier level
     bool use_mbp = true;
     bool use_interp_gen = true;
     bool use_ctg = true;
@@ -47,6 +48,33 @@ public:
     static SpacerResult solve(const ChcProblem& prob,
                               const SpacerConfig& cfg = {},
                               const TimeoutHandler* timeout = nullptr);
+};
+
+// Persistent, resumable Spacer-PDR session preserving frames, persistent POBs,
+// ReachFacts, Global Guidance clusters, and incremental SMT solvers across time slices.
+class ChcSpacerSession {
+public:
+    ChcSpacerSession(const ChcProblem& prob, const SpacerConfig& cfg = {});
+    ~ChcSpacerSession();
+
+    ChcSpacerSession(const ChcSpacerSession&) = delete;
+    ChcSpacerSession& operator=(const ChcSpacerSession&) = delete;
+
+    // Seed additional verified cover lemmas into the live session between slices.
+    // When `inductive_only` is true (default), only lemmas proven globally 1-inductive
+    // modulo F[INF_LEVEL] are accepted, preventing non-inductive F[1] frame pollution.
+    void add_hints(const std::unordered_map<uint32_t, std::vector<Term*>>& lemmas,
+                   const TimeoutHandler* timeout = nullptr,
+                   bool inductive_only = true);
+
+    // Run or resume Spacer up to `max_level` and `max_pobs` per frontier level under `timeout`.
+    SpacerResult run(uint32_t max_level,
+                     uint32_t max_pobs,
+                     const TimeoutHandler* timeout = nullptr);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
 };
 
 } // namespace helix::chc

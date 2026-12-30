@@ -269,7 +269,8 @@ SymexResult ChcSymex::solve(const ChcProblem& prob,
             return false;
         }
         if (c.head.has_value() &&
-            (all_states.size() >= cfg.max_states || unit_db[c.head->rel_id].size() >= cfg.max_states_per_rel)) {
+            ((cfg.max_states > 0 && all_states.size() >= cfg.max_states) ||
+             (cfg.max_states_per_rel > 0 && unit_db[c.head->rel_id].size() >= cfg.max_states_per_rel))) {
             truncated = true;
             return false;
         }

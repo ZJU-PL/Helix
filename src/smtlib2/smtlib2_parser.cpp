@@ -1872,10 +1872,10 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& filename) {
             } else if (c == "get-proof") {
                 expect(lex, TokKind::RParen, "')'");
                 if (!ignore_check_) {
-                    if (options_.proof_format() == "alethe" || options_.proof_format() == "lrat") {
-                        std::string ptxt = script_.get_proof_string();
+                    std::string ptxt = script_.get_proof_string();
+                    if (!ptxt.empty()) {
                         out_stream() << ptxt;
-                        if (!ptxt.empty() && ptxt.back() != '\n') out_stream() << "\n";
+                        if (ptxt.back() != '\n') out_stream() << "\n";
                     } else {
                         Term* proof = script_.get_proof();
                         out_stream() << print_term::format_term(proof, options_.print_terms_cse()) << "\n";

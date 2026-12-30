@@ -612,7 +612,10 @@ CegarResult ChcCegar::solve(const ChcProblem& prob,
                                 uint32_t cex_query_cid,
                                 const std::vector<uint32_t>& cex_query_parents) {
         // Fallback to clean full rebuild if incremental ARG disabled or tombstone bloat reached
-        const size_t max_total_alloc = static_cast<size_t>(cfg.max_abstract_states) * 6;
+        const size_t max_total_alloc =
+            cfg.max_abstract_states > 0
+                ? static_cast<size_t>(cfg.max_abstract_states) * 6u
+                : std::max<size_t>(24576u, static_cast<size_t>(active_state_count) * 6u);
         if (!cfg.use_incremental_arg || states.size() >= max_total_alloc) {
             reset_arg_full();
             return;
@@ -802,7 +805,7 @@ CegarResult ChcCegar::solve(const ChcProblem& prob,
                 res.reason_unknown = timeout->is_cancelled() ? "cancelled" : "timeout";
                 break;
             }
-            if (active_state_count >= cfg.max_abstract_states) {
+            if (cfg.max_abstract_states > 0 && active_state_count >= cfg.max_abstract_states) {
                 aborted = true;
                 res.reason_unknown = "max-abstract-states";
                 break;
