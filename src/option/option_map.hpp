@@ -257,6 +257,7 @@ public:
     bool opt_dump_benchmarks() const noexcept { return opt_dump_benchmarks_; }
     const std::string& opt_solution_prefix() const noexcept { return opt_solution_prefix_; }
     bool opt_incremental() const noexcept { return opt_incremental_; }
+    bool opt_validate() const noexcept { return opt_validate_; }
 
     // CHC (Constrained Horn Clause) solver options
     const std::string& chc_engine() const noexcept { return chc_engine_; }
@@ -414,6 +415,7 @@ private:
     bool opt_dump_benchmarks_ = false;
     std::string opt_solution_prefix_;
     bool opt_incremental_ = false;
+    bool opt_validate_ = false;
     std::string chc_engine_ = "auto";
     bool chc_preprocess_ = true;
     bool chc_template_interp_ = true;

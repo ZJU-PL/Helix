@@ -1453,6 +1453,105 @@ class TestPythonOptimizeAPI(unittest.TestCase):
         self.assertEqual(o_dt2.check(), helix.sat)
         self.assertEqual(o_dt2.lower(helix.OptimizeObjective(o_dt2, 0, False)).as_long(), 4)
 
+        # 15. opt.set(validate=True) across lex, box (incl. assumption switching & bit_level),
+        #     pareto, MaxSAT, tracked assertions, and on_model dynamic cuts.
+        c_val = helix.Context()
+        o_val = helix.Optimize(ctx=c_val)
+        o_val.set(priority="box", validate=True)
+        vx = helix.Int("x", c_val)
+        va, vt = helix.Bools("a t", c_val)
+        o_val.add(vx >= 0, vx <= 10)
+        o_val.assert_and_track(vx >= 9, vt)
+        hs_v = o_val.add_soft(va, 1, id="sg")
+        o_val.add_soft(vx <= 4, 1, id="sg")
+        hx_v = o_val.minimize(vx)
+        self.assertEqual(o_val.check(helix.Not(va)), helix.sat)
+        self.assertEqual(o_val.lower(hs_v).as_long(), 2)
+        self.assertEqual(o_val.lower(hx_v).as_long(), 9)
+        self.assertEqual(o_val.check(), helix.sat)
+        self.assertEqual(o_val.lower(hs_v).as_long(), 1)
+        self.assertEqual(o_val.lower(hx_v).as_long(), 9)
+
+        c_bv = helix.Context()
+        o_bv = helix.Optimize(ctx=c_bv)
+        o_bv.set(priority="box", bv_box_engine="bit_level", bv_box_threads=2, validate=True)
+        ba, bb = helix.BitVecs("a b", 8, c_bv)
+        o_bv.add(helix.ULE(ba, 25), helix.UGE(bb, 4), helix.ULE(bb, 20))
+        hba, hbb = o_bv.maximize(ba), o_bv.minimize(bb)
+        self.assertEqual(o_bv.check(), helix.sat)
+        self.assertEqual(o_bv.upper(hba).as_long(), 25)
+        self.assertEqual(o_bv.lower(hbb).as_long(), 4)
+        self.assertEqual(o_bv.check(), helix.sat)
+        self.assertEqual(o_bv.check(), helix.unsat)
+
+        c_par = helix.Context()
+        o_par = helix.Optimize(ctx=c_par)
+        o_par.set(priority="pareto", validate=True)
+        px, py = helix.Ints("x y", c_par)
+        o_par.add(px >= 0, py >= 0, px + py <= 3)
+        o_par.maximize(px)
+        o_par.maximize(py)
+        pts = []
+        while o_par.check() == helix.sat:
+            m = o_par.model()
+            pts.append((m[px].as_long(), m[py].as_long()))
+        self.assertEqual(sorted(pts), [(0, 3), (1, 2), (2, 1), (3, 0)])
+
+        # 16. Long-tail regressions: min(bv) UNSAT bounds, Pareto exhaustion restart,
+        #     priority round-trip without intermediate check(), and QF_AUFLIRA combined-theory optimum.
+        c_bvu = helix.Context()
+        o_bvu = helix.Optimize(ctx=c_bvu)
+        o_bvu.set(validate=True)
+        bv_u = helix.BitVec("b", 8, c_bvu)
+        ix_u = helix.Int("x", c_bvu)
+        o_bvu.add(ix_u >= 0, helix.ULE(bv_u, 15))
+        o_bvu.minimize(bv_u)
+        injected = [False]
+        def cb_unsat(m):
+            if not injected[0]:
+                injected[0] = True
+                o_bvu.add(ix_u < -10)
+        o_bvu.set_on_model(cb_unsat)
+        self.assertEqual(o_bvu.check(), helix.unsat)
+        o_bvu.set_on_model(None)
+
+        # Pareto post-exhaustion restart + pareto -> lex -> pareto round-trip without check()
+        self.assertEqual(o_par.check(), helix.sat)
+        o_par.set(priority="lex")
+        o_par.set(priority="pareto")
+        pts_after = []
+        while o_par.check() == helix.sat:
+            m = o_par.model()
+            pts_after.append((m[px].as_long(), m[py].as_long()))
+        self.assertEqual(sorted(pts_after), [(0, 3), (1, 2), (2, 1), (3, 0)])
+
+        # QF_AUFLIRA seed 22478 (exact 10, not 11 - eps) + guarded UF (5/2 - eps)
+        for smt_lt, exp_lt in [
+            (
+                "(declare-const ix Int)(declare-const rx Real)(declare-const a (Array Int Real))"
+                "(assert (>= ix (- 2)))(assert (<= ix 6))(assert (>= rx 0.0))(assert (<= rx 5.0))"
+                "(assert (>= 4.0 (select (store a 0 rx) 0)))(maximize (+ (to_real ix) rx))",
+                (0, Fraction(10), 0),
+            ),
+            (
+                "(declare-fun f (Real) Real)(declare-const x Real)"
+                "(assert (>= x 0.0))(assert (<= x 3.0))"
+                "(assert (= (f x) 1.0))(assert (= (f 2.5) 2.0))(assert (= (f 3.0) 2.0))"
+                "(assert (=> (> x 2.5) (= (f x) 2.0)))(maximize x)",
+                (0, Fraction(5, 2), -1),
+            ),
+        ]:
+            c_lt = helix.Context()
+            o_lt = helix.Optimize(ctx=c_lt)
+            o_lt.set(validate=True)
+            o_lt.from_string(smt_lt)
+            self.assertEqual(o_lt.check(), helix.sat, msg=smt_lt)
+            self.assertEqual(
+                _val_tuple_from_helix(o_lt.upper_values(helix.OptimizeObjective(o_lt, 0, True))),
+                exp_lt,
+                msg=smt_lt,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

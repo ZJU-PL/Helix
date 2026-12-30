@@ -50,6 +50,7 @@ struct OptParams {
     bool dump_benchmarks = false;
     std::string solution_prefix;
     bool incremental = false;
+    bool validate = false;
     int64_t timeout_ms = 0;
     int64_t rlimit = 0;
     int64_t random_seed = 0;
@@ -100,6 +101,7 @@ public:
 
     OptParams& params() noexcept { return params_; }
     const OptParams& params() const noexcept { return params_; }
+    void clear_iterators();
 
     void push();
     void pop(uint32_t levels = 1);
@@ -191,6 +193,26 @@ private:
     void reset_objective_bounds();
     MaxSmtConfig make_maxsmt_cfg(WorkerState& ws, bool enable_hooks);
     OptSmtConfig make_optsmt_cfg(WorkerState& ws, bool enable_hooks);
+    void build_eff_hard_assumps(const std::vector<Term*>& assumptions,
+                                std::vector<Term*>& eff_hard,
+                                std::vector<Term*>& eff_assumps) const;
+    bool try_solve_direct_sat_fast_path(const std::vector<Term*>& assumptions,
+                                        bool need_assumps,
+                                        LBool& out_res);
+    bool try_solve_bv_box_bit_level(WorkerState* ws,
+                                    const std::vector<Term*>& assumptions,
+                                    int64_t timeout_ms,
+                                    std::vector<bool>* pre_solved,
+                                    LBool& overall);
+    LBool solve_lex_maxsmt_after_unbounded(WorkerState& ws,
+                                           size_t obj_idx,
+                                           const std::vector<SoftConstraint>& wsofts,
+                                           const std::vector<std::pair<Term*, bool>>& w_unb_objs,
+                                           bool is_last,
+                                           bool& have_any_model);
+    LBool optimize_impl(const std::vector<Term*>& assumptions);
+    Term* evaluate_in_snapshot(const OptModelSnapshot& snap, Term* root) const;
+    void validate_result(LBool status, const std::vector<Term*>& assumptions) const;
     LBool execute_lex(WorkerState& ws, const std::vector<Term*>& assumptions);
     LBool execute_box(WorkerState& ws, const std::vector<Term*>& assumptions);
     LBool execute_pareto(WorkerState& ws, const std::vector<Term*>& assumptions);

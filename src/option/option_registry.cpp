@@ -267,6 +267,8 @@ const std::vector<OptionDescriptor>& descriptor_table() {
          "filename prefix for dumping improving model files (empty = disabled)", {}},
         {"opt", "incremental", ":opt.incremental", K::Bool, "false",
          "disable destructive preprocessing/hardening for incremental callbacks (push/pop worker reuse is always active)", {}},
+        {"opt", "validate", ":opt.validate", K::Bool, "false",
+         "validate models, objective bounds, box witnesses, and Pareto non-domination after optimize()", {}},
 
         // ---- chc ----
         {"chc", "engine", ":chc.engine", K::Enum, "auto",

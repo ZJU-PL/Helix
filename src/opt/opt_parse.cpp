@@ -195,7 +195,10 @@ bool parse_lp_unsigned_number(std::string_view s, Rational& out) {
 
 void apply_option_map_to_opt(OptContext& opt, const OptionMap& options) {
     auto& p = opt.params();
-    p.priority = options.opt_priority();
+    if (p.priority != options.opt_priority()) {
+        p.priority = options.opt_priority();
+        opt.clear_iterators();
+    }
     p.maxsat_engine = options.opt_maxsat_engine();
     p.optsmt_engine = options.opt_optsmt_engine();
     p.bisect_rounds = static_cast<uint32_t>(options.opt_bisect_rounds());
@@ -218,6 +221,7 @@ void apply_option_map_to_opt(OptContext& opt, const OptionMap& options) {
     p.dump_benchmarks = options.opt_dump_benchmarks();
     p.solution_prefix = options.opt_solution_prefix();
     p.incremental = options.opt_incremental();
+    p.validate = options.opt_validate();
     p.timeout_ms = options.timeout_ms();
     p.rlimit = options.resource_limit();
     p.random_seed = options.random_seed();

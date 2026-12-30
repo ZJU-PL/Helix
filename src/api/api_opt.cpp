@@ -42,6 +42,7 @@ param_descrs_ref* mk_opt_param_descrs(context* ctx) {
         {"dump_benchmarks", HELIX_PK_BOOL, "dump optimization benchmarks as SMT-LIB2 files on check() (default false)"},
         {"solution_prefix", HELIX_PK_STRING, "filename prefix for dumping improving model files (empty = disabled)"},
         {"incremental", HELIX_PK_BOOL, "enable incremental-safe mode (disables destructive preprocessing/hardening; default false)"},
+        {"validate", HELIX_PK_BOOL, "validate models, objective bounds, box witnesses, and Pareto non-domination after check() (default false)"},
         {"timeout", HELIX_PK_UINT, "timeout in milliseconds (0 = no timeout)"},
         {"rlimit", HELIX_PK_UINT, "reproducible resource limit (0 = no limit)"},
         {"random_seed", HELIX_PK_UINT, "random seed"},
@@ -442,7 +443,12 @@ void apply_selected_options_to_opt(opt::OptContext* opt_ptr,
                                    const std::vector<std::string>& keys) {
     auto& p = opt_ptr->params();
     for (const std::string& k : keys) {
-        if (k == ":opt.priority") p.priority = src.opt_priority();
+        if (k == ":opt.priority") {
+            if (p.priority != src.opt_priority()) {
+                p.priority = src.opt_priority();
+                opt_ptr->clear_iterators();
+            }
+        }
         else if (k == ":opt.maxsat_engine") p.maxsat_engine = src.opt_maxsat_engine();
         else if (k == ":opt.optsmt_engine") p.optsmt_engine = src.opt_optsmt_engine();
         else if (k == ":opt.optsmt_bisect_rounds") p.bisect_rounds = static_cast<uint32_t>(src.opt_bisect_rounds());
@@ -465,6 +471,7 @@ void apply_selected_options_to_opt(opt::OptContext* opt_ptr,
         else if (k == ":opt.dump_benchmarks") p.dump_benchmarks = src.opt_dump_benchmarks();
         else if (k == ":opt.solution_prefix") p.solution_prefix = src.opt_solution_prefix();
         else if (k == ":opt.incremental") p.incremental = src.opt_incremental();
+        else if (k == ":opt.validate") p.validate = src.opt_validate();
         else if (k == smtlib::TIMEOUT) p.timeout_ms = src.timeout_ms();
         else if (k == smtlib::REPRODUCIBLE_RESOURCE_LIMIT) p.rlimit = src.resource_limit();
         else if (k == smtlib::RANDOM_SEED) p.random_seed = src.random_seed();
@@ -858,6 +865,8 @@ void HELIX_API Helix_optimize_set_params(Helix_context c, Helix_optimize o, Heli
                 next.solution_prefix = param_val_as_string(ctx, v);
             } else if (k == "incremental") {
                 if (std::holds_alternative<bool>(v)) next.incremental = std::get<bool>(v);
+            } else if (k == "validate") {
+                if (std::holds_alternative<bool>(v)) next.validate = std::get<bool>(v);
             } else if (k == "timeout") {
                 if (std::holds_alternative<uint32_t>(v)) next.timeout_ms = static_cast<int64_t>(std::get<uint32_t>(v));
             } else if (k == "rlimit") {
@@ -887,7 +896,9 @@ void HELIX_API Helix_optimize_set_params(Helix_context c, Helix_optimize o, Heli
                 if (std::holds_alternative<bool>(v)) next.core_minimize = std::get<bool>(v);
             }
         }
+        const bool pri_changed = (next.priority != op.priority);
         op = std::move(next);
+        if (pri_changed) to_opt(o)->opt->clear_iterators();
     HELIX_API_CATCH_VOID(c)
 }
 

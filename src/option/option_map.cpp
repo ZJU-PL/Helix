@@ -114,6 +114,7 @@ void OptionMap::init_defaults() {
     opt_dump_benchmarks_ = false;
     opt_solution_prefix_.clear();
     opt_incremental_ = false;
+    opt_validate_ = false;
     chc_engine_ = "auto";
     chc_preprocess_ = true;
     chc_template_interp_ = true;
@@ -506,6 +507,7 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
     if (key == ":opt.dump_benchmarks") { opt_dump_benchmarks_ = as_bool(); return; }
     if (key == ":opt.solution_prefix") { opt_solution_prefix_ = as_str(); return; }
     if (key == ":opt.incremental") { opt_incremental_ = as_bool(); return; }
+    if (key == ":opt.validate") { opt_validate_ = as_bool(); return; }
     if (key == ":chc.engine") {
         std::string l = to_lower_copy(as_str());
         if (l == "bit_ic3") l = "bit-ic3";
@@ -803,6 +805,7 @@ OptionValue OptionMap::get(std::string_view key) const {
     if (key == ":opt.dump_benchmarks") return opt_dump_benchmarks_;
     if (key == ":opt.solution_prefix") return opt_solution_prefix_;
     if (key == ":opt.incremental") return opt_incremental_;
+    if (key == ":opt.validate") return opt_validate_;
     if (key == ":chc.engine") return chc_engine_;
     if (key == ":chc.preprocess") return chc_preprocess_;
     if (key == ":chc.template-interp") return chc_template_interp_;

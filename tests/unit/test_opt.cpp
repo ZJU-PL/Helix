@@ -3750,6 +3750,186 @@ static void test_opt_z3_audit_regressions() {
         CHECK(rt_out.str().find("((fst p) 3)") != std::string::npos);
     }
 
+    // 20. Post-condition validator (:opt.validate) across lex, box (basic/symba/bit_level),
+    //     pareto, MaxSMT, tracked assertions + assumptions, and box assumption switching.
+    {
+        auto run_validated = [](const std::string& smt) {
+            HelixSolver s;
+            s.set_option(":print-success", false);
+            s.set_option(":opt.validate", true);
+            std::ostringstream out;
+            SMTLIB2Parser p(s, s.options(), out);
+            CHECK(p.parse_string(smt, "<test-opt-validate>") == 0);
+            CHECK(out.str().find("Opt validation failed") == std::string::npos);
+            CHECK(out.str().find("error") == std::string::npos);
+            return out.str();
+        };
+
+        CHECK(run_validated(R"(
+(set-option :opt.validate true)
+(declare-const x Real) (declare-const y Real)
+(assert (>= x 0.0)) (assert (< x 5.0))
+(assert (>= y 0.0)) (assert (<= y 4.0))
+(maximize x) (maximize y)
+(check-sat) (get-objectives)
+)").find("(+ 5 (* (- 1) epsilon))") != std::string::npos);
+
+        CHECK(run_validated(R"(
+(set-option :opt.validate true)
+(set-option :opt.priority box)
+(set-option :opt.optsmt_engine symba)
+(declare-const x Int) (declare-const y Int)
+(assert (>= x 0)) (assert (>= y 0)) (assert (<= (+ x y) 7))
+(maximize x) (maximize y)
+(check-sat) (get-objectives)
+(check-sat)
+(check-sat)
+)").find("unsat") != std::string::npos);
+
+        CHECK(run_validated(R"(
+(set-logic QF_BV)
+(set-option :opt.validate true)
+(set-option :opt.priority box)
+(set-option :opt.bv_box_engine bit_level)
+(set-option :opt.bv_box_threads 2)
+(declare-const a (_ BitVec 8)) (declare-const b (_ BitVec 8))
+(assert (bvule a #x14)) (assert (bvule b #x0f))
+(maximize a) (minimize b)
+(check-sat) (get-objectives)
+)").find("(a 20)") != std::string::npos);
+
+        CHECK(run_validated(R"(
+(set-option :opt.validate true)
+(set-option :opt.priority pareto)
+(declare-const x Int) (declare-const y Int)
+(assert (>= x 0)) (assert (>= y 0)) (assert (<= (+ x y) 2))
+(maximize x) (maximize y)
+(check-sat) (check-sat) (check-sat) (check-sat)
+)").find("unsat") != std::string::npos);
+
+        // Box mode + tracked assertions + changing per-call assumptions must re-solve and validate.
+        {
+            Theory th;
+            th.set_logic(Logics::all_logic());
+            OptContext opt(th);
+            opt.params().priority = "box";
+            opt.params().validate = true;
+            Term* x = mk_int_const(th, "vx");
+            Term* a = mk_bool_const(th, "va");
+            Term* t1 = mk_bool_const(th, "vt1");
+            opt.add_hard(mk_bin(th, smtlib::GEQ, x, th.numeral(BigInt(0), th.int_sort())));
+            opt.add_hard(mk_bin(th, smtlib::LEQ, x, th.numeral(BigInt(10), th.int_sort())));
+            opt.add_hard_tracked(mk_bin(th, smtlib::GEQ, x, th.numeral(BigInt(9), th.int_sort())), t1);
+            unsigned hs = opt.add_soft(a, Rational::value_of(1, 1), "sg");
+            opt.add_soft(mk_bin(th, smtlib::LEQ, x, th.numeral(BigInt(4), th.int_sort())),
+                         Rational::value_of(1, 1), "sg");
+            unsigned hx = opt.add_objective(x, false);
+
+            CHECK(opt.optimize({th.mk_not(a)}) == LBool::SAT);
+            CHECK(opt.get_lower_value(hs) == OptValue::from_rational(Rational::value_of(2, 1)));
+            CHECK(opt.get_lower_value(hx) == OptValue::from_rational(Rational::value_of(9, 1)));
+
+            // Calling optimize() with empty assumptions resets box_active_ and re-solves cleanly!
+            CHECK(opt.optimize({}) == LBool::SAT);
+            CHECK(opt.get_lower_value(hs) == OptValue::from_rational(Rational::value_of(1, 1)));
+            CHECK(opt.get_lower_value(hx) == OptValue::from_rational(Rational::value_of(9, 1)));
+        }
+    }
+
+    // 21. Cartesian long-tail regressions:
+    //     (a) min(bv) UNSAT via on_model cut must never produce inverted [oo, -oo] bounds,
+    //     (b) 2-obj Pareto restarts cleanly after exhaustion (sat -> unsat -> sat),
+    //     (c) priority round-trip (pareto -> lex -> pareto) without intermediate check() resets iterators,
+    //     (d) QF_AUFLIRA / QF_UFLRA combined-theory open-supremum soundness (seed 22478 & guarded UF).
+    {
+        // (a) min(bv) UNSAT via on_model cut with validate=true
+        {
+            Theory th;
+            th.set_logic(Logics::all_logic());
+            OptContext opt(th);
+            opt.params().validate = true;
+            Term* b = mk_bv_const(th, "bv_u", 8);
+            Term* x = mk_int_const(th, "ix_u");
+            opt.add_hard(mk_bin(th, smtlib::GEQ, x, th.numeral(BigInt(0), th.int_sort())));
+            opt.add_hard(mk_bin(th, smtlib::BVULE, b, th.bitvec_const(BigInt(20), 8)));
+            unsigned hb = opt.add_objective(b, false);
+            bool injected = false;
+            opt.set_on_model([&](const OptModelSnapshot&) {
+                if (!injected) {
+                    injected = true;
+                    opt.add_hard(mk_bin(th, smtlib::LT, x, th.numeral(BigInt(-10), th.int_sort())));
+                }
+            });
+            CHECK(opt.optimize() == LBool::UNSAT);
+            CHECK(!(opt.get_upper_value(hb) < opt.get_lower_value(hb)));
+        }
+
+        // (b) 2-obj Pareto restarts after UNSAT exhaustion + (c) clear_iterators on priority switch
+        {
+            Theory th;
+            th.set_logic(Logics::all_logic());
+            OptContext opt(th);
+            opt.params().priority = "pareto";
+            opt.params().validate = true;
+            Term* x = mk_int_const(th, "pr_x");
+            Term* y = mk_int_const(th, "pr_y");
+            opt.add_hard(mk_bin(th, smtlib::GEQ, x, th.numeral(BigInt(0), th.int_sort())));
+            opt.add_hard(mk_bin(th, smtlib::LEQ, x, th.numeral(BigInt(3), th.int_sort())));
+            opt.add_hard(mk_bin(th, smtlib::GEQ, y, th.numeral(BigInt(0), th.int_sort())));
+            opt.add_hard(mk_bin(th, smtlib::LEQ, y, th.numeral(BigInt(3), th.int_sort())));
+            unsigned hx = opt.add_objective(x, true);
+            unsigned hy = opt.add_objective(y, true);
+            CHECK(opt.optimize() == LBool::SAT);
+            CHECK(opt.get_upper_value(hx) == OptValue::from_rational(Rational::value_of(3, 1)));
+            CHECK(opt.get_upper_value(hy) == OptValue::from_rational(Rational::value_of(3, 1)));
+            CHECK(opt.optimize() == LBool::UNSAT);
+            // Third call after exhaustion must restart and yield (3, 3) again (matching Z3).
+            CHECK(opt.optimize() == LBool::SAT);
+            CHECK(opt.get_upper_value(hx) == OptValue::from_rational(Rational::value_of(3, 1)));
+            // Clearing iterators on priority switch (pareto -> lex -> pareto) restarts cleanly.
+            opt.clear_iterators();
+            CHECK(opt.optimize() == LBool::SAT);
+            CHECK(opt.optimize() == LBool::UNSAT);
+        }
+
+        // (d) QF_AUFLIRA seed 22478 (must return exact 10, NOT 11 - eps) + guarded UF (2.5 - eps)
+        auto run_validated = [](const std::string& smt) {
+            HelixSolver s;
+            s.set_option(":print-success", false);
+            s.set_option(":opt.validate", true);
+            std::ostringstream out;
+            SMTLIB2Parser p(s, s.options(), out);
+            CHECK(p.parse_string(smt, "<test-opt-longtail>") == 0);
+            CHECK(out.str().find("Opt validation failed") == std::string::npos);
+            return out.str();
+        };
+
+        CHECK(run_validated(R"(
+(declare-const ix Int) (declare-const rx Real) (declare-const arr (Array Int Real))
+(assert (>= ix (- 2))) (assert (<= ix 6))
+(assert (>= rx 0.0)) (assert (<= rx 5.0))
+(assert (>= 4.0 (select (store arr 0 rx) 0)))
+(maximize (+ (to_real ix) rx))
+(check-sat) (get-objectives)
+)").find("((+ (to_real ix) rx) 10)") != std::string::npos);
+
+        CHECK(run_validated(R"(
+(declare-fun f (Real) Real) (declare-const x Real)
+(assert (>= x 0.0)) (assert (<= x 3.0))
+(assert (= (f x) 1.0)) (assert (= (f 2.5) 2.0)) (assert (= (f 3.0) 2.0))
+(assert (=> (> x 2.5) (= (f x) 2.0)))
+(maximize x) (check-sat) (get-objectives)
+)").find("(+ (/ 5 2) (* (- 1) epsilon))") != std::string::npos);
+
+        CHECK(run_validated(R"(
+(declare-fun f (Real) Real) (declare-const ix Int) (declare-const rx Real)
+(assert (>= ix 0)) (assert (<= ix 6))
+(assert (>= rx 0.0)) (assert (<= rx 5.0))
+(assert (= (f rx) 1.0)) (assert (= (f 5.0) 2.0))
+(maximize (+ (to_real ix) rx)) (check-sat) (get-objectives)
+)").find("(+ 11 (* (- 1) epsilon))") != std::string::npos);
+    }
+
     std::cout << "[PASS] test_opt_z3_audit_regressions\n";
     ++g_passed;
 }
