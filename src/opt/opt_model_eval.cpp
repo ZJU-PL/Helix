@@ -646,8 +646,48 @@ void OptContext::validate_result(LBool status, const std::vector<Term*>& assumpt
         return false;
     };
 
+    auto term_has_algebraic_val = [](const Term* root) -> bool {
+        if (!root) return false;
+        std::unordered_set<const Term*> vis;
+        std::vector<const Term*> stk{root};
+        while (!stk.empty()) {
+            const Term* t = stk.back();
+            stk.pop_back();
+            if (!t || !vis.insert(t).second) continue;
+            if (t->is_annotated()) {
+                stk.push_back(t->as_annot()->subterm());
+            } else if (t->is_application()) {
+                const auto* app = t->as_app();
+                const auto* fn = app->function();
+                if (fn->is_uninterpreted_internal() && fn->name() == "root-obj") return true;
+                for (Term* p : app->parameters()) stk.push_back(p);
+            }
+        }
+        return false;
+    };
+
+    // Real algebraic model values `(root-obj ...)` from LibPoly/MCSAT cannot be folded by
+    // rational constant arithmetic in `evaluate_in_snapshot`; still catch explicit `false`.
+    auto snap_has_algebraic_val = [&](const OptModelSnapshot& snap) -> bool {
+        for (const auto& [fn, val] : snap.const_interps) {
+            (void)fn;
+            if (term_has_algebraic_val(val)) return true;
+        }
+        for (const auto& fi : snap.func_interps) {
+            if (term_has_algebraic_val(fi.else_val)) return true;
+            for (const auto& e : fi.entries) {
+                if (term_has_algebraic_val(e.ret)) return true;
+            }
+        }
+        for (const auto& dz : snap.div_zero_interps) {
+            if (term_has_algebraic_val(dz.value)) return true;
+        }
+        return false;
+    };
+
     auto check_constraints = [&](const OptModelSnapshot& snap, std::string_view label) {
         if (!snap.available) fail_val(std::string(label) + " is not available");
+        const bool has_alg = snap_has_algebraic_val(snap);
         for (size_t i = 0; i < hard_.size(); ++i) {
             Term* hf = hard_[i];
             if (!hf) continue;
@@ -656,7 +696,7 @@ void OptContext::validate_result(LBool status, const std::vector<Term*>& assumpt
                 fail_val(std::string(label) + " violates hard constraint #" + std::to_string(i) +
                          ": " + print_term::format_term(hf, false));
             }
-            if (ev != th_.true_term() && !has_unverifiable_syntax(hf)) {
+            if (ev != th_.true_term() && !has_alg && !has_unverifiable_syntax(hf)) {
                 fail_val(std::string(label) + " did not verify hard constraint #" + std::to_string(i) +
                          ": " + print_term::format_term(hf, false) + " -> " +
                          print_term::format_term(ev, false));
@@ -676,7 +716,7 @@ void OptContext::validate_result(LBool status, const std::vector<Term*>& assumpt
                 fail_val(std::string(label) + " violates tracked label #" + std::to_string(i) +
                          ": " + print_term::format_term(tl, false));
             }
-            if (!synthetic_label && ev != th_.true_term() && !has_unverifiable_syntax(tl)) {
+            if (!synthetic_label && ev != th_.true_term() && !has_alg && !has_unverifiable_syntax(tl)) {
                 fail_val(std::string(label) + " did not verify tracked label #" + std::to_string(i) +
                          ": " + print_term::format_term(tl, false) + " -> " +
                          print_term::format_term(ev, false));
@@ -690,7 +730,7 @@ void OptContext::validate_result(LBool status, const std::vector<Term*>& assumpt
                 fail_val(std::string(label) + " violates assumption #" + std::to_string(i) +
                          ": " + print_term::format_term(af, false));
             }
-            if (ev != th_.true_term() && !has_unverifiable_syntax(af)) {
+            if (ev != th_.true_term() && !has_alg && !has_unverifiable_syntax(af)) {
                 fail_val(std::string(label) + " did not verify assumption #" + std::to_string(i) +
                          ": " + print_term::format_term(af, false));
             }
@@ -699,6 +739,7 @@ void OptContext::validate_result(LBool status, const std::vector<Term*>& assumpt
 
     auto eval_obj_rat = [&](const OptModelSnapshot& snap, const Objective& obj, Rational& out_v) -> bool {
         if (obj.kind == ObjKind::MaxSmt) {
+            const bool has_alg = snap_has_algebraic_val(snap);
             Rational cost = Rational::zero();
             for (const auto& sc : obj.softs) {
                 Term* ev = evaluate_in_snapshot(snap, sc.formula);
@@ -707,7 +748,7 @@ void OptContext::validate_result(LBool status, const std::vector<Term*>& assumpt
                     cost = cost.add(sc.weight);
                     continue;
                 }
-                if (has_unverifiable_syntax(sc.formula)) return false;
+                if (has_alg || has_unverifiable_syntax(sc.formula)) return false;
                 cost = cost.add(sc.weight);
             }
             out_v = cost;

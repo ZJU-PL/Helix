@@ -304,7 +304,7 @@ Term* build_cost_term(Theory& th, const std::vector<SoftConstraint>& softs) {
             break;
         }
     }
-    Sort* s = all_int ? th.int_sort() : th.real_sort();
+    Sort* s = (all_int && th.int_sort()) ? th.int_sort() : th.real_sort();
     Term* zero = th.constant(Rational::zero(), s);
     if (softs.empty()) return zero;
     std::vector<Term*> parts;

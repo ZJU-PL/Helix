@@ -4384,6 +4384,62 @@ static void test_opt_z3_audit_regressions() {
             CHECK(o2.find("(error") == std::string::npos);
             CHECK(o2.find("(g 0)") != std::string::npos);
         }
+        {
+            // (e10) Pure-Real + BV logic (QF_BVLRA) must parse bare integer numerals as Real
+            //       (not Int) even though int_sort_ is allocated internally for BV lowering.
+            const std::string smt = R"(
+(set-option :print-success false)
+(set-option :opt.validate true)
+(set-logic QF_BVLRA)
+(declare-const b (_ BitVec 8))
+(declare-const r Real)
+(assert (bvule b (_ bv20 8)))
+(assert (>= r 0))
+(assert (<= r 5))
+(assert (not (= r 0)))
+(maximize b)
+(maximize r)
+(check-sat)
+(get-objectives)
+)";
+            HelixSolver hs;
+            std::ostringstream out;
+            SMTLIB2Parser p(hs, hs.options(), out);
+            CHECK(p.parse_string(smt, "<test-opt-e10-bvlra>") == 0);
+            const std::string o = out.str();
+            CHECK(o.find("(error") == std::string::npos);
+            CHECK(o.find("(b 20)") != std::string::npos);
+            CHECK(o.find("(r 5)") != std::string::npos);
+        }
+        {
+            // (e11) QF_NRA algebraic (root-obj ...) model values translated from ALL-logic
+            //       MaxSMT worker back to pure-Real QF_NRA caller must not throw
+            //       "Worker logic does not support sort Int" or fail opt.validate=true.
+            const std::string smt = R"(
+(set-option :print-success false)
+(set-option :opt.validate true)
+(set-logic QF_NRA)
+(declare-const x Real)
+(declare-const y Real)
+(assert (= (* x x) 2))
+(assert (> x 0))
+(assert (>= y 0))
+(assert (<= y 3))
+(assert-soft (>= y 2) :weight 4 :id g)
+(maximize y)
+(check-sat)
+(get-objectives)
+)";
+            HelixSolver hs;
+            std::ostringstream out;
+            SMTLIB2Parser p(hs, hs.options(), out);
+            CHECK(p.parse_string(smt, "<test-opt-e11-nra-root-obj>") == 0);
+            const std::string o = out.str();
+            CHECK(o.find("(error") == std::string::npos);
+            CHECK(o.find("sat") != std::string::npos);
+            CHECK(o.find("(g 0)") != std::string::npos);
+            CHECK(o.find("(y 3)") != std::string::npos);
+        }
     }
 
     std::cout << "[PASS] test_opt_z3_audit_regressions\n";

@@ -158,6 +158,24 @@ Term* OptTranslator::translate_term(Term* t) {
         }
         case TermKind::Application: {
             auto* app = t->as_app();
+            // Real algebraic model values `(root-obj <poly> <1-based-idx>)` constructed inside an
+            // ALL-logic worker tag `<idx>` with Int sort; adapt `<idx>` to Real when translating
+            // back to a pure-Real caller logic (e.g. QF_NRA) where `dst_.int_sort()` is null.
+            if (app->function()->is_uninterpreted_internal() &&
+                app->function()->name() == "root-obj" &&
+                app->num_params() == 2 &&
+                app->param(1)->is_constant() &&
+                dst_.real_sort()) {
+                Term* poly = translate_term(app->param(0));
+                Sort* idx_s = dst_.int_sort() ? dst_.int_sort() : dst_.real_sort();
+                Sort* ro_args[2] = {dst_.real_sort(), idx_s};
+                FunctionSymbol* ro_fn = dst_.get_or_create_instantiated_fun(
+                    "root-obj", {}, ro_args, dst_.real_sort(),
+                    FunctionSymbol::INTERNAL | FunctionSymbol::UNINTERPRETEDINTERNAL);
+                Term* idx_t = dst_.numeral(app->param(1)->as_const()->rational().numerator(), idx_s);
+                res = dst_.term(ro_fn, poly, idx_t);
+                break;
+            }
             FunctionSymbol* df = translate_fun(app->function());
             std::vector<Term*> args;
             args.reserve(app->num_params());

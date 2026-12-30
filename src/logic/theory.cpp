@@ -2244,7 +2244,11 @@ Term* Theory::mk_ite(Term* cond, Term* t, Term* e) {
 
 // Constants
 ConstantTerm* Theory::numeral(const BigInt& val, Sort* sort) {
-    Sort* s = sort ? sort->real_sort() : (int_sort_ ? int_sort_ : real_sort_);
+    Sort* default_num =
+        (has_logic_ && logic_.is_has_reals() && !logic_.is_has_integers() && real_sort_)
+            ? real_sort_
+            : (int_sort_ ? int_sort_ : real_sort_);
+    Sort* s = sort ? sort->real_sort() : default_num;
     if (!s) throw SMTLIBException("No numeric sort declared");
     Rational r = Rational::value_of(val);
     uint32_t h = hash_utils::hash_jenkins_pair(r.hash_code(), s->hash_code() ^ 0x1111u);
@@ -2265,7 +2269,11 @@ ConstantTerm* Theory::numeral(const BigInt& val, Sort* sort) {
 }
 
 ConstantTerm* Theory::numeral(int64_t val, Sort* sort) {
-    Sort* s = sort ? sort->real_sort() : (int_sort_ ? int_sort_ : real_sort_);
+    Sort* default_num =
+        (has_logic_ && logic_.is_has_reals() && !logic_.is_has_integers() && real_sort_)
+            ? real_sort_
+            : (int_sort_ ? int_sort_ : real_sort_);
+    Sort* s = sort ? sort->real_sort() : default_num;
     if (!s) throw SMTLIBException("No numeric sort declared");
     Rational r = Rational::value_of(val, 1);
     uint32_t h = hash_utils::hash_jenkins_pair(r.hash_code(), s->hash_code() ^ 0x1111u);
