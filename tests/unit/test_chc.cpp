@@ -2212,6 +2212,9 @@ void test_v45_portfolio_observability_and_escalation();
 void test_bv_signed_and_horn_mode();
 void test_spacer_farkas_iuc_persistent_pob_and_ctp();
 void test_spacer_expand_bnd_concretize_and_mbi();
+void test_ice_data_hornsat_and_eval();
+void test_ice_engine_lia_nonlinear_disjunctive_mod_lra_bool_adt();
+void test_ice_options_inapplicable_portfolio_and_smtlib();
 
 } // namespace helix_chc_test
 
@@ -2264,6 +2267,10 @@ int run_chc_tests() {
     test_spacer_farkas_iuc_persistent_pob_and_ctp();
     // CHC v4.8 Spacer expand_bnd, GSpacer Conjecture/Concretize & Multi-Theory MBI tests
     test_spacer_expand_bnd_concretize_and_mbi();
+    // ICE-DT learning engine tests (HoIce-style)
+    test_ice_data_hornsat_and_eval();
+    test_ice_engine_lia_nonlinear_disjunctive_mod_lra_bool_adt();
+    test_ice_options_inapplicable_portfolio_and_smtlib();
     std::cout << "All " << g_passed << " CHC unit tests passed!\n";
     return 0;
 }

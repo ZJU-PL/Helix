@@ -19,7 +19,7 @@ using namespace helix::api;
 param_descrs_ref* mk_fp_param_descrs(context* ctx) {
     auto* d = new param_descrs_ref(*ctx);
     d->entries = {
-        {"engine", HELIX_PK_SYMBOL, "CHC solving engine: 'auto' (default), 'portfolio', 'cegar', 'spacer', 'symex', 'kind', 'tpa', 'bit-ic3', or 'quic3'"},
+        {"engine", HELIX_PK_SYMBOL, "CHC solving engine: 'auto' (default), 'portfolio', 'cegar', 'spacer', 'symex', 'kind', 'tpa', 'bit-ic3', 'quic3', or 'ice'"},
         {"preprocess", HELIX_PK_BOOL, "enable CHC preprocessing passes with exact back-translation (default true)"},
         {"template_interp", HELIX_PK_BOOL, "enable template-guided interpolation for loop divergence prevention (default true)"},
         {"accel", HELIX_PK_BOOL, "enable linear loop acceleration (default true)"},
@@ -35,6 +35,7 @@ param_descrs_ref* mk_fp_param_descrs(context* ctx) {
         {"quic3", HELIX_PK_BOOL, "enable Quic3 quantified array invariant slice for Array CHCs (default true)"},
         {"tpa", HELIX_PK_BOOL, "enable Transition Power Abstraction slice for linear arithmetic CHCs (default true)"},
         {"kind", HELIX_PK_BOOL, "enable k-induction slice for linear transition CHCs (default true)"},
+        {"ice", HELIX_PK_BOOL, "enable ICE-DT learning engine in portfolio (default true)"},
         {"portfolio_max_rounds", HELIX_PK_UINT, "maximum geometric escalation rounds in auto/portfolio mode (default 6; 0 = single round only)"},
         {"timeout", HELIX_PK_UINT, "timeout in milliseconds (0 = no timeout)"},
         {"sat_solver", HELIX_PK_SYMBOL, "external SAT backend: 'auto' (default), 'cadical', 'kissat', or 'cms'"},
@@ -591,6 +592,8 @@ void HELIX_API Helix_fixedpoint_set_params(Helix_context c, Helix_fixedpoint d, 
                 if (param_val_to_bool(ctx, val, bv)) cp.enable_tpa = bv;
             } else if (k == "kind" || k == "enable_kind") {
                 if (param_val_to_bool(ctx, val, bv)) cp.enable_kind = bv;
+            } else if (k == "ice" || k == "enable_ice") {
+                if (param_val_to_bool(ctx, val, bv)) cp.enable_ice = bv;
             } else if (k == "portfolio_max_rounds") {
                 if (param_val_to_uint(val, uv)) cp.portfolio_max_rounds = static_cast<uint32_t>(uv);
             } else if (k == "timeout") {

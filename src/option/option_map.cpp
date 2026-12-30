@@ -125,6 +125,7 @@ void OptionMap::init_defaults() {
     chc_quic3_ = true;
     chc_tpa_ = true;
     chc_kind_ = true;
+    chc_ice_ = true;
     chc_portfolio_max_rounds_ = 6;
     strings_exp_ = true;
     strings_parikh_ = true;
@@ -290,6 +291,7 @@ bool OptionMap::has_option(std::string_view key) const {
            key == ":chc.quic3" ||
            key == ":chc.tpa" ||
            key == ":chc.kind" ||
+           key == ":chc.ice" ||
            key == ":chc.portfolio-max-rounds" ||
            key == smtlib::STRINGS_EXP ||
            key == smtlib::STRINGS_PARIKH ||
@@ -633,9 +635,9 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
         if (l == "bit_ic3") l = "bit-ic3";
         if (l != "auto" && l != "cegar" && l != "symex" && l != "spacer" &&
             l != "portfolio" && l != "kind" && l != "tpa" &&
-            l != "bit-ic3" && l != "quic3") {
+            l != "bit-ic3" && l != "quic3" && l != "ice") {
             throw SMTLIBException("Invalid chc.engine: " + l +
-                                  " (expected auto, portfolio, cegar, spacer, symex, kind, tpa, bit-ic3, or quic3)");
+                                  " (expected auto, portfolio, cegar, spacer, symex, kind, tpa, bit-ic3, quic3, or ice)");
         }
         chc_engine_ = l;
         return;
@@ -678,6 +680,7 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
     if (key == ":chc.quic3") { chc_quic3_ = as_bool(); return; }
     if (key == ":chc.tpa") { chc_tpa_ = as_bool(); return; }
     if (key == ":chc.kind") { chc_kind_ = as_bool(); return; }
+    if (key == ":chc.ice") { chc_ice_ = as_bool(); return; }
     if (key == ":chc.portfolio-max-rounds") {
         const int64_t v = as_i64();
         if (v < 0) throw SMTLIBException("Invalid chc.portfolio-max-rounds: must be non-negative");
@@ -933,6 +936,7 @@ OptionValue OptionMap::get(std::string_view key) const {
     if (key == ":chc.quic3") return chc_quic3_;
     if (key == ":chc.tpa") return chc_tpa_;
     if (key == ":chc.kind") return chc_kind_;
+    if (key == ":chc.ice") return chc_ice_;
     if (key == ":chc.portfolio-max-rounds") return chc_portfolio_max_rounds_;
     if (key == smtlib::STRINGS_EXP) return strings_exp_;
     if (key == smtlib::STRINGS_PARIKH) return strings_parikh_;

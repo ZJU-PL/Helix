@@ -1,34 +1,12 @@
+# Core CHC infrastructure (IR, parser, preprocessor, verifier, portfolio orchestrator)
 target_sources(helix_chc PRIVATE
     chc_clause.cpp
     chc_parser.cpp
     chc_verifier.cpp
     chc_preprocessor.cpp
-    chc_symex.cpp
-    chc_pred_store.cpp
-    chc_tree_interp.cpp
-    chc_abstraction.cpp
-    chc_template_interp.cpp
-    chc_accel.cpp
-    chc_cegar.cpp
-    chc_bv_encoding.cpp
-    chc_bv_signed.cpp
-    chc_bit_ic3.cpp
-    chc_bit_ic3_encode.cpp
-    chc_bit_ic3_houdini.cpp
-    chc_bit_ic3_reconstruct.cpp
-    chc_prop_solver.cpp
-    chc_convex_closure.cpp
-    chc_global_guide.cpp
-    chc_spacer_iuc.cpp
-    chc_spacer.cpp
-    chc_spacer_mbp.cpp
-    chc_spacer_gen.cpp
-    chc_quant_array.cpp
-    chc_quant_array_analysis.cpp
-    chc_linear_ts.cpp
-    chc_linear_ts_interp.cpp
-    chc_linear_ts_analysis.cpp
-    chc_kind.cpp
-    chc_tpa.cpp
     chc_solver.cpp
 )
+
+add_subdirectory(analysis)
+add_subdirectory(encoding)
+add_subdirectory(engines)

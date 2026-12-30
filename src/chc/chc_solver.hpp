@@ -16,7 +16,7 @@
 namespace helix::chc {
 
 struct ChcParams {
-    std::string engine = "auto";      // "auto" | "portfolio" | "cegar" | "spacer" | "symex" | "kind" | "tpa" | "bit-ic3" | "quic3"
+    std::string engine = "auto";      // "auto" | "portfolio" | "cegar" | "spacer" | "symex" | "kind" | "tpa" | "bit-ic3" | "quic3" | "ice"
     bool preprocess = true;
     bool template_interp = true;
     bool accel = true;
@@ -32,6 +32,7 @@ struct ChcParams {
     bool enable_quic3 = true;
     bool enable_tpa = true;
     bool enable_kind = true;
+    bool enable_ice = true;
     uint32_t portfolio_max_rounds = 6; // 0 = single round only
     int64_t timeout_ms = 0;
     int64_t resource_limit = 0;
@@ -63,6 +64,8 @@ struct ChcRoundBudget {
     uint32_t bit_ic3_max_pobs = 15000;
     uint32_t quic3_max_level = 40;
     uint32_t quic3_max_pobs = 2500;
+    uint32_t ice_max_iterations = 80;
+    uint32_t ice_max_samples = 2048;
     uint32_t symex_max_depth = 16;
     uint32_t symex_max_states = 512;
 };
@@ -86,6 +89,8 @@ struct ChcStats {
     uint64_t tpa_refinements = 0;
     uint64_t bit_ic3_lemmas = 0;
     uint64_t quic3_quant_lemmas = 0;
+    uint64_t ice_iterations = 0;
+    uint64_t ice_samples = 0;
     uint64_t portfolio_rounds = 0;
     uint64_t portfolio_stages = 0;
     double last_time_sec = 0.0;

@@ -104,6 +104,7 @@ Major Solver Engines
 
 7. **Constrained Horn Clause (CHC) Engine** (``src/chc/``):
 
-   * ``ChcSolver`` orchestrates preprocessing, forward symbolic execution (``chc_symex``), bottom-up CEGAR with tree/template interpolation, Spacer-PDR with Inductive Unsat Cores & Global Guidance, k-Induction, TPA, Bit-IC3 (modularized across ``encode``, ``houdini``, ``reconstruct``), QuIC3, linear TS analysis/interpolation, loop acceleration, and independent invariant verification (``chc_verifier``).
+   * Organized cleanly into four layers: core infrastructure (``src/chc/``: ``chc_clause``, ``chc_parser``, ``chc_preprocessor``, ``chc_verifier``, ``chc_solver``), shared analyses (``src/chc/analysis/``: ``chc_karr``, ``chc_pred_store``, ``chc_accel``, ``chc_tree_interp``), theory encodings (``src/chc/encoding/``: ``chc_bv_encoding``, ``chc_bv_signed``), and engine subdirectories (``src/chc/engines/{spacer,cegar,kind,tpa,bit_ic3,quic3,ice,symex}/``, plus internal ``engines/ts_common/`` shared by ``kind`` and ``tpa``).
+   * ``ChcSolver`` orchestrates preprocessing, forward symbolic execution (``symex``), bottom-up CEGAR with loop templates & template interpolation (``cegar``), Spacer-PDR with Inductive Unsat Cores & Global Guidance (``spacer``), k-Induction (``kind``), TPA (``tpa``), Bit-IC3 (``bit_ic3``), QuIC3 (``quic3``), HoIce-style ICE-DT learning (``ice``), loop acceleration, and independent invariant/counterexample verification (``chc_verifier``).
 
 For user-facing documentation, see :doc:`Helix Documentation </index>`.

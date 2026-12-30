@@ -15,38 +15,39 @@ Running CHC Benchmarks
    ./build/release/src/helix -horn input.smt2
 
 Select an engine explicitly with ``-o chc.engine=<engine>`` or ``(set-option :chc.engine <engine>)``:
-``auto`` (default), ``portfolio``, ``cegar``, ``spacer``, ``symex``, ``kind``, ``tpa``, ``bit-ic3`` (alias: ``bit_ic3``), ``quic3``.
+``auto`` (default), ``portfolio``, ``cegar``, ``spacer``, ``symex``, ``kind``, ``tpa``, ``bit-ic3`` (alias: ``bit_ic3``), ``quic3``, ``ice``.
 
 Engines & Techniques (``src/chc/``)
 -----------------------------------
 
+``src/chc/`` is organized into four clean layers:
+
+* **Core** (``src/chc/``): ``chc_clause`` (IR, worker solver, back-translators), ``chc_parser``, ``chc_preprocessor`` (``:chc.preprocess``), ``chc_verifier`` (``:chc.verify-solution``), and ``chc_solver`` (portfolio orchestrator).
+* **Shared Analyses** (``src/chc/analysis/``): ``chc_karr`` (Karr affine subspace analysis & affine transfer helpers), ``chc_pred_store`` (predicate store & interval mining), ``chc_accel`` (loop acceleration, ``:chc.accel``), and ``chc_tree_interp`` (tree Craig interpolation).
+* **Theory Encodings** (``src/chc/encoding/``): ``chc_bv_encoding`` / ``chc_bv_signed`` (word-level unsigned and signed BV-to-Int encodings with refinement, ``:chc.bv-encoding``).
+* **Engines** (``src/chc/engines/``, 1-to-1 with ``:chc.engine`` modes, plus internal ``engines/ts_common/`` for linear transition-system reduction & bounded PDR shared exclusively by ``kind`` and ``tpa``):
+
 .. list-table::
    :header-rows: 1
 
-   * - Engine / Module
+   * - Engine Directory
      - Role
-   * - ``chc_preprocessor``
-     - Rule inlining, slicing, and simplification (``:chc.preprocess``)
-   * - ``chc_spacer`` + ``chc_spacer_iuc`` + ``chc_global_guide``
-     - Spacer-style IC3/PDR with Inductive Unsat Cores and Global Guidance (``:chc.global-guidance``)
-   * - ``chc_cegar`` + ``chc_tree_interp`` + ``chc_template_interp``
-     - Bottom-up CEGAR with tree and template interpolation (``:chc.template-interp``)
-   * - ``chc_symex``
-     - Bounded forward symbolic execution / BMC for fast counterexamples (``:chc.symex-max-depth``, ``:chc.symex-timeout-ms``)
-   * - ``chc_kind``
-     - k-Induction engine (``:chc.kind``)
-   * - ``chc_tpa``
-     - Transition Power Abstraction (``:chc.tpa``)
-   * - ``chc_bit_ic3*``
+   * - ``engines/spacer/``
+     - Spacer-style IC3/PDR with MBP, Inductive Unsat Cores, convex closure, and Global Guidance (``:chc.global-guidance``)
+   * - ``engines/cegar/``
+     - Bottom-up CEGAR with loop template abstraction (``chc_loop_templates``) and template interpolation (``:chc.template-interp``)
+   * - ``engines/kind/``
+     - k-Induction engine over linear transition systems (``:chc.kind``)
+   * - ``engines/tpa/``
+     - Binary Transition Power Abstraction engine (``:chc.tpa``)
+   * - ``engines/bit_ic3/``
      - Bit-vector IC3 with Houdini/encoding/reconstruction (``:chc.bit-ic3``, ``:chc.bv-encoding``)
-   * - ``chc_quant_array*``
+   * - ``engines/quic3/``
      - QuIC3 quantified array IC3 (``:chc.quic3``, ``:chc.array-split``)
-   * - ``chc_accel``
-     - Loop acceleration for linear CHCs (``:chc.accel``)
-   * - ``chc_verifier``
-     - Independent invariant verifier before returning ``sat`` (``:chc.verify-solution``)
-   * - ``chc_bv_encoding`` / ``chc_bv_signed``
-     - Bit-vector CHC encoding (``auto``, ``int``, ``native``)
+   * - ``engines/ice/``
+     - HoIce-style ICE-DT learning engine for linear/non-linear CHCs over Int, Real, Bool, and ADTs (``:chc.ice``)
+   * - ``engines/symex/``
+     - Bounded forward symbolic execution / BMC for fast counterexamples (``:chc.symex-max-depth``, ``:chc.symex-timeout-ms``)
 
 The portfolio orchestrator (``ChcSolver``) runs geometric escalation rounds controlled by ``:chc.portfolio-max-rounds`` (default ``6``; ``0`` = single round only).
 
@@ -71,4 +72,4 @@ Helix supports Z3/CHC-COMP commands:
 Key Options
 -----------
 
-See :doc:`Options Reference </options>` for all 16 ``:chc.*`` options.
+See :doc:`Options Reference </options>` for all 17 ``:chc.*`` options.

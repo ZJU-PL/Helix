@@ -509,7 +509,7 @@ Constrained Horn Clauses (CHC / Horn)
    * - ``:chc.engine``
      - enum
      - ``"auto"``
-     - CHC engine: ``auto``, ``portfolio``, ``cegar``, ``spacer``, ``symex``, ``kind``, ``tpa``, ``bit-ic3`` (alias: ``bit_ic3``), ``quic3``
+     - CHC engine: ``auto``, ``portfolio``, ``cegar``, ``spacer``, ``symex``, ``kind``, ``tpa``, ``bit-ic3`` (alias: ``bit_ic3``), ``quic3``, ``ice``
    * - ``:chc.preprocess``
      - bool
      - ``true``
@@ -570,6 +570,10 @@ Constrained Horn Clauses (CHC / Horn)
      - bool
      - ``true``
      - Enable k-Induction engine in portfolio
+   * - ``:chc.ice``
+     - bool
+     - ``true``
+     - Enable ICE-DT learning engine in portfolio
    * - ``:chc.portfolio-max-rounds``
      - int
      - ``6``

@@ -272,6 +272,7 @@ public:
     bool chc_quic3() const noexcept { return chc_quic3_; }
     bool chc_tpa() const noexcept { return chc_tpa_; }
     bool chc_kind() const noexcept { return chc_kind_; }
+    bool chc_ice() const noexcept { return chc_ice_; }
     int64_t chc_portfolio_max_rounds() const noexcept { return chc_portfolio_max_rounds_; }
 
     // String theory options
@@ -422,6 +423,7 @@ private:
     bool chc_quic3_ = true;
     bool chc_tpa_ = true;
     bool chc_kind_ = true;
+    bool chc_ice_ = true;
     int64_t chc_portfolio_max_rounds_ = 6;
     bool strings_exp_ = true;
     bool strings_parikh_ = true;

@@ -613,9 +613,10 @@ void test_v3_integration_engines_and_portfolio() {
         CHECK(opts.has_option(":chc.quic3"));
         CHECK(opts.has_option(":chc.tpa"));
         CHECK(opts.has_option(":chc.kind"));
+        CHECK(opts.has_option(":chc.ice"));
 
         const char* valid_engines[] = {
-            "auto", "portfolio", "cegar", "spacer", "symex", "kind", "tpa", "bit-ic3", "quic3"
+            "auto", "portfolio", "cegar", "spacer", "symex", "kind", "tpa", "bit-ic3", "quic3", "ice"
         };
         for (const char* eng : valid_engines) {
             opts.set_from_string(":chc.engine", eng);
@@ -639,12 +640,14 @@ void test_v3_integration_engines_and_portfolio() {
         opts.set(":chc.quic3", false);
         opts.set(":chc.tpa", false);
         opts.set(":chc.kind", false);
+        opts.set(":chc.ice", false);
         ChcParams cp = ChcParams::from_option_map(opts);
         CHECK(!cp.use_global_guidance);
         CHECK(!cp.enable_bit_ic3);
         CHECK(!cp.enable_quic3);
         CHECK(!cp.enable_tpa);
         CHECK(!cp.enable_kind);
+        CHECK(!cp.enable_ice);
     }
 
     auto solve_and_verify = [](const std::string& smt2,
