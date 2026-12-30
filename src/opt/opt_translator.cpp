@@ -656,6 +656,7 @@ OptModelSnapshot snapshot_from_maxsmt_res(const MaxSmtResult& mr) {
     snap.sort_universes = mr.sort_universes;
     snap.div_zero_interps = mr.div_zero_interps;
     snap.fp_partial_interps = mr.fp_partial_interps;
+    snap.unmaterialized_strings = mr.unmaterialized_strings;
     return snap;
 }
 

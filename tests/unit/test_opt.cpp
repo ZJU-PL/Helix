@@ -4440,6 +4440,53 @@ static void test_opt_z3_audit_regressions() {
             CHECK(o.find("(g 0)") != std::string::npos);
             CHECK(o.find("(y 3)") != std::string::npos);
         }
+        {
+            // (e12) QF_SLIA unmaterialized huge-length String (> kMaxMaterializedLen = 1e6)
+            //       must not false-fail opt.validate=true, while still validating finite objectives.
+            const std::string smt = R"(
+(set-option :print-success false)
+(set-option :opt.validate true)
+(set-logic QF_SLIA)
+(declare-const s String)
+(declare-const x Int)
+(declare-const y Int)
+(assert (= (str.len s) x))
+(assert (>= x 2000000))
+(assert (>= y 0))
+(assert (<= y 7))
+(maximize y)
+(check-sat)
+(get-objectives)
+)";
+            HelixSolver hs;
+            std::ostringstream out;
+            SMTLIB2Parser p(hs, hs.options(), out);
+            CHECK(p.parse_string(smt, "<test-opt-e12-slia-unmat>") == 0);
+            const std::string o = out.str();
+            CHECK(o.find("(error") == std::string::npos);
+            CHECK(o.find("sat") != std::string::npos);
+            CHECK(o.find("(y 7)") != std::string::npos);
+
+            // Also verify unbounded str.len maximization does not false-fail opt.validate=true.
+            const std::string smt2 = R"(
+(set-option :print-success false)
+(set-option :opt.validate true)
+(set-logic QF_SLIA)
+(declare-const s String)
+(declare-const x Int)
+(assert (= (str.len s) x))
+(assert (not (= x 0)))
+(maximize x)
+(check-sat)
+(get-objectives)
+)";
+            HelixSolver hs2;
+            std::ostringstream out2;
+            SMTLIB2Parser p2(hs2, hs2.options(), out2);
+            CHECK(p2.parse_string(smt2, "<test-opt-e12b-slia-unmat-max>") == 0);
+            const std::string o2 = out2.str();
+            CHECK(o2.find("(error") == std::string::npos);
+        }
     }
 
     std::cout << "[PASS] test_opt_z3_audit_regressions\n";

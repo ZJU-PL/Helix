@@ -108,7 +108,7 @@ MaxSmtResult solve_linear(HelixSolver& s,
             have_model = true;
             capture_solver_model(s, res.const_model, res.model_string,
                                  res.func_interps, res.sort_universes, res.div_zero_interps,
-                                 res.fp_partial_interps);
+                                 res.fp_partial_interps, res.unmaterialized_strings);
             bool extra_added = false;
             std::vector<Term*> newly_added;
             fire_on_model(s, cfg, res, extra_added, &newly_added, /*assert_into_solver=*/!cost_scope_open);
@@ -126,6 +126,7 @@ MaxSmtResult solve_linear(HelixSolver& s,
                 res.sort_universes.clear();
                 res.div_zero_interps.clear();
                 res.fp_partial_interps.clear();
+                res.unmaterialized_strings.clear();
                 continue;
             }
             if (best.is_zero()) {
@@ -228,7 +229,7 @@ MaxSmtResult solve_core_guided(HelixSolver& s,
             have_model = true;
             capture_solver_model(s, res.const_model, res.model_string,
                                  res.func_interps, res.sort_universes, res.div_zero_interps,
-                                 res.fp_partial_interps);
+                                 res.fp_partial_interps, res.unmaterialized_strings);
             fire_on_model(s, cfg, res, out_extra_added, &persisted_extra);
             if (out_extra_added) {
                 have_model = false;
@@ -238,6 +239,7 @@ MaxSmtResult solve_core_guided(HelixSolver& s,
                 res.sort_universes.clear();
                 res.div_zero_interps.clear();
                 res.fp_partial_interps.clear();
+                res.unmaterialized_strings.clear();
                 upper = total_weight;
                 lp_lower = Rational::zero();
             }
@@ -1017,7 +1019,7 @@ MaxSmtResult solve_core_guided(HelixSolver& s,
                         if (core_lower < cur) cur = core_lower;
                         capture_solver_model(s, res.const_model, res.model_string,
                                              res.func_interps, res.sort_universes, res.div_zero_interps,
-                                             res.fp_partial_interps);
+                                             res.fp_partial_interps, res.unmaterialized_strings);
                         bool extra = false;
                         fire_on_model(s, cfg, res, extra, &persisted_extra);
                         if (extra) continue;
@@ -1165,6 +1167,7 @@ bool try_solve_maxlex(HelixSolver& s,
                 out.sort_universes = std::move(br.sort_universes);
                 out.div_zero_interps = std::move(br.div_zero_interps);
                 out.fp_partial_interps = std::move(br.fp_partial_interps);
+                out.unmaterialized_strings = std::move(br.unmaterialized_strings);
             }
             return true;
         }
@@ -1182,6 +1185,7 @@ bool try_solve_maxlex(HelixSolver& s,
         out.sort_universes = std::move(br.sort_universes);
         out.div_zero_interps = std::move(br.div_zero_interps);
         out.fp_partial_interps = std::move(br.fp_partial_interps);
+        out.unmaterialized_strings = std::move(br.unmaterialized_strings);
     }
     out.status = LBool::SAT;
     out.lower = OptValue::from_rational(total_cost);
@@ -1257,7 +1261,7 @@ MaxSmtResult solve_maxsmt(HelixSolver& base_solver,
                 res.upper = OptValue::zero();
                 capture_solver_model(base_solver, res.const_model, res.model_string,
                                      res.func_interps, res.sort_universes, res.div_zero_interps,
-                                     res.fp_partial_interps);
+                                     res.fp_partial_interps, res.unmaterialized_strings);
                 bool extra = false;
                 fire_on_model(base_solver, cfg, res, extra);
                 if (extra) continue;

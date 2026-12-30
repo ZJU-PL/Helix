@@ -15,7 +15,8 @@ void capture_solver_model(HelixSolver& s,
                           std::vector<ModelBuilder::FuncInterpData>& out_fis,
                           std::vector<std::pair<Sort*, std::vector<Term*>>>& out_univs,
                           std::vector<ModelBuilder::DivZeroEntry>& out_dz,
-                          std::vector<ModelBuilder::FpPartialEntry>& out_fp_partials) {
+                          std::vector<ModelBuilder::FpPartialEntry>& out_fp_partials,
+                          std::vector<FunctionSymbol*>& out_unmat_strings) {
     out_consts.clear();
     out_model_str = s.get_model_string();
     Theory& th = s.theory();
@@ -38,6 +39,7 @@ void capture_solver_model(HelixSolver& s,
     out_univs = s.get_model_sort_universes();
     out_dz = s.get_model_div_zero_interps();
     out_fp_partials = s.get_model_fp_partial_interps();
+    out_unmat_strings = s.get_model_unmaterialized_string_funs();
 }
 
 OptModelSnapshot capture_solver_model_snapshot(HelixSolver& s) {
@@ -45,7 +47,8 @@ OptModelSnapshot capture_solver_model_snapshot(HelixSolver& s) {
     snap.available = true;
     capture_solver_model(s, snap.const_interps, snap.model_string,
                          snap.func_interps, snap.sort_universes,
-                         snap.div_zero_interps, snap.fp_partial_interps);
+                         snap.div_zero_interps, snap.fp_partial_interps,
+                         snap.unmaterialized_strings);
     return snap;
 }
 
@@ -719,6 +722,7 @@ bool fire_on_model(HelixSolver& s,
     snap.sort_universes = res.sort_universes;
     snap.div_zero_interps = res.div_zero_interps;
     snap.fp_partial_interps = res.fp_partial_interps;
+    snap.unmaterialized_strings = res.unmaterialized_strings;
     cfg.on_model(snap);
     if (cfg.drain_extra_hard) {
         auto extra = cfg.drain_extra_hard();

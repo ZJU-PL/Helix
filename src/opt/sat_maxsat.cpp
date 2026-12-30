@@ -208,6 +208,7 @@ MaxSmtResult solve_sat_maxsmt(Theory& th,
         res.sort_universes = std::move(best_snap.sort_universes);
         res.div_zero_interps = std::move(best_snap.div_zero_interps);
         res.fp_partial_interps = std::move(best_snap.fp_partial_interps);
+        res.unmaterialized_strings = std::move(best_snap.unmaterialized_strings);
         return res;
     };
 
@@ -223,6 +224,7 @@ MaxSmtResult solve_sat_maxsmt(Theory& th,
             res.sort_universes = std::move(best_snap.sort_universes);
             res.div_zero_interps = std::move(best_snap.div_zero_interps);
             res.fp_partial_interps = std::move(best_snap.fp_partial_interps);
+            res.unmaterialized_strings = std::move(best_snap.unmaterialized_strings);
         }
         return res;
     };

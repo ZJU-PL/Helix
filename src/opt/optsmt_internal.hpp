@@ -163,7 +163,7 @@ inline void save_model(HelixSolver& s, OptSmtResult& res,
     res.have_model = true;
     capture_solver_model(s, res.const_model, res.model_string,
                          res.func_interps, res.sort_universes, res.div_zero_interps,
-                         res.fp_partial_interps);
+                         res.fp_partial_interps, res.unmaterialized_strings);
     if (cfg && cfg->on_model) {
         OptModelSnapshot snap;
         snap.available = true;
@@ -173,6 +173,7 @@ inline void save_model(HelixSolver& s, OptSmtResult& res,
         snap.sort_universes = res.sort_universes;
         snap.div_zero_interps = res.div_zero_interps;
         snap.fp_partial_interps = res.fp_partial_interps;
+        snap.unmaterialized_strings = res.unmaterialized_strings;
         cfg->on_model(snap);
         if (out_extra && cfg->drain_extra_hard) {
             auto extra = cfg->drain_extra_hard();

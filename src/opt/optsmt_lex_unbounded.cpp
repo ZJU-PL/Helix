@@ -143,6 +143,7 @@ OptSmtResult optimize_lex_after_unbounded(HelixSolver& s,
         res.sort_universes = std::move(best_w.sort_universes);
         res.div_zero_interps = std::move(best_w.div_zero_interps);
         res.fp_partial_interps = std::move(best_w.fp_partial_interps);
+        res.unmaterialized_strings = std::move(best_w.unmaterialized_strings);
         if (commit_optimal && adj.is_finite()) {
             s.assert_term(th.mk_eq(obj, th.bitvec_const(adj.finite.numerator(), bv_w)));
         }
@@ -614,6 +615,7 @@ OptSmtResult optimize_lex_after_unbounded(HelixSolver& s,
                 res.sort_universes = std::move(tr.sort_universes);
                 res.div_zero_interps = std::move(tr.div_zero_interps);
                 res.fp_partial_interps = std::move(tr.fp_partial_interps);
+                res.unmaterialized_strings = std::move(tr.unmaterialized_strings);
                 return res;
             }
         }
@@ -866,6 +868,7 @@ OptSmtResult optimize_lex_after_unbounded(HelixSolver& s,
         res.sort_universes = std::move(best_w.sort_universes);
         res.div_zero_interps = std::move(best_w.div_zero_interps);
         res.fp_partial_interps = std::move(best_w.fp_partial_interps);
+        res.unmaterialized_strings = std::move(best_w.unmaterialized_strings);
     }
     if (commit_optimal && res.status == LBool::SAT && decided && adj_lo.is_finite() && !adj_lo.has_eps()) {
         s.assert_term(th.mk_eq(obj, th.constant(adj_lo.finite, rs)));

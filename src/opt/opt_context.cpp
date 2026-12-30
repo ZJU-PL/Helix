@@ -434,7 +434,8 @@ OptModelSnapshot OptContext::translate_model_from(
     const std::vector<ModelBuilder::FuncInterpData>& wfis,
     const std::vector<std::pair<Sort*, std::vector<Term*>>>& wunivs,
     const std::vector<ModelBuilder::DivZeroEntry>& wdz,
-    const std::vector<ModelBuilder::FpPartialEntry>& wfp) {
+    const std::vector<ModelBuilder::FpPartialEntry>& wfp,
+    const std::vector<FunctionSymbol*>& wunmat_strings) {
     OptTranslator tr(worker.theory(), th_);
     OptModelSnapshot out;
     out.available = true;
@@ -474,6 +475,11 @@ OptModelSnapshot OptContext::translate_model_from(
         if (tv) out.div_zero_interps.push_back({e.op, e.dividend, tv});
     }
     out.fp_partial_interps = wfp;
+    out.unmaterialized_strings.reserve(wunmat_strings.size());
+    for (FunctionSymbol* fn : wunmat_strings) {
+        if (!fn || is_opt_internal_aux(fn) || !th_.lookup_declared_fun(fn->name())) continue;
+        out.unmaterialized_strings.push_back(tr.translate_fun(fn));
+    }
     return out;
 }
 
@@ -482,7 +488,8 @@ OptModelSnapshot OptContext::translate_model_snapshot(HelixSolver& worker, const
     return translate_model_from(worker,
                                 wsnap.const_interps, wsnap.model_string,
                                 wsnap.func_interps, wsnap.sort_universes,
-                                wsnap.div_zero_interps, wsnap.fp_partial_interps);
+                                wsnap.div_zero_interps, wsnap.fp_partial_interps,
+                                wsnap.unmaterialized_strings);
 }
 
 void OptContext::copy_model_from(HelixSolver& worker,
@@ -491,8 +498,9 @@ void OptContext::copy_model_from(HelixSolver& worker,
                                  const std::vector<ModelBuilder::FuncInterpData>& wfis,
                                  const std::vector<std::pair<Sort*, std::vector<Term*>>>& wunivs,
                                  const std::vector<ModelBuilder::DivZeroEntry>& wdz,
-                                 const std::vector<ModelBuilder::FpPartialEntry>& wfp) {
-    model_ = translate_model_from(worker, wconsts, wmodel_str, wfis, wunivs, wdz, wfp);
+                                 const std::vector<ModelBuilder::FpPartialEntry>& wfp,
+                                 const std::vector<FunctionSymbol*>& wunmat_strings) {
+    model_ = translate_model_from(worker, wconsts, wmodel_str, wfis, wunivs, wdz, wfp, wunmat_strings);
 }
 
 void OptContext::emit_model_hooks(const OptModelSnapshot& snap) {

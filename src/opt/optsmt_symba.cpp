@@ -71,7 +71,7 @@ SymbaBoxResult optimize_box_symba(HelixSolver& s,
         out.have_model = true;
         capture_solver_model(s, out.const_model, out.model_string,
                              out.func_interps, out.sort_universes, out.div_zero_interps,
-                             out.fp_partial_interps);
+                             out.fp_partial_interps, out.unmaterialized_strings);
         if (cfg.on_model) {
             OptModelSnapshot snap;
             snap.available = true;
@@ -81,6 +81,7 @@ SymbaBoxResult optimize_box_symba(HelixSolver& s,
             snap.sort_universes = out.sort_universes;
             snap.div_zero_interps = out.div_zero_interps;
             snap.fp_partial_interps = out.fp_partial_interps;
+            snap.unmaterialized_strings = out.unmaterialized_strings;
             cfg.on_model(snap);
         }
     };
@@ -264,6 +265,7 @@ SymbaBoxResult optimize_box_symba(HelixSolver& s,
                         out.results[i].model.sort_universes = single.sort_universes;
                         out.results[i].model.div_zero_interps = single.div_zero_interps;
                         out.results[i].model.fp_partial_interps = single.fp_partial_interps;
+                        out.results[i].model.unmaterialized_strings = single.unmaterialized_strings;
                         if (!out.have_model || single.status == LBool::SAT) {
                             out.have_model = true;
                             out.const_model = std::move(single.const_model);
@@ -272,6 +274,7 @@ SymbaBoxResult optimize_box_symba(HelixSolver& s,
                             out.sort_universes = std::move(single.sort_universes);
                             out.div_zero_interps = std::move(single.div_zero_interps);
                             out.fp_partial_interps = std::move(single.fp_partial_interps);
+                            out.unmaterialized_strings = std::move(single.unmaterialized_strings);
                         }
                     }
                     if (single.status == LBool::UNSAT) {
@@ -371,6 +374,7 @@ SymbaBoxResult optimize_box_symba(HelixSolver& s,
             out.results[i].model.sort_universes = single.sort_universes;
             out.results[i].model.div_zero_interps = single.div_zero_interps;
             out.results[i].model.fp_partial_interps = single.fp_partial_interps;
+            out.results[i].model.unmaterialized_strings = single.unmaterialized_strings;
             if (!out.have_model || i + 1 == n) {
                 out.have_model = true;
                 out.const_model = std::move(single.const_model);
@@ -379,6 +383,7 @@ SymbaBoxResult optimize_box_symba(HelixSolver& s,
                 out.sort_universes = std::move(single.sort_universes);
                 out.div_zero_interps = std::move(single.div_zero_interps);
                 out.fp_partial_interps = std::move(single.fp_partial_interps);
+                out.unmaterialized_strings = std::move(single.unmaterialized_strings);
             }
         }
         if (single.status == LBool::UNSAT) {

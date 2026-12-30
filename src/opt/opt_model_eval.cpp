@@ -688,9 +688,35 @@ void OptContext::validate_result(LBool status, const std::vector<Term*>& assumpt
     auto check_constraints = [&](const OptModelSnapshot& snap, std::string_view label) {
         if (!snap.available) fail_val(std::string(label) + " is not available");
         const bool has_alg = snap_has_algebraic_val(snap);
+        std::unordered_set<const FunctionSymbol*> unmat_set(
+            snap.unmaterialized_strings.begin(), snap.unmaterialized_strings.end());
+        auto term_uses_unmat_string = [&](const Term* root) -> bool {
+            if (unmat_set.empty() || !root) return false;
+            std::unordered_set<const Term*> vis;
+            std::vector<const Term*> stk{root};
+            while (!stk.empty()) {
+                const Term* t = stk.back();
+                stk.pop_back();
+                if (!t || !vis.insert(t).second) continue;
+                if (t->is_annotated()) {
+                    stk.push_back(t->as_annot()->subterm());
+                } else if (t->is_let()) {
+                    for (Term* v : t->as_let()->values()) stk.push_back(v);
+                    stk.push_back(t->as_let()->subterm());
+                } else if (t->is_application()) {
+                    const auto* app = t->as_app();
+                    if (unmat_set.count(app->function())) return true;
+                    if (app->function()->is_defined() && app->function()->definition()) {
+                        stk.push_back(app->function()->definition());
+                    }
+                    for (Term* p : app->parameters()) stk.push_back(p);
+                }
+            }
+            return false;
+        };
         for (size_t i = 0; i < hard_.size(); ++i) {
             Term* hf = hard_[i];
-            if (!hf) continue;
+            if (!hf || term_uses_unmat_string(hf)) continue;
             Term* ev = evaluate_in_snapshot(snap, hf);
             if (ev == th_.false_term()) {
                 fail_val(std::string(label) + " violates hard constraint #" + std::to_string(i) +
@@ -704,7 +730,7 @@ void OptContext::validate_result(LBool status, const std::vector<Term*>& assumpt
         }
         for (size_t i = 0; i < tracked_.size(); ++i) {
             Term* tl = tracked_[i].second;
-            if (!tl) continue;
+            if (!tl || term_uses_unmat_string(tl)) continue;
             // Synthetic SMT-LIB2 `:named` labels are created via `get_or_create_instantiated_fun`
             // rather than `declare-fun` so they do not pollute user models; their underlying
             // formula `tracked_[i].first` is already validated via `hard_`.
@@ -724,7 +750,7 @@ void OptContext::validate_result(LBool status, const std::vector<Term*>& assumpt
         }
         for (size_t i = 0; i < assumptions.size(); ++i) {
             Term* af = assumptions[i];
-            if (!af) continue;
+            if (!af || term_uses_unmat_string(af)) continue;
             Term* ev = evaluate_in_snapshot(snap, af);
             if (ev == th_.false_term()) {
                 fail_val(std::string(label) + " violates assumption #" + std::to_string(i) +
@@ -740,8 +766,34 @@ void OptContext::validate_result(LBool status, const std::vector<Term*>& assumpt
     auto eval_obj_rat = [&](const OptModelSnapshot& snap, const Objective& obj, Rational& out_v) -> bool {
         if (obj.kind == ObjKind::MaxSmt) {
             const bool has_alg = snap_has_algebraic_val(snap);
+            std::unordered_set<const FunctionSymbol*> unmat_set(
+                snap.unmaterialized_strings.begin(), snap.unmaterialized_strings.end());
+            auto soft_uses_unmat = [&](const Term* root) -> bool {
+                if (unmat_set.empty() || !root) return false;
+                std::unordered_set<const Term*> vis;
+                std::vector<const Term*> stk{root};
+                while (!stk.empty()) {
+                    const Term* t = stk.back();
+                    stk.pop_back();
+                    if (!t || !vis.insert(t).second) continue;
+                    if (t->is_annotated()) stk.push_back(t->as_annot()->subterm());
+                    else if (t->is_let()) {
+                        for (Term* v : t->as_let()->values()) stk.push_back(v);
+                        stk.push_back(t->as_let()->subterm());
+                    } else if (t->is_application()) {
+                        const auto* app = t->as_app();
+                        if (unmat_set.count(app->function())) return true;
+                        if (app->function()->is_defined() && app->function()->definition()) {
+                            stk.push_back(app->function()->definition());
+                        }
+                        for (Term* p : app->parameters()) stk.push_back(p);
+                    }
+                }
+                return false;
+            };
             Rational cost = Rational::zero();
             for (const auto& sc : obj.softs) {
+                if (soft_uses_unmat(sc.formula)) return false;
                 Term* ev = evaluate_in_snapshot(snap, sc.formula);
                 if (ev == th_.true_term()) continue;
                 if (ev == th_.false_term()) {
@@ -988,6 +1040,10 @@ void OptContext::clone_state_from(const OptContext& src,
             dst.div_zero_interps.push_back({e.op, e.dividend, e.value ? tr_term(e.value) : nullptr});
         }
         dst.fp_partial_interps = s.fp_partial_interps;
+        dst.unmaterialized_strings.reserve(s.unmaterialized_strings.size());
+        for (FunctionSymbol* fn : s.unmaterialized_strings) {
+            if (fn) dst.unmaterialized_strings.push_back(tr_fun(fn));
+        }
         return dst;
     };
 

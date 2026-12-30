@@ -430,8 +430,9 @@ LBool OptContext::optimize_impl(const std::vector<Term*>& assumptions) {
             std::vector<std::pair<Sort*, std::vector<Term*>>> wunivs;
             std::vector<ModelBuilder::DivZeroEntry> wdz;
             std::vector<ModelBuilder::FpPartialEntry> wfp;
-            capture_solver_model(*ws.solver, wc, wm, wfis, wunivs, wdz, wfp);
-            copy_model_from(*ws.solver, wc, wm, wfis, wunivs, wdz, wfp);
+            std::vector<FunctionSymbol*> wunmat;
+            capture_solver_model(*ws.solver, wc, wm, wfis, wunivs, wdz, wfp, wunmat);
+            copy_model_from(*ws.solver, wc, wm, wfis, wunivs, wdz, wfp, wunmat);
             emit_model_hooks(model_);
             if (!callback_extra_hard_.empty()) {
                 WorkerState::ScopedTempPop tmp_sc(ws);
@@ -455,8 +456,8 @@ LBool OptContext::optimize_impl(const std::vector<Term*>& assumptions) {
                         model_.available = false;
                         return finish(LBool::UNKNOWN);
                     }
-                    capture_solver_model(*ws.solver, wc, wm, wfis, wunivs, wdz, wfp);
-                    copy_model_from(*ws.solver, wc, wm, wfis, wunivs, wdz, wfp);
+                    capture_solver_model(*ws.solver, wc, wm, wfis, wunivs, wdz, wfp, wunmat);
+                    copy_model_from(*ws.solver, wc, wm, wfis, wunivs, wdz, wfp, wunmat);
                     emit_model_hooks(model_);
                 }
             }
@@ -593,7 +594,8 @@ LBool OptContext::solve_lex_maxsmt_after_unbounded(
     if (best_witness.have_model) {
         copy_model_from(w, best_witness.const_model, best_witness.model_string,
                         best_witness.func_interps, best_witness.sort_universes,
-                        best_witness.div_zero_interps, best_witness.fp_partial_interps);
+                        best_witness.div_zero_interps, best_witness.fp_partial_interps,
+                        best_witness.unmaterialized_strings);
         have_any_model = true;
     }
     if (!is_last) {
@@ -658,7 +660,8 @@ LBool OptContext::execute_lex(WorkerState& ws, const std::vector<Term*>& assumpt
                 if (or_res.have_model && (or_res.status == LBool::SAT || !have_any_model)) {
                     copy_model_from(w, or_res.const_model, or_res.model_string,
                                     or_res.func_interps, or_res.sort_universes,
-                                    or_res.div_zero_interps, or_res.fp_partial_interps);
+                                    or_res.div_zero_interps, or_res.fp_partial_interps,
+                                    or_res.unmaterialized_strings);
                     have_any_model = true;
                 }
                 if (or_res.status == LBool::UNKNOWN) {
@@ -700,7 +703,8 @@ LBool OptContext::execute_lex(WorkerState& ws, const std::vector<Term*>& assumpt
                     if (mr.status == LBool::SAT || !mr.const_model.empty()) {
                         copy_model_from(w, mr.const_model, mr.model_string,
                                         mr.func_interps, mr.sort_universes,
-                                        mr.div_zero_interps, mr.fp_partial_interps);
+                                        mr.div_zero_interps, mr.fp_partial_interps,
+                                        mr.unmaterialized_strings);
                         have_any_model = true;
                     }
                     if (mr.status == LBool::UNKNOWN) {
@@ -818,7 +822,8 @@ LBool OptContext::execute_box(WorkerState& ws, const std::vector<Term*>& assumpt
         if (r.have_model) {
             box_models_[i] = translate_model_from(w, r.const_model, r.model_string,
                                                   r.func_interps, r.sort_universes,
-                                                  r.div_zero_interps, r.fp_partial_interps);
+                                                  r.div_zero_interps, r.fp_partial_interps,
+                                                  r.unmaterialized_strings);
         }
         if (r.status == LBool::UNKNOWN) {
             overall = LBool::UNKNOWN;
@@ -842,7 +847,8 @@ LBool OptContext::execute_box(WorkerState& ws, const std::vector<Term*>& assumpt
         if (!mr.const_model.empty() || !mr.model_string.empty()) {
             box_models_[i] = translate_model_from(w, mr.const_model, mr.model_string,
                                                   mr.func_interps, mr.sort_universes,
-                                                  mr.div_zero_interps, mr.fp_partial_interps);
+                                                  mr.div_zero_interps, mr.fp_partial_interps,
+                                                  mr.unmaterialized_strings);
         }
         if (mr.status == LBool::UNKNOWN) {
             overall = LBool::UNKNOWN;
@@ -901,7 +907,8 @@ LBool OptContext::execute_box(WorkerState& ws, const std::vector<Term*>& assumpt
             if (sr.have_model) {
                 fallback_snap = translate_model_from(w, sr.const_model, sr.model_string,
                                                      sr.func_interps, sr.sort_universes,
-                                                     sr.div_zero_interps, sr.fp_partial_interps);
+                                                     sr.div_zero_interps, sr.fp_partial_interps,
+                                                     sr.unmaterialized_strings);
             }
             for (size_t k = 0; k < spec_to_obj.size(); ++k) {
                 size_t oi = spec_to_obj[k];
@@ -1130,7 +1137,8 @@ LBool OptContext::execute_pareto(WorkerState& ws, const std::vector<Term*>& assu
         std::vector<std::pair<Sort*, std::vector<Term*>>> best_univs;
         std::vector<ModelBuilder::DivZeroEntry> best_dz;
         std::vector<ModelBuilder::FpPartialEntry> best_fp;
-        capture_solver_model(w, best_c, best_ms, best_fis, best_univs, best_dz, best_fp);
+        std::vector<FunctionSymbol*> best_unmat;
+        capture_solver_model(w, best_c, best_ms, best_fis, best_univs, best_dz, best_fp, best_unmat);
 
         // Generalized dominating-cone jump (matching Z3's `maximize_in_cone` across
         // Int, Real, BV, and MaxSMT objectives): inside `{ x : forall i, f_i(x) >= cur[i] }`,
@@ -1166,6 +1174,7 @@ LBool OptContext::execute_pareto(WorkerState& ws, const std::vector<Term*>& assu
                         best_univs = std::move(mr.sort_universes);
                         best_dz = std::move(mr.div_zero_interps);
                         best_fp = std::move(mr.fp_partial_interps);
+                        best_unmat = std::move(mr.unmaterialized_strings);
                     } else {
                         if (mr.status == LBool::UNKNOWN) {
                             cone_unknown_reason = mr.reason_unknown;
@@ -1207,6 +1216,7 @@ LBool OptContext::execute_pareto(WorkerState& ws, const std::vector<Term*>& assu
                     best_univs = std::move(or_res.sort_universes);
                     best_dz = std::move(or_res.div_zero_interps);
                     best_fp = std::move(or_res.fp_partial_interps);
+                    best_unmat = std::move(or_res.unmaterialized_strings);
                 }
             }
             w.pop(1);
@@ -1254,7 +1264,7 @@ LBool OptContext::execute_pareto(WorkerState& ws, const std::vector<Term*>& assu
                     return LBool::UNKNOWN;
                 }
                 eval_all();
-                capture_solver_model(w, best_c, best_ms, best_fis, best_univs, best_dz, best_fp);
+                capture_solver_model(w, best_c, best_ms, best_fis, best_univs, best_dz, best_fp, best_unmat);
                 w.pop(1);
                 // Match Z3's GIA: once a model is dominated, jump straight onto the
                 // Pareto frontier inside the dominating cone (for Int, Real, BV, MaxSMT).
@@ -1289,7 +1299,7 @@ LBool OptContext::execute_pareto(WorkerState& ws, const std::vector<Term*>& assu
             objectives_[i].lower = cur[i];
             objectives_[i].upper = cur[i];
         }
-        copy_model_from(w, best_c, best_ms, best_fis, best_univs, best_dz, best_fp);
+        copy_model_from(w, best_c, best_ms, best_fis, best_univs, best_dz, best_fp, best_unmat);
         emit_model_hooks(model_);
 
         if (!callback_extra_hard_.empty()) {

@@ -24,6 +24,7 @@ struct OptModelSnapshot {
     std::vector<std::pair<Sort*, std::vector<Term*>>> sort_universes;
     std::vector<ModelBuilder::DivZeroEntry> div_zero_interps;
     std::vector<ModelBuilder::FpPartialEntry> fp_partial_interps;
+    std::vector<FunctionSymbol*> unmaterialized_strings;
 };
 
 using OptOnModelCallback = std::function<void(const OptModelSnapshot&)>;
@@ -47,6 +48,7 @@ struct MaxSmtResult {
     std::vector<std::pair<Sort*, std::vector<Term*>>> sort_universes;
     std::vector<ModelBuilder::DivZeroEntry> div_zero_interps;
     std::vector<ModelBuilder::FpPartialEntry> fp_partial_interps;
+    std::vector<FunctionSymbol*> unmaterialized_strings;
 };
 
 struct MaxSmtConfig {
@@ -94,7 +96,8 @@ void capture_solver_model(HelixSolver& s,
                           std::vector<ModelBuilder::FuncInterpData>& out_fis,
                           std::vector<std::pair<Sort*, std::vector<Term*>>>& out_univs,
                           std::vector<ModelBuilder::DivZeroEntry>& out_dz,
-                          std::vector<ModelBuilder::FpPartialEntry>& out_fp_partials);
+                          std::vector<ModelBuilder::FpPartialEntry>& out_fp_partials,
+                          std::vector<FunctionSymbol*>& out_unmat_strings);
 
 OptModelSnapshot capture_solver_model_snapshot(HelixSolver& s);
 

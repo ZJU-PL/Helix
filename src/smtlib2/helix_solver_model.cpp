@@ -721,6 +721,17 @@ std::vector<ModelBuilder::FpPartialEntry> HelixSolver::get_model_fp_partial_inte
     }
 }
 
+std::vector<FunctionSymbol*> HelixSolver::get_model_unmaterialized_string_funs() {
+    if (!options_.produce_models() && !options_.model_check_mode()) return {};
+    if (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN) return {};
+    if (backend_.model != ActiveModelBackend::None && backend_.model != ActiveModelBackend::Core) {
+        return {};
+    }
+    ensure_model_built();
+    const auto& s = model_->unmaterialized_string_funs();
+    return std::vector<FunctionSymbol*>(s.begin(), s.end());
+}
+
 Term* HelixSolver::eval_in_sygus_inf_model(Term* term) {
     if (!term) return nullptr;
     const auto& hooks = side_engine_hooks();

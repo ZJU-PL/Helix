@@ -626,6 +626,7 @@ bool try_solve_minmax_of_sums(HelixSolver& w,
         out_res.sort_universes = std::move(snap.sort_universes);
         out_res.div_zero_interps = std::move(snap.div_zero_interps);
         out_res.fp_partial_interps = std::move(snap.fp_partial_interps);
+        out_res.unmaterialized_strings = std::move(snap.unmaterialized_strings);
     }
 
     if (commit_optimal && mr.status == LBool::SAT &&
@@ -668,6 +669,7 @@ bool try_solve_elim01_objective(HelixSolver& w,
             out_res.sort_universes = std::move(mr.sort_universes);
             out_res.div_zero_interps = std::move(mr.div_zero_interps);
             out_res.fp_partial_interps = std::move(mr.fp_partial_interps);
+            out_res.unmaterialized_strings = std::move(mr.unmaterialized_strings);
         }
         if (!pure_prop && commit_optimal && mr.status == LBool::SAT &&
             out_res.lower == out_res.upper && out_res.lower.is_finite()) {

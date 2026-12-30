@@ -113,6 +113,9 @@ public:
     std::vector<FuncInterpData> get_func_interps();
     std::vector<std::pair<Sort*, std::vector<Term*>>> get_sort_universes();
     const std::vector<DivZeroEntry>& div_zero_table() const noexcept { return div_zero_table_; }
+    const std::unordered_set<FunctionSymbol*>& unmaterialized_string_funs() const noexcept {
+        return unmaterialized_string_funs_;
+    }
 
 private:
     Term* get_class_value(CCTerm* rep);

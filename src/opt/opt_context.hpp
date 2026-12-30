@@ -178,7 +178,8 @@ private:
                                           const std::vector<ModelBuilder::FuncInterpData>& wfis,
                                           const std::vector<std::pair<Sort*, std::vector<Term*>>>& wunivs,
                                           const std::vector<ModelBuilder::DivZeroEntry>& wdz,
-                                          const std::vector<ModelBuilder::FpPartialEntry>& wfp);
+                                          const std::vector<ModelBuilder::FpPartialEntry>& wfp,
+                                          const std::vector<FunctionSymbol*>& wunmat_strings);
     OptModelSnapshot translate_model_snapshot(HelixSolver& worker, const OptModelSnapshot& wsnap);
     void copy_model_from(HelixSolver& worker,
                          const std::vector<std::pair<FunctionSymbol*, Term*>>& wconsts,
@@ -186,7 +187,8 @@ private:
                          const std::vector<ModelBuilder::FuncInterpData>& wfis,
                          const std::vector<std::pair<Sort*, std::vector<Term*>>>& wunivs,
                          const std::vector<ModelBuilder::DivZeroEntry>& wdz,
-                         const std::vector<ModelBuilder::FpPartialEntry>& wfp);
+                         const std::vector<ModelBuilder::FpPartialEntry>& wfp,
+                         const std::vector<FunctionSymbol*>& wunmat_strings);
     void emit_model_hooks(const OptModelSnapshot& snap);
     void reset_pareto();
     void reset_box();
