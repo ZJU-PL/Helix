@@ -444,7 +444,7 @@ SymbaBoxResult optimize_box_bv_parallel(Theory& th,
                     obj_idx = ready_q.front();
                     ready_q.pop_front();
                     ++in_flight;
-                    prefix = obj_states[obj_idx].prefix;
+                    prefix = std::move(obj_states[obj_idx].prefix);
                     best_assign = obj_states[obj_idx].best_assign;
                 }
 

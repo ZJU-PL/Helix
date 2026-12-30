@@ -245,9 +245,11 @@ Term* mk_bv_bit_eq(Theory& th, Term* obj, uint32_t bit_idx, bool bit_val) {
 }
 
 // Model-guided MSB-first BitVec maximization (OBV-BS):
-// Pins each bit from MSB down to LSB using single-bit extract assumptions (zero fresh
-// w-bit comparators, zero inner push/pop, full learned-clause preservation). Whenever the
-// current satisfying model already has bit i = 1, commits that bit with no solver call.
+// Commits each decided bit into the scoped solver (`assert_term`) and probes the next
+// undecided bit with a single assumption (O(w) clauses/assumptions total, full learned-clause
+// preservation). Defers bit assertions while the current SAT model remains live so consecutive
+// model hits cost zero solver calls and full model serialization runs only once at convergence
+// (unless an `on_model` callback is registered).
 OptSmtResult optimize_bv_max(HelixSolver& s, Term* obj, const OptSmtConfig& cfg,
                              std::vector<Term*>& out_extra) {
     OptSmtResult res;
@@ -262,6 +264,7 @@ OptSmtResult optimize_bv_max(HelixSolver& s, Term* obj, const OptSmtConfig& cfg,
     BigInt cur(0);
     BigInt hi = BigInt::pow2(w) - BigInt(1);
     ScopedOptBudget budget(s, cfg.timeout_ms);
+    const bool has_callback = static_cast<bool>(cfg.on_model);
 
     {
         ScopedPop sc(s);
@@ -288,18 +291,28 @@ OptSmtResult optimize_bv_max(HelixSolver& s, Term* obj, const OptSmtConfig& cfg,
         save_model(s, res, &cfg, &out_extra);
         if (!out_extra.empty()) return res;
 
-        std::vector<Term*> fixed_assumps;
-        fixed_assumps.reserve(w);
-        std::vector<Term*> trial_assumps;
-        trial_assumps.reserve(w);
+        // Defer asserting already-satisfied `bit=1` constraints until the next solver call
+        // so the live SAT model stays valid for zero-cost final model extraction.
+        std::vector<Term*> pending_asserts;
+        pending_asserts.reserve(w);
+        bool model_live = true;
+        auto flush_pending = [&]() {
+            if (pending_asserts.empty()) return;
+            for (Term* pa : pending_asserts) s.assert_term(pa);
+            pending_asserts.clear();
+            model_live = false;
+        };
 
         for (uint32_t step = w; step > 0; --step) {
             const uint32_t bit = step - 1;
             if (mpz_tstbit(cur.raw(), bit) != 0) {
-                fixed_assumps.push_back(mk_bv_bit_eq(th, obj, bit, true));
+                pending_asserts.push_back(mk_bv_bit_eq(th, obj, bit, true));
                 continue;
             }
             if (budget.expired_or_clamp()) {
+                if (!has_callback && model_live) {
+                    save_model(s, res);
+                }
                 res.status = LBool::UNKNOWN;
                 res.lower = OptValue::from_rational(Rational::value_of(cur));
                 res.upper = OptValue::from_rational(Rational::value_of(hi));
@@ -307,10 +320,10 @@ OptSmtResult optimize_bv_max(HelixSolver& s, Term* obj, const OptSmtConfig& cfg,
                 return res;
             }
 
+            flush_pending();
             Term* bit_eq_1 = mk_bv_bit_eq(th, obj, bit, true);
-            trial_assumps = fixed_assumps;
-            trial_assumps.push_back(bit_eq_1);
-            LBool mr = s.check_sat_assuming(trial_assumps);
+            Term* probe[1] = {bit_eq_1};
+            LBool mr = s.check_sat_assuming(probe);
             if (mr == LBool::SAT) {
                 BigInt mv = cur;
                 if (term_to_bigint(eval_term(s, obj), mv) && mpz_tstbit(mv.raw(), bit) != 0) {
@@ -318,18 +331,33 @@ OptSmtResult optimize_bv_max(HelixSolver& s, Term* obj, const OptSmtConfig& cfg,
                 } else {
                     cur = cur | BigInt::pow2(bit);
                 }
-                save_model(s, res, &cfg, &out_extra);
-                if (!out_extra.empty()) return res;
-                fixed_assumps.push_back(bit_eq_1);
+                model_live = true;
+                if (has_callback) {
+                    save_model(s, res, &cfg, &out_extra);
+                    if (!out_extra.empty()) return res;
+                }
+                pending_asserts.push_back(bit_eq_1);
             } else if (mr == LBool::UNSAT) {
                 hi -= BigInt::pow2(bit);
-                fixed_assumps.push_back(mk_bv_bit_eq(th, obj, bit, false));
+                s.assert_term(mk_bv_bit_eq(th, obj, bit, false));
+                model_live = false;
             } else {
                 res.status = LBool::UNKNOWN;
                 res.lower = OptValue::from_rational(Rational::value_of(cur));
                 res.upper = OptValue::from_rational(Rational::value_of(hi));
                 res.reason_unknown = opt_reason_str(s.reason_unknown());
                 return res;
+            }
+        }
+
+        if (!has_callback) {
+            if (model_live) {
+                save_model(s, res);
+            } else {
+                flush_pending();
+                if (s.check_sat() == LBool::SAT) {
+                    save_model(s, res);
+                }
             }
         }
     }

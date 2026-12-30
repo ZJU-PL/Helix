@@ -40,6 +40,28 @@ struct FormulaFeatures {
                has_int || has_real || has_uninterp_sort || has_match;
     }
 
+    void merge(const FormulaFeatures& o) noexcept {
+        has_quant |= o.has_quant;
+        has_patterns |= o.has_patterns;
+        has_lambda |= o.has_lambda;
+        has_match |= o.has_match;
+        has_uf |= o.has_uf;
+        has_arrays |= o.has_arrays;
+        has_bv |= o.has_bv;
+        has_fp |= o.has_fp;
+        has_dt |= o.has_dt;
+        has_strings |= o.has_strings;
+        has_ff |= o.has_ff;
+        has_int |= o.has_int;
+        has_real |= o.has_real;
+        has_nonlinear_int |= o.has_nonlinear_int;
+        has_nonlinear_real |= o.has_nonlinear_real;
+        has_div_mod |= o.has_div_mod;
+        has_int_real_mix |= o.has_int_real_mix;
+        has_uninterp_sort |= o.has_uninterp_sort;
+        truncated |= o.truncated;
+    }
+
     // Build a read-only effective Logics descriptor from the scanned features.
     // Returns ALL if the walk was truncated.
     Logics infer_logic() const;

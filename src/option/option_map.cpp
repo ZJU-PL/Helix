@@ -1,8 +1,10 @@
 #include "option/option_map.hpp"
 #include "logic/smtlib_constants.hpp"
+#include "option/option_registry.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 
 namespace helix {
 
@@ -93,6 +95,7 @@ void OptionMap::init_defaults() {
     opt_maxsat_engine_ = "maxres";
     opt_optsmt_engine_ = "basic";
     opt_bisect_rounds_ = 64;
+    opt_bv_box_engine_ = "basic";
     opt_bv_box_threads_ = 1;
     opt_bv_box_chunk_bits_ = 1;
     opt_elim_quantifiers_ = true;
@@ -192,197 +195,41 @@ ProofMode OptionMap::effective_proof_mode() const noexcept {
 }
 
 bool OptionMap::has_option(std::string_view key) const {
-    return key == smtlib::VERBOSITY ||
-           key == smtlib::TIMEOUT ||
-           key == smtlib::REPRODUCIBLE_RESOURCE_LIMIT ||
-           key == smtlib::RANDOM_SEED ||
-           key == smtlib::PRODUCE_ASSERTIONS ||
-           key == smtlib::INTERACTIVE_MODE ||
-           key == smtlib::PRODUCE_MODELS ||
-           key == smtlib::MODELS_PARTIAL ||
-           key == smtlib::MODEL_CORES ||
-           key == smtlib::TIMEOUT_CORE_TIMEOUT ||
-           key == smtlib::PRINT_CORES_FULL ||
-           key == smtlib::MODEL_CHECK_MODE ||
-           key == smtlib::PRODUCE_ASSIGNMENTS ||
-           key == smtlib::PRODUCE_PROOFS ||
-           key == smtlib::PROOF_TRANSFORMATION ||
-           key == smtlib::PROOF_CHECK_MODE ||
-           key == smtlib::PROOF_LEVEL ||
-           key == smtlib::PRODUCE_INTERPOLANTS ||
-           key == smtlib::INTERPOLANT_CHECK_MODE ||
-           key == smtlib::SIMPLIFY_INTERPOLANTS ||
-           key == smtlib::PRODUCE_UNSAT_CORES ||
-           key == smtlib::UNSAT_CORE_CHECK_MODE ||
-           key == smtlib::CORE_MINIMIZE ||
-           key == smtlib::PRODUCE_UNSAT_ASSUMPTIONS ||
-           key == smtlib::UNSAT_ASSUMPTIONS_CHECK_MODE ||
-           key == smtlib::CHECK_TYPE ||
-           key == smtlib::EPR ||
-           key == smtlib::INSTANTIATION_METHOD ||
-           key == smtlib::UNKNOWN_TERM_DAWGS ||
-           key == smtlib::PROPAGATE_UNKNOWN_TERMS ||
-           key == smtlib::PROPAGATE_UNKNOWN_AUX ||
-           key == smtlib::OFFSET_EQUALITIES ||
-           key == smtlib::STRICT_LOGIC_CHECK ||
-           key == smtlib::SIMPLIFY_CHECK_TYPE ||
-           key == smtlib::SIMPLIFY_REPEATEDLY ||
-           key == smtlib::GLOBAL_DECLARATIONS ||
-           key == smtlib::PRINT_SUCCESS ||
-           key == smtlib::REGULAR_OUTPUT_CHANNEL ||
-           key == smtlib::DIAGNOSTIC_OUTPUT_CHANNEL ||
-           key == smtlib::PRINT_TERMS_CSE ||
-           key == smtlib::CONTINUE_ON_ERROR ||
-           key == ":sat-solver" ||
-           key == ":sat-profile" ||
-           key == ":proof-format" ||
-           key == ":partial-restarts" ||
-           key == ":theory-aware-branching" ||
-           key == ":core-preproc" ||
-           key == ":ite-flattening" ||
-           key == ":symmetry-breaking" ||
-           key == ":la-transitive-prop" ||
-           key == ":la-diophantine" ||
-           key == ":diff-logic-fast" ||
-           key == ":quant-rl-order" ||
-           key == ":quant-enum-inst" ||
-           key == ":pp-elim-bvudiv" ||
-           key == ":ef-solver" ||
-           key == ":ef-gen-mode" ||
-           key == ":qsat-solver" ||
-           key == ":mcsat" ||
-           key == ":mcsat-na-mgcd" ||
-           key == ":mcsat-na-nlsat" ||
-           key == ":mcsat-na-bound" ||
-           key == ":mcsat-na-bound-min" ||
-           key == ":mcsat-na-bound-max" ||
-           key == ":mcsat-l2o" ||
-           key == ":mcsat-partial-restart" ||
-           key == ":opt.priority" ||
-           key == ":opt.maxsat_engine" ||
-           key == ":opt.optsmt_engine" ||
-           key == ":opt.optsmt_bisect_rounds" ||
-           key == ":opt.bv_box_threads" ||
-           key == ":opt.bv_box_chunk_bits" ||
-           key == ":opt.elim_quantifiers" ||
-           key == ":opt.maxlex_enable" ||
-           key == ":opt.enable_core_rotate" ||
-           key == ":opt.maxres_lp_relaxation" ||
-           key == ":opt.maxres_lp_relaxation_rlimit" ||
-           key == ":opt.elim_01" ||
-           key == ":opt.pareto_cone_step" ||
-           key == ":opt.enable_sat" ||
-           key == ":opt.enable_lns" ||
-           key == ":opt.lns_conflicts" ||
-           key == ":opt.enable_sls" ||
-           key == ":opt.optsmt_lex_after_unbounded" ||
-           key == ":opt.dump_models" ||
-           key == ":opt.dump_benchmarks" ||
-           key == ":opt.solution_prefix" ||
-           key == ":opt.incremental" ||
-           key == ":chc.engine" ||
-           key == ":chc.preprocess" ||
-           key == ":chc.template-interp" ||
-           key == ":chc.accel" ||
-           key == ":chc.bv-encoding" ||
-           key == ":chc.verify-solution" ||
-           key == ":chc.max-iterations" ||
-           key == ":chc.symex-max-depth" ||
-           key == ":chc.symex-timeout-ms" ||
-           key == ":chc.array-split" ||
-           key == ":chc.adt-expand" ||
-           key == ":chc.global-guidance" ||
-           key == ":chc.bit-ic3" ||
-           key == ":chc.quic3" ||
-           key == ":chc.tpa" ||
-           key == ":chc.kind" ||
-           key == ":chc.ice" ||
-           key == ":chc.share-hints" ||
-           key == ":chc.portfolio-max-rounds" ||
-           key == smtlib::STRINGS_EXP ||
-           key == smtlib::STRINGS_PARIKH ||
-           key == smtlib::STRINGS_PERIODIC ||
-           key == smtlib::STRINGS_LEN_ABS ||
-           key == smtlib::STRINGS_SPLIT_LIMIT ||
-           key == smtlib::STRINGS_FMF ||
-           key == smtlib::STRINGS_SAT_BMC ||
-           key == smtlib::SYGUS_ADD_CONST_GRAMMAR ||
-           key == smtlib::SYGUS_MIN_GRAMMAR ||
-           key == smtlib::SYGUS_REWRITER ||
-           key == smtlib::SYGUS_REPAIR_CONST ||
-           key == smtlib::SYGUS_STREAM ||
-           key == smtlib::SYGUS_MAX_SIZE ||
-           key == smtlib::SYGUS_PBE ||
-           key == smtlib::SYGUS_UNIF ||
-           key == smtlib::SYGUS_SI ||
-           key == smtlib::SYGUS_INV_CHC ||
-           key == smtlib::SYGUS_GRAMMAR_USE_DISJ ||
-           key == smtlib::SYGUS_FILTER_SOL ||
-           key == smtlib::OPT_SYGUS_ENUM ||
-           key == smtlib::CHECK_SYNTH_SOL ||
-           key == smtlib::PRODUCE_ABDUCTS ||
-           key == smtlib::CHECK_ABDUCTS ||
-           key == smtlib::SYGUS_INST ||
-           key == smtlib::SYGUS_INST_MODE ||
-           key == smtlib::SYGUS_INST_SCOPE ||
-           key == smtlib::SYGUS_INST_TERM_SEL ||
-           key == smtlib::SYGUS_INFERENCE ||
-           key == smtlib::INDUCT_MODE ||
-           key == smtlib::FMB_MODE ||
-           key == smtlib::FO_SUP_MODE ||
-           key == smtlib::FO_SINE;
+    return OptionRegistry::find(key) != nullptr;
 }
 
 void OptionMap::set_from_string(std::string_view key, std::string_view raw) {
-    if (key == smtlib::VERBOSITY || key == smtlib::TIMEOUT ||
-        key == smtlib::TIMEOUT_CORE_TIMEOUT ||
-        key == smtlib::REPRODUCIBLE_RESOURCE_LIMIT || key == smtlib::RANDOM_SEED ||
-        key == ":mcsat-na-bound-min" || key == ":mcsat-na-bound-max" ||
-        key == ":opt.optsmt_bisect_rounds" ||
-        key == ":opt.bv_box_threads" ||
-        key == ":opt.bv_box_chunk_bits" ||
-        key == ":opt.maxres_lp_relaxation_rlimit" ||
-        key == ":opt.lns_conflicts" ||
-        key == ":chc.max-iterations" ||
-        key == ":chc.symex-max-depth" ||
-        key == ":chc.symex-timeout-ms" ||
-        key == ":chc.portfolio-max-rounds" ||
-        key == smtlib::STRINGS_SPLIT_LIMIT ||
-        key == smtlib::SYGUS_MAX_SIZE) {
-        set(key, static_cast<int64_t>(std::stoll(std::string(raw))));
-    } else if (key == smtlib::REGULAR_OUTPUT_CHANNEL || key == smtlib::DIAGNOSTIC_OUTPUT_CHANNEL ||
-               key == smtlib::PROOF_TRANSFORMATION || key == smtlib::PROOF_LEVEL ||
-               key == smtlib::CHECK_TYPE || key == smtlib::SIMPLIFY_CHECK_TYPE ||
-               key == smtlib::MODEL_CORES ||
-               key == smtlib::INSTANTIATION_METHOD || key == ":sat-solver" ||
-               key == ":sat-profile" ||
-               key == ":proof-format" ||
-               key == ":ef-solver" || key == ":ef-gen-mode" ||
-               key == ":qsat-solver" ||
-               key == ":mcsat" ||
-               key == ":opt.priority" || key == ":opt.maxsat_engine" ||
-               key == ":opt.optsmt_engine" || key == ":opt.solution_prefix" ||
-               key == ":chc.engine" || key == ":chc.bv-encoding" ||
-               key == smtlib::SYGUS_REWRITER ||
-               key == smtlib::SYGUS_FILTER_SOL ||
-               key == smtlib::OPT_SYGUS_ENUM ||
-               key == smtlib::SYGUS_INST ||
-               key == smtlib::SYGUS_INST_MODE ||
-               key == smtlib::SYGUS_INST_SCOPE ||
-               key == smtlib::SYGUS_INST_TERM_SEL ||
-               key == smtlib::SYGUS_INFERENCE ||
-               key == smtlib::INDUCT_MODE ||
-               key == smtlib::FMB_MODE ||
-               key == smtlib::FO_SUP_MODE) {
-        set(key, std::string(raw));
-    } else if (has_option(key)) {
-        set(key, parse_bool(raw));
-    } else {
+    const OptionDescriptor* d = OptionRegistry::find(key);
+    if (!d) {
         throw UnsupportedOperationException("Unknown option " + std::string(key));
+    }
+    switch (d->kind) {
+        case OptionKind::Bool:
+            set(d->canonical_key, parse_bool(raw));
+            return;
+        case OptionKind::Int: {
+            int64_t val = 0;
+            const char* first = raw.data();
+            const char* last = raw.data() + raw.size();
+            auto [ptr, ec] = std::from_chars(first, last, val);
+            if (ec != std::errc{} || ptr != last) {
+                throw SMTLIBException("Invalid integer value '" + std::string(raw) +
+                                      "' for option " + std::string(key));
+            }
+            set(d->canonical_key, val);
+            return;
+        }
+        case OptionKind::Enum:
+        case OptionKind::String:
+            set(d->canonical_key, std::string(raw));
+            return;
     }
 }
 
 void OptionMap::set(std::string_view key, const OptionValue& val) {
+    if (auto canon = OptionRegistry::resolve_key(key); !canon.empty()) {
+        key = canon;
+    }
     auto as_bool = [&]() {
         if (std::holds_alternative<bool>(val)) return std::get<bool>(val);
         if (std::holds_alternative<std::string>(val)) return parse_bool(std::get<std::string>(val));
@@ -612,6 +459,15 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
         return;
     }
     if (key == ":opt.optsmt_bisect_rounds") { opt_bisect_rounds_ = as_i64(); return; }
+    if (key == ":opt.bv_box_engine") {
+        std::string l = to_lower_copy(as_str());
+        if (l == "bit-level") l = "bit_level";
+        if (l != "basic" && l != "bit_level") {
+            throw SMTLIBException("Invalid opt.bv_box_engine: " + l + " (expected basic or bit_level)");
+        }
+        opt_bv_box_engine_ = std::move(l);
+        return;
+    }
     if (key == ":opt.bv_box_threads") {
         const int64_t v = as_i64();
         if (v < 0) throw SMTLIBException("Invalid opt.bv_box_threads: must be non-negative");
@@ -828,6 +684,9 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
 }
 
 OptionValue OptionMap::get(std::string_view key) const {
+    if (auto canon = OptionRegistry::resolve_key(key); !canon.empty()) {
+        key = canon;
+    }
     if (key == smtlib::PRINT_SUCCESS) return print_success_;
     if (key == smtlib::PRINT_TERMS_CSE) return print_terms_cse_;
     if (key == smtlib::CONTINUE_ON_ERROR) return continue_on_error_;
@@ -925,6 +784,7 @@ OptionValue OptionMap::get(std::string_view key) const {
     if (key == ":opt.maxsat_engine") return opt_maxsat_engine_;
     if (key == ":opt.optsmt_engine") return opt_optsmt_engine_;
     if (key == ":opt.optsmt_bisect_rounds") return opt_bisect_rounds_;
+    if (key == ":opt.bv_box_engine") return opt_bv_box_engine_;
     if (key == ":opt.bv_box_threads") return opt_bv_box_threads_;
     if (key == ":opt.bv_box_chunk_bits") return opt_bv_box_chunk_bits_;
     if (key == ":opt.elim_quantifiers") return opt_elim_quantifiers_;

@@ -3,6 +3,7 @@
 #include "logic/formula_features.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
+#include "option/option_registry.hpp"
 #include "sat/sat_solver_factory.hpp"
 #include "theory/fp/fp_rewriter.hpp"
 
@@ -315,10 +316,27 @@ bool HelixSolver::can_use_fast_bv() const {
     return true;
 }
 
+FormulaFeatures HelixSolver::current_formula_features(
+    bool has_assumptions, std::span<Term* const> assumptions) const {
+    if (feature_scan_idx_ > assertions_.size()) {
+        feature_scan_idx_ = 0;
+        cached_assertion_features_ = {};
+    }
+    if (feature_scan_idx_ < assertions_.size()) {
+        auto suffix = std::span<Term* const>(assertions_).subspan(feature_scan_idx_);
+        cached_assertion_features_.merge(scan_formula_features(suffix));
+        feature_scan_idx_ = assertions_.size();
+    }
+    FormulaFeatures res = cached_assertion_features_;
+    if (has_assumptions && !assumptions.empty()) {
+        res.merge(scan_formula_features({}, assumptions));
+    }
+    return res;
+}
+
 bool HelixSolver::assertions_contain_strings(bool has_assumptions,
                                              std::span<Term* const> assumptions) const {
-    return scan_formula_features(assertions_,
-                                 has_assumptions ? assumptions : std::span<Term* const>{}).has_strings;
+    return current_formula_features(has_assumptions, assumptions).has_strings;
 }
 
 bool HelixSolver::can_use_core_preproc() const {
@@ -447,6 +465,9 @@ void HelixSolver::set_logic(const std::string& logic) {
 }
 
 void HelixSolver::set_option(std::string_view opt, const OptionValue& value) {
+    if (auto canon = OptionRegistry::resolve_key(opt); !canon.empty()) {
+        opt = canon;
+    }
     options_.set(opt, value);
     if (opt == smtlib::SYGUS_FILTER_SOL) {
         sygus_filter_sol_explicit_ = true;
@@ -696,6 +717,7 @@ void HelixSolver::push(uint32_t levels) {
         if (opt_ctx_ && hooks.opt_push) hooks.opt_push(opt_ctx_);
         if (sygus_solver_ && hooks.sygus_push) hooks.sygus_push(sygus_solver_, 1);
         assertion_marks_.push_back(assertions_.size());
+        feature_marks_.emplace_back(feature_scan_idx_, cached_assertion_features_);
         named_assertion_marks_.push_back(named_assertions_.size());
         named_term_marks_.push_back(named_term_order_.size());
         rec_fun_def_marks_.push_back(rec_fun_defs_.size());
@@ -732,6 +754,14 @@ void HelixSolver::pop(uint32_t levels) {
         assertions_.resize(assertion_marks_.back());
         assertion_names_.resize(assertion_marks_.back());
         assertion_marks_.pop_back();
+        if (!feature_marks_.empty()) {
+            feature_scan_idx_ = feature_marks_.back().first;
+            cached_assertion_features_ = feature_marks_.back().second;
+            feature_marks_.pop_back();
+        } else {
+            feature_scan_idx_ = 0;
+            cached_assertion_features_ = {};
+        }
         named_assertions_.resize(named_assertion_marks_.back());
         named_assertion_marks_.pop_back();
         size_t ntm = named_term_marks_.back();
@@ -903,12 +933,12 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
     // Optimization Modulo Theories (OMT / MaxSMT) route
     if (auto r = try_check_sat_opt(has_assumptions, assumptions)) return *r;
 
-    // Classify assertions once via the shared FormulaFeatures scanner (read-only,
+    // Classify assertions once via the incremental FormulaFeatures cache (read-only,
     // never mutates theory_.logic()). Used across sygus-inst, FP/FF guards, and dispatch.
     const SygusInstSetting sygus_inst_setting = options_.sygus_inst();
     const bool sygus_inst_only = (sygus_inst_setting == SygusInstSetting::ONLY);
     const FormulaFeatures scanned_features =
-        scan_formula_features(assertions_, has_assumptions ? assumptions : std::span<Term* const>{});
+        current_formula_features(has_assumptions, assumptions);
     const bool formula_has_quant = scanned_features.has_quant;
     const bool formula_has_nia = scanned_features.has_nonlinear_int;
     const bool formula_has_fp_term = scanned_features.has_fp;
@@ -1131,6 +1161,9 @@ void HelixSolver::reset() {
     assertions_.clear();
     assertion_names_.clear();
     assertion_marks_.clear();
+    feature_scan_idx_ = 0;
+    cached_assertion_features_ = {};
+    feature_marks_.clear();
     named_assertions_.clear();
     named_assertion_marks_.clear();
     named_terms_.clear();
@@ -1178,6 +1211,9 @@ void HelixSolver::reset_assertions() {
     assertions_.clear();
     assertion_names_.clear();
     assertion_marks_.clear();
+    feature_scan_idx_ = 0;
+    cached_assertion_features_ = {};
+    feature_marks_.clear();
     named_assertions_.clear();
     named_assertion_marks_.clear();
     last_assumptions_.clear();

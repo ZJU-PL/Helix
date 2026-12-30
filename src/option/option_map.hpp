@@ -238,6 +238,7 @@ public:
     const std::string& opt_maxsat_engine() const noexcept { return opt_maxsat_engine_; }
     const std::string& opt_optsmt_engine() const noexcept { return opt_optsmt_engine_; }
     int64_t opt_bisect_rounds() const noexcept { return opt_bisect_rounds_; }
+    const std::string& opt_bv_box_engine() const noexcept { return opt_bv_box_engine_; }
     int64_t opt_bv_box_threads() const noexcept { return opt_bv_box_threads_; }
     int64_t opt_bv_box_chunk_bits() const noexcept { return opt_bv_box_chunk_bits_; }
     bool opt_elim_quantifiers() const noexcept { return opt_elim_quantifiers_; }
@@ -394,6 +395,7 @@ private:
     std::string opt_maxsat_engine_ = "maxres";
     std::string opt_optsmt_engine_ = "basic";
     int64_t opt_bisect_rounds_ = 64;
+    std::string opt_bv_box_engine_ = "basic";
     int64_t opt_bv_box_threads_ = 1;
     int64_t opt_bv_box_chunk_bits_ = 1;
     bool opt_elim_quantifiers_ = true;

@@ -2,6 +2,7 @@
 
 #include "convert/clausifier.hpp"
 #include "dpll/dpll_engine.hpp"
+#include "logic/formula_features.hpp"
 #include "logic/script.hpp"
 #include "model/model.hpp"
 #include "option/option_map.hpp"
@@ -301,6 +302,8 @@ private:
     bool can_use_fast_bv() const;
     bool can_use_core_preproc() const;
     bool can_use_chc() const;
+    FormulaFeatures current_formula_features(bool has_assumptions = false,
+                                             std::span<Term* const> assumptions = {}) const;
     bool assertions_contain_strings(bool has_assumptions = false,
                                     std::span<Term* const> assumptions = {}) const;
     void replay_bv_deferred_to_clausifier();
@@ -432,6 +435,9 @@ private:
     std::vector<Term*> assertions_;
     std::vector<std::string> assertion_names_;
     std::vector<size_t> assertion_marks_;
+    mutable size_t feature_scan_idx_ = 0;
+    mutable FormulaFeatures cached_assertion_features_{};
+    std::vector<std::pair<size_t, FormulaFeatures>> feature_marks_;
     std::vector<std::pair<std::string, Term*>> named_assertions_;
     std::vector<size_t> named_assertion_marks_;
     std::unordered_map<std::string, Term*> named_terms_;

@@ -1,16 +1,20 @@
 Options Reference
 =================
 
-Helix options can be configured in three ways:
+Helix options are organized into global parameters and named modules (``core``, ``arith``, ``sat``, ``proof``, ``quant``, ``ef``, ``mcsat``, ``strings``, ``opt``, ``chc``, ``sygus``, ``fo``). Parameter lookup is case-insensitive and treats ``-`` and ``_`` interchangeably. Options can be configured in three ways:
 
-1. **CLI flag**: ``-o <name>=<value>`` (leading ``:`` is added automatically; omitting ``=<value>`` sets a Boolean option to ``true``).
+1. **CLI parameter assignment (in any argument order)**:
 
    .. code-block:: bash
 
+      ./build/release/src/helix input.smt2 sat.solver=cadical core.minimize=true -st
+      ./build/release/src/helix input.smt2 opt.priority=box opt.bv_box_engine=bit_level opt.bv_box_threads=4 opt.bv_box_chunk_bits=2
       ./build/release/src/helix -o sat-solver=cadical -o core.minimize=true input.smt2
 
-   Shorthand flags also exist for common options (e.g. ``-t`` → ``:timeout``, ``-l`` → ``:reproducible-resource-limit``, ``-r`` → ``:random-seed``, ``-no-success`` → ``:print-success false``, ``--check-models``, ``--model-cores``, ``--strings-fmf``, ``--strings-sat-bmc``, ``--sygus-inst``, ``--sygus-inference``, ``--sygus-enum``, ``--check-synth-sol``, ``--produce-abducts``, ``--check-abducts``, ``--induct``, ``--fmb``, ``--fo-sup``, ``--fo-sine``).
-2. **SMT-LIB 2 command**: ``(set-option :<name> <value>)`` and ``(get-option :<name>)``.
+   Use ``helix -p`` / ``helix -pd`` to list all parameters, ``helix -pm`` to list modules, ``helix -pm:<module>`` to inspect a single module (e.g. ``helix -pm:opt`` or ``helix -pm:chc``), and ``helix -pp:<name>`` for detailed parameter help.
+
+   Shorthand flags also exist for common options (e.g. ``-T:<sec>`` / ``-t:<ms>`` / ``-t <ms>`` → ``:timeout``, ``-l`` / ``--rlimit`` → ``:reproducible-resource-limit``, ``-r`` / ``--seed`` → ``:random-seed``, ``-no-success`` → ``:print-success false``, ``-model`` / ``--produce-models``, ``--check-models``, ``--model-cores``, ``--strings-fmf``, ``--strings-sat-bmc``, ``--sygus-inst``, ``--sygus-inference``, ``--sygus-enum``, ``--check-synth-sol``, ``--produce-abducts``, ``--check-abducts``, ``--induct``, ``--fmb``, ``--fo-sup``, ``--fo-sine``).
+2. **SMT-LIB 2 command**: ``(set-option :<name> <value>)`` and ``(get-option :<name>)`` (accepts both canonical SMT-LIB 2 keys such as ``:sat-solver`` and structured ``:module.param`` names such as ``:sat.solver`` or ``:chc.max_iterations``).
 3. **C / C++ / Python APIs**: via ``Helix_set_param_value``, ``context::set_param``, ``solver::set_params``, ``hx.set_param(...)``, or ``hx.Context(...)``. Underscores are normalized to hyphens (e.g. ``produce_interpolants`` → ``:produce-interpolants``), and Z3-style aliases are accepted:
 
    * ``model`` → ``:produce-models``
@@ -431,14 +435,18 @@ Optimization (MaxSMT & OMT)
      - int
      - ``64``
      - Binary-search bisection rounds for OMT
+   * - ``:opt.bv_box_engine``
+     - enum
+     - ``"basic"``
+     - Pure ``QF_BV`` boxed optimization engine: ``basic`` (sequential ``HelixSolver``) or ``bit_level`` (one-shot CNF bit-level divide-and-conquer)
    * - ``:opt.bv_box_threads``
      - int
      - ``1``
-     - Parallel worker threads for pure ``QF_BV`` boxed bit-level optimization (``1`` = disabled/sequential default, ``0`` = auto, ``>= 2`` = parallel)
+     - Worker threads for ``:opt.bv_box_engine bit_level`` (``1`` = single-threaded, ``0`` = auto, ``>= 2`` = parallel)
    * - ``:opt.bv_box_chunk_bits``
      - int
      - ``1``
-     - SAT bit-decision steps per objective checkout in ``QF_BV`` boxed optimization (``1`` = bit-level, ``>= width`` = objective-level)
+     - SAT bit-decision steps per objective checkout for ``:opt.bv_box_engine bit_level`` (``1`` = bit-level, ``>= width`` = objective-level)
    * - ``:opt.elim_quantifiers``
      - bool
      - ``true``

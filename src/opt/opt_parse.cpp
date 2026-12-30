@@ -167,6 +167,7 @@ void apply_option_map_to_opt(OptContext& opt, const OptionMap& options) {
     p.maxsat_engine = options.opt_maxsat_engine();
     p.optsmt_engine = options.opt_optsmt_engine();
     p.bisect_rounds = static_cast<uint32_t>(options.opt_bisect_rounds());
+    p.bv_box_engine = options.opt_bv_box_engine();
     p.bv_box_threads = static_cast<uint32_t>(options.opt_bv_box_threads());
     p.bv_box_chunk_bits = static_cast<uint32_t>(options.opt_bv_box_chunk_bits());
     p.elim_quantifiers = options.opt_elim_quantifiers();

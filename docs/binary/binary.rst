@@ -10,9 +10,11 @@ Invocation
 
 .. code-block:: text
 
-   helix [OPTION]... [INPUTFILE]
+   helix [options] [param=value ...] [module.param=value ...] [file]
 
-If no ``INPUTFILE`` is given, Helix reads from ``stdin``. Use ``--`` to end option parsing before a filename that begins with ``-``.
+Options, parameter assignments, and the input filename may appear in **any order** (e.g., ``helix test.smt2 --stats`` or ``helix test.smt2 opt.priority=box opt.bv_box_engine=bit_level opt.bv_box_threads=4 -st``). If no input file is given (or ``-in`` / ``-`` is passed), Helix reads from ``stdin``. Use ``--`` to end option parsing before a filename that begins with ``-``.
+
+Input file formats are auto-detected from file extensions (``.smt2``, ``.sl``/``.sy``, ``.p``/``.tptp``/``.fof``/``.tff``, ``.dimacs``/``.cnf``, ``.wcnf``, ``.opb``, ``.lp``) unless overridden with a format flag.
 
 Supported Input Languages & Formats
 -----------------------------------
@@ -58,25 +60,43 @@ Command-Line Options
      - Effect
    * - ``-no-success``
      - Suppress ``success`` responses (sets ``:print-success false``).
-   * - ``-o <opt>=<value>``
-     - Set SMT-LIB option ``:<opt>`` to ``<value>``. Without ``=<value>``, defaults to ``true``. See :doc:`Options Reference </options>`.
-   * - ``-q``
+   * - ``param=value`` / ``module.param=value``
+     - Z3-style global or module parameter assignment (case-insensitive, ``-`` and ``_`` interchangeable; e.g., ``opt.priority=box``, ``opt.bv_box_engine=bit_level``, ``opt.bv_box_threads=4``, ``chc.engine=spacer``, ``sat.solver=cadical``). GNU-style ``--module.param=value`` is also accepted.
+   * - ``-o <opt>[=<value>]``
+     - Set SMT-LIB or module option ``<opt>`` to ``<value>`` (default ``true`` when ``=<value>`` is omitted). See :doc:`Options Reference </options>`.
+   * - ``-p`` / ``-pd``
+     - Display all global and module parameters with current values (``-p``) or full descriptions (``-pd``).
+   * - ``-pm[:<module>]`` / ``-pmmd:<module>``
+     - List available parameter modules (bare ``-pm``), display all parameters in ``<module>`` (e.g., ``-pm:opt``, ``-pm:chc``), or emit a Markdown table (``-pmmd:<module>``).
+   * - ``-pp:<name>``
+     - Display full description, type, default, current value, and aliases of a parameter or module.
+   * - ``-h`` / ``--help`` / ``-?``
+     - Print command-line usage summary to ``stdout`` and exit.
+   * - ``-in`` / ``--stdin`` / ``-``
+     - Read input explicitly from ``stdin``.
+   * - ``-file:<path>``
+     - Specify the input filename explicitly.
+   * - ``-q`` / ``--quiet``
      - Quiet mode: sets ``:verbosity`` to error-only and ``:print-success false``.
+   * - ``-nw``
+     - Disable warning messages (error-only verbosity).
    * - ``-w``
      - Warning verbosity level (``:verbosity`` = warn).
-   * - ``-v``
-     - Debug verbosity level (``:verbosity`` = debug).
+   * - ``-v[:<level>]``
+     - Bare ``-v`` sets debug verbosity; ``-v:<level>`` sets an explicit numeric level (``0``..``6``).
    * - ``-trace``
      - Trace verbosity level (``:verbosity`` = trace).
-   * - ``-t <num>``
+   * - ``-T:<sec>``
+     - Per-``check-sat`` wall-clock timeout in seconds (sets ``:timeout`` to ``sec * 1000``).
+   * - ``-t:<ms>`` / ``-t <ms>``
      - Per-``check-sat`` wall-clock timeout in milliseconds (``:timeout``).
-   * - ``-l <num>``
+   * - ``-l <num>`` / ``--rlimit=<num>``
      - Per-``check-sat`` reproducible resource limit (``:reproducible-resource-limit``).
-   * - ``-r <num>``
+   * - ``-r <num>`` / ``--seed=<num>``
      - Random seed (``:random-seed``).
    * - ``-ddfriendly``
      - Accepted for compatibility with delta-debugging harnesses.
-   * - ``--produce-models``
+   * - ``-model`` / ``--produce-models``
      - Enables ``:produce-models true``.
    * - ``--check-models``
      - Enables ``:produce-models true`` and ``:model-check-mode true`` (internal assertion verification on ``sat``).
@@ -124,10 +144,10 @@ Command-Line Options
      - Maximum concurrent forked portfolio worker processes (default: ``1``, must be ≥ 1).
    * - ``--incremental``
      - Hints incremental mode to the portfolio driver (single-process, never forks).
-   * - ``--stats`` / ``-stats``
+   * - ``-st`` / ``--stats`` / ``-stats``
      - Prints statistics and phase timings to ``stderr`` on exit. See :doc:`Statistics </statistics>`.
-   * - ``-version``
-     - Prints ``Helix 0.1.0`` to ``stderr`` and exits.
+   * - ``-version`` / ``--version``
+     - Prints version information to ``stdout`` and exits.
 
 Supported SMT-LIB 2 Commands
 ----------------------------

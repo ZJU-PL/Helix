@@ -61,7 +61,7 @@ Weighted soft constraints:
 Key Options
 -----------
 
-See :doc:`Options Reference </options>` for all 19 ``:opt.*`` options, including ``:opt.priority`` (``lex``, ``box``, ``pareto``), ``:opt.maxsat_engine``, ``:opt.optsmt_engine`` (``basic``, ``symba``), ``:opt.enable_lns``, ``:opt.enable_sls``, and ``:opt.incremental``.
+See :doc:`Options Reference </options>` for all ``:opt.*`` options, including ``:opt.priority`` (``lex``, ``box``, ``pareto``), ``:opt.maxsat_engine``, ``:opt.optsmt_engine`` (``basic``, ``symba``), ``:opt.bv_box_engine`` (``basic``, ``bit_level``), ``:opt.bv_box_threads``, ``:opt.enable_lns``, ``:opt.enable_sls``, and ``:opt.incremental``.
 
 APIs
 ----

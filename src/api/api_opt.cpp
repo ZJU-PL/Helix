@@ -1,6 +1,7 @@
 #include "api/api_context.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "opt/opt_parse.hpp"
+#include "option/option_registry.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
 
 #include <cctype>
@@ -22,8 +23,9 @@ param_descrs_ref* mk_opt_param_descrs(context* ctx) {
         {"maxsat_engine", HELIX_PK_SYMBOL, "MaxSMT engine: 'maxres' (default), 'rc2', 'linear', 'maxresw', 'pd-maxres', 'maxres-bin', or 'rc2bin'"},
         {"optsmt_engine", HELIX_PK_SYMBOL, "OMT engine: 'basic' (default) or 'symba'"},
         {"optsmt_bisect_rounds", HELIX_PK_UINT, "max bisection rounds for non-linear Real objectives (default 64)"},
-        {"bv_box_threads", HELIX_PK_UINT, "parallel worker threads for pure QF_BV boxed optimization (1 = disabled/default, 0 = auto, >=2 = parallel)"},
-        {"bv_box_chunk_bits", HELIX_PK_UINT, "bit-decision steps per checkout in QF_BV boxed optimization (default 1)"},
+        {"bv_box_engine", HELIX_PK_SYMBOL, "QF_BV boxed optimization engine: 'basic' (default) or 'bit_level'"},
+        {"bv_box_threads", HELIX_PK_UINT, "worker threads for bv_box_engine='bit_level' (1 = single-threaded, 0 = auto, >=2 = parallel)"},
+        {"bv_box_chunk_bits", HELIX_PK_UINT, "bit-decision steps per checkout for bv_box_engine='bit_level' (default 1)"},
         {"elim_quantifiers", HELIX_PK_BOOL, "eliminate LRA quantifiers on hard constraints before optimizing (default true)"},
         {"maxlex_enable", HELIX_PK_BOOL, "use lexicographic weight decomposition for super-increasing MaxSMT weights (default true)"},
         {"enable_core_rotate", HELIX_PK_BOOL, "enable core rotation / model tightening in core-guided MaxSMT (default true)"},
@@ -319,7 +321,8 @@ public:
     void set_logic(const std::string& logic) override { inner_.set_logic(logic); }
     void set_option(std::string_view opt, const OptionValue& value) override {
         inner_.set_option(opt, value);
-        set_options_.emplace_back(opt);
+        auto canon = OptionRegistry::resolve_key(opt);
+        set_options_.emplace_back(canon.empty() ? opt : canon);
     }
     const std::vector<std::string>& set_options() const noexcept { return set_options_; }
     OptionValue get_option(std::string_view opt) const override { return inner_.get_option(opt); }
@@ -443,6 +446,7 @@ void apply_selected_options_to_opt(opt::OptContext* opt_ptr,
         else if (k == ":opt.maxsat_engine") p.maxsat_engine = src.opt_maxsat_engine();
         else if (k == ":opt.optsmt_engine") p.optsmt_engine = src.opt_optsmt_engine();
         else if (k == ":opt.optsmt_bisect_rounds") p.bisect_rounds = static_cast<uint32_t>(src.opt_bisect_rounds());
+        else if (k == ":opt.bv_box_engine") p.bv_box_engine = src.opt_bv_box_engine();
         else if (k == ":opt.bv_box_threads") p.bv_box_threads = static_cast<uint32_t>(src.opt_bv_box_threads());
         else if (k == ":opt.bv_box_chunk_bits") p.bv_box_chunk_bits = static_cast<uint32_t>(src.opt_bv_box_chunk_bits());
         else if (k == ":opt.elim_quantifiers") p.elim_quantifiers = src.opt_elim_quantifiers();
@@ -778,6 +782,15 @@ void HELIX_API Helix_optimize_set_params(Helix_context c, Helix_optimize o, Heli
                 next.optsmt_engine = std::move(l);
             } else if (k == "optsmt_bisect_rounds") {
                 if (std::holds_alternative<uint32_t>(v)) next.bisect_rounds = std::get<uint32_t>(v);
+            } else if (k == "bv_box_engine") {
+                std::string l = to_lower_ascii(param_val_as_string(ctx, v));
+                if (l == "bit-level") l = "bit_level";
+                if (l != "basic" && l != "bit_level") {
+                    ctx->set_error(HELIX_INVALID_ARG,
+                                   "Invalid bv_box_engine: " + l + " (expected basic or bit_level)");
+                    return;
+                }
+                next.bv_box_engine = std::move(l);
             } else if (k == "bv_box_threads") {
                 if (std::holds_alternative<uint32_t>(v)) next.bv_box_threads = std::get<uint32_t>(v);
             } else if (k == "bv_box_chunk_bits") {

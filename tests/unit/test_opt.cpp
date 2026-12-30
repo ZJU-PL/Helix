@@ -2566,20 +2566,22 @@ static void test_bv_box_parallel() {
 
     // 1. Multi-objective pure QF_BV boxed optimization across widths (8, 16, 40 bits with wide bvmul),
     //    mixed maximize/minimize, variable aliasing (= y x), Bool switches, and constant objective.
-    //    Cross-check reference sequential OBV-BS (enable_sat=false) against 1-thread and 4-thread
-    //    bit-level (chunk=1), grouped (chunk=4), objective-level (chunk=64), and auto threads (0).
+    //    Cross-check reference sequential OBV-BS (bv_box_engine=basic, even with threads=4)
+    //    against bit_level engine on 1 thread, 4 threads bit-level (chunk=1), grouped (chunk=4),
+    //    objective-level (chunk=64), and auto threads (0).
     struct ModeCfg {
-        bool enable_sat;
+        const char* engine;
         uint32_t threads;
         uint32_t chunk_bits;
     };
     const ModeCfg modes[] = {
-        {false, 1, 1},  // Reference sequential HelixSolver OBV-BS
-        {true,  1, 1},  // Single-threaded one-shot bit-level
-        {true,  4, 1},  // Parallel bit-level divide-and-conquer
-        {true,  4, 4},  // Parallel grouped-bit chunks
-        {true,  4, 64}, // Parallel objective-level
-        {true,  0, 2},  // Auto hardware threads
+        {"basic",     1, 1},  // Reference sequential HelixSolver OBV-BS
+        {"basic",     4, 1},  // Engine decoupling: basic stays on HelixSolver even if threads=4
+        {"bit_level", 1, 1},  // Single-threaded one-shot bit-level CNF engine
+        {"bit_level", 4, 1},  // Parallel bit-level divide-and-conquer
+        {"bit_level", 4, 4},  // Parallel grouped-bit chunks
+        {"bit_level", 4, 64}, // Parallel objective-level
+        {"bit_level", 0, 2},  // Auto hardware threads
     };
 
     std::vector<BigInt> ref_opt_vals;
@@ -2588,7 +2590,7 @@ static void test_bv_box_parallel() {
         th.set_logic(Logics::value_of("QF_BV"));
         OptContext opt(th);
         opt.params().priority = "box";
-        opt.params().enable_sat = modes[mi].enable_sat;
+        opt.params().bv_box_engine = modes[mi].engine;
         opt.params().bv_box_threads = modes[mi].threads;
         opt.params().bv_box_chunk_bits = modes[mi].chunk_bits;
 
@@ -2656,6 +2658,12 @@ static void test_bv_box_parallel() {
             CHECK(ref_opt_vals[4] == BigInt(247)); // 13 * 19 = 247 <= 250
             CHECK(ref_opt_vals[5] == BigInt(42));
         }
+        // Verify engine routing orthogonality: basic builds WorkerState; bit_level bypasses it.
+        if (std::string_view(modes[mi].engine) == "basic") {
+            CHECK(opt.stats().worker_builds == 1);
+        } else {
+            CHECK(opt.stats().worker_builds == 0);
+        }
         verify_snapshot_models(opt, hard, objs, ref_opt_vals);
     }
 
@@ -2665,6 +2673,7 @@ static void test_bv_box_parallel() {
         th.set_logic(Logics::value_of("QF_BV"));
         OptContext opt(th);
         opt.params().priority = "box";
+        opt.params().bv_box_engine = "bit_level";
         opt.params().bv_box_threads = 4;
         Term* x = mk_bv_const(th, "x", 8);
         Term* y = mk_bv_const(th, "y", 8);
@@ -2679,6 +2688,7 @@ static void test_bv_box_parallel() {
         th.set_logic(Logics::value_of("QF_BV"));
         OptContext opt(th);
         opt.params().priority = "box";
+        opt.params().bv_box_engine = "bit_level";
         opt.params().bv_box_threads = 4;
         Term* a = mk_bv_const(th, "a", 8);
         Term* b = mk_bv_const(th, "b", 8);
@@ -2699,6 +2709,7 @@ static void test_bv_box_parallel() {
         th.set_logic(Logics::value_of("QF_BV"));
         OptContext opt(th);
         opt.params().priority = "box";
+        opt.params().bv_box_engine = "bit_level";
         opt.params().bv_box_threads = 4;
         opt.params().bv_box_chunk_bits = 2;
         Term* x = mk_bv_const(th, "x", 8);
@@ -2727,6 +2738,7 @@ static void test_bv_box_parallel() {
         th.set_logic(Logics::value_of("QF_BV"));
         OptContext opt(th);
         opt.params().priority = "box";
+        opt.params().bv_box_engine = "bit_level";
         opt.params().bv_box_threads = 2;
         Term* x = mk_bv_const(th, "x", 8);
         Term* y = mk_bv_const(th, "y", 8);
@@ -2746,12 +2758,13 @@ static void test_bv_box_parallel() {
         CHECK(opt.get_upper_value(2).finite.numerator() == BigInt(2));
     }
 
-    // 5. End-to-end SMT-LIB2 parsing with :opt.priority box, :opt.bv_box_threads, :opt.bv_box_chunk_bits.
+    // 5. End-to-end SMT-LIB2 parsing with :opt.priority box, :opt.bv_box_engine, :opt.bv_box_threads, :opt.bv_box_chunk_bits.
     {
         const std::string smt = R"(
 (set-logic QF_BV)
 (set-option :produce-models true)
 (set-option :opt.priority box)
+(set-option :opt.bv_box_engine bit_level)
 (set-option :opt.bv_box_threads 4)
 (set-option :opt.bv_box_chunk_bits 2)
 (declare-const a (_ BitVec 8))
@@ -2802,6 +2815,7 @@ static void test_bv_box_parallel() {
 
         OptContext opt(th);
         opt.params().priority = "box";
+        opt.params().bv_box_engine = "bit_level";
         opt.params().bv_box_threads = 4;
         for (Term* hf : asserts) opt.add_hard(hf);
         opt.add_objective(v, true);
@@ -2826,6 +2840,7 @@ static void test_bv_box_parallel() {
 
         OptContext opt(th);
         opt.params().priority = "box";
+        opt.params().bv_box_engine = "bit_level";
         opt.params().bv_box_threads = 4;
         for (Term* hf : asserts) opt.add_hard(hf);
         opt.add_objective(fx, true);

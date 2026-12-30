@@ -116,6 +116,14 @@ public:
     size_t merge_table_count() const noexcept { return bv_merge_.merge_count(); }
     uint32_t cur_level() const noexcept { return cur_level_; }
     bool has_synced_state() const noexcept { return sat_ != nullptr || !synced_assertions_.empty(); }
+    size_t synced_assertion_count() const noexcept { return synced_assertions_.size(); }
+    bool is_prefix_synced(std::span<Term* const> assertions) const noexcept {
+        if (!sat_ || synced_assertions_.empty() || synced_assertions_.size() > assertions.size()) {
+            return false;
+        }
+        return synced_assertions_.front().orig == assertions.front() &&
+               synced_assertions_.back().orig == assertions[synced_assertions_.size() - 1];
+    }
     void set_elim_bvudiv(bool v) noexcept { elim_bvudiv_ = v; }
     bool elim_bvudiv() const noexcept { return elim_bvudiv_; }
     void set_sat_profile(std::string_view p) { sat_profile_ = std::string(p); }

@@ -21,17 +21,42 @@ std::optional<LBool> HelixSolver::try_check_sat_fast_bv(
     bool bypass_quant_pre_engines,
     SygusInstSetting sygus_inst_setting,
     bool& activate_sygus_inst) {
+    const bool bv_prefix_synced =
+        bv_theory_ && bv_theory_->cur_level() == assertion_marks_.size() &&
+        bv_theory_->is_prefix_synced(assertions_);
+    bool scanned_has_quant = false;
+    bool scanned_bv_valid = false;
+
     auto all_logic_is_pure_bv = [&]() -> bool {
         const Logics& lg = theory_.logic();
         const bool is_all = (lg.name() == "ALL");
         const bool is_fp_arith = (!is_all && lg.is_floating_point() && lg.is_arithmetic());
+        std::span<Term* const> assump_span = has_assumptions ? assumptions : std::span<Term* const>{};
+        if (bv_prefix_synced) {
+            auto suffix = std::span<Term* const>(assertions_).subspan(bv_theory_->synced_assertion_count());
+            if (suffix.empty() && assump_span.empty()) {
+                scanned_has_quant = false;
+                scanned_bv_valid = true;
+                return true;
+            }
+            auto scan = fp::scan_pure_bv_fp(suffix, assump_span,
+                                            /*allow_quant=*/true, /*allow_lambda=*/true);
+            scanned_has_quant = scan.saw_quant;
+            scanned_bv_valid = true;
+            if (!scan.supported) return false;
+            if (scan.saw_quant && (options_.produce_unsat_cores() || options_.produce_unsat_assumptions())) {
+                return false;
+            }
+            return true;
+        }
         if (!is_all && !is_fp_arith) return true;
-        if (assertions_.empty() && (!has_assumptions || assumptions.empty())) {
+        if (assertions_.empty() && assump_span.empty()) {
             return is_fp_arith;
         }
-        std::span<Term* const> assump_span = has_assumptions ? assumptions : std::span<Term* const>{};
         auto scan = fp::scan_pure_bv_fp(assertions_, assump_span,
                                         /*allow_quant=*/true, /*allow_lambda=*/true);
+        scanned_has_quant = scan.saw_quant;
+        scanned_bv_valid = true;
         if (!scan.supported || !scan.saw_bv_or_fp) return false;
         if (scan.saw_quant && (options_.produce_unsat_cores() || options_.produce_unsat_assumptions())) {
             return false;
@@ -53,8 +78,11 @@ std::optional<LBool> HelixSolver::try_check_sat_fast_bv(
         const bool track_cores = options_.produce_unsat_cores();
         const bool track_assumps = options_.produce_unsat_assumptions();
         bool fell_back_to_sygus_inst = false;
-        if (theory_.logic().is_quantified() &&
-            bv::BvQuantSolver::can_handle(theory_, assertions_, assumptions)) {
+        const bool try_bv_quant =
+            theory_.logic().is_quantified() &&
+            (!scanned_bv_valid || scanned_has_quant) &&
+            bv::BvQuantSolver::can_handle(theory_, assertions_, assumptions);
+        if (try_bv_quant) {
             bv::BvResult bqr;
             {
                 auto st = stats_.scope_state(sid_.st_bv_quant);

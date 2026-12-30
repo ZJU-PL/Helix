@@ -1,5 +1,6 @@
 #include "opt/opt_context.hpp"
 #include "logic/exceptions.hpp"
+#include "logic/formula_features.hpp"
 #include "logic/pb_utils.hpp"
 #include "logic/print_term.hpp"
 #include "logic/smtlib_constants.hpp"
@@ -1139,6 +1140,7 @@ struct OptContext::WorkerState {
     bool has_maxsmt = false;
     bool elim_quantifiers = true;
     std::string logic;
+    std::string effective_logic;
     int64_t timeout_ms = 0;
     int64_t rlimit = 0;
     int64_t random_seed = 0;
@@ -1174,11 +1176,13 @@ struct OptContext::WorkerState {
           tr(src_th, solver->theory()),
           tr_back(solver->theory(), src_th) {}
 
-    bool matches_config(bool lin, bool maxsmt, const OptParams& p, size_t cur_init_size) const {
+    bool matches_config(bool lin, bool maxsmt, const OptParams& p,
+                        std::string_view eff_logic_name, size_t cur_init_size) const {
         return pure_linear_mode == lin &&
                has_maxsmt == maxsmt &&
                elim_quantifiers == p.elim_quantifiers &&
                logic == p.logic &&
+               (effective_logic == eff_logic_name || effective_logic == "ALL") &&
                timeout_ms == p.timeout_ms &&
                rlimit == p.rlimit &&
                random_seed == p.random_seed &&
@@ -1469,7 +1473,32 @@ std::vector<Term*> OptContext::get_upper_vector(unsigned idx) const {
 }
 
 OptContext::WorkerState& OptContext::ensure_worker(bool pure_linear_mode, bool has_maxsmt) {
-    if (worker_ && worker_->matches_config(pure_linear_mode, has_maxsmt, params_, init_vals_.size()) &&
+    // Derive effective worker logic via shared FormulaFeatures when no explicit logic was set.
+    Logics eff_logic = Logics::all_logic();
+    bool use_named_set_logic = false;
+    if (!params_.logic.empty() && !has_maxsmt) {
+        use_named_set_logic = true;
+        eff_logic = Logics::value_of(params_.logic);
+    } else if (!has_maxsmt && !on_model_cb_ && (!hard_.empty() || !tracked_.empty() || !objectives_.empty())) {
+        std::vector<Term*> scan_terms;
+        scan_terms.reserve(hard_.size() + tracked_.size() + objectives_.size());
+        for (Term* h : hard_) if (h) scan_terms.push_back(h);
+        for (const auto& [tf, tl] : tracked_) {
+            if (tf) scan_terms.push_back(tf);
+            if (tl) scan_terms.push_back(tl);
+        }
+        std::vector<Term*> obj_terms;
+        obj_terms.reserve(objectives_.size());
+        for (const auto& o : objectives_) {
+            if (o.kind != ObjKind::MaxSmt && o.term) obj_terms.push_back(o.term);
+        }
+        const FormulaFeatures ff = scan_formula_features(scan_terms, obj_terms);
+        eff_logic = ff.resolve_effective_logic(th_.has_logic() ? &th_.logic() : nullptr);
+    }
+    const std::string eff_logic_name = eff_logic.name();
+
+    if (worker_ &&
+        worker_->matches_config(pure_linear_mode, has_maxsmt, params_, eff_logic_name, init_vals_.size()) &&
         worker_->marks.size() == hard_marks_.size() &&
         worker_->synced_hard_count <= hard_.size() &&
         worker_->synced_tracked_count <= tracked_.size()) {
@@ -1505,10 +1534,10 @@ OptContext::WorkerState& OptContext::ensure_worker(bool pure_linear_mode, bool h
         s->set_option(":diff-logic-fast", false);
         s->set_option(":core-preproc", false);
     }
-    if (!params_.logic.empty() && !has_maxsmt) {
+    if (use_named_set_logic) {
         s->set_logic(params_.logic);
     } else {
-        s->theory().set_logic(Logics::all_logic());
+        s->theory().set_logic(eff_logic);
     }
 
     worker_ = std::make_unique<WorkerState>(th_, std::move(s));
@@ -1516,6 +1545,7 @@ OptContext::WorkerState& OptContext::ensure_worker(bool pure_linear_mode, bool h
     worker_->has_maxsmt = has_maxsmt;
     worker_->elim_quantifiers = params_.elim_quantifiers;
     worker_->logic = params_.logic;
+    worker_->effective_logic = eff_logic_name;
     worker_->timeout_ms = params_.timeout_ms;
     worker_->rlimit = params_.rlimit;
     worker_->random_seed = params_.random_seed;
@@ -1952,11 +1982,10 @@ LBool OptContext::optimize(const std::vector<Term*>& assumptions) {
         }
     }
 
-    // Parallel pure QF_BV boxed optimization fast path: engaged explicitly when
-    // `:opt.bv_box_threads != 1` (0 = auto hardware concurrency, >= 2 = worker count),
-    // avoiding WorkerState construction and duplicate bit-blasting when there are no
-    // tracked assertions, assumptions, or callbacks.
-    if (params_.bv_box_threads != 1 && params_.priority == "box" &&
+    // Bit-level pure QF_BV boxed optimization fast path: engaged explicitly when
+    // `:opt.bv_box_engine bit_level`, avoiding WorkerState construction and duplicate
+    // bit-blasting when there are no tracked assertions, assumptions, or callbacks.
+    if (params_.bv_box_engine == "bit_level" && params_.priority == "box" &&
         !on_model_cb_ && !need_assumps && params_.rlimit == 0 && !objectives_.empty()) {
         bool all_bv_opt = true;
         std::vector<BoxObjectiveSpec> bv_specs;
@@ -2484,11 +2513,11 @@ LBool OptContext::execute_box(WorkerState& ws, const std::vector<Term*>& assumpt
         }
     };
 
-    // Parallel pure QF_BV boxed optimization inside execute_box (handles tracked
+    // Bit-level pure QF_BV boxed optimization inside execute_box (handles tracked
     // assertions, per-call assumptions, and mixed BV + MaxSMT box problems when
-    // `:opt.bv_box_threads != 1`).
+    // `:opt.bv_box_engine bit_level`).
     std::vector<bool> pre_solved(n_obj, false);
-    if (params_.bv_box_threads != 1 && !on_model_cb_ && params_.rlimit == 0) {
+    if (params_.bv_box_engine == "bit_level" && !on_model_cb_ && params_.rlimit == 0) {
         std::vector<BoxObjectiveSpec> bv_specs;
         std::vector<size_t> bv_to_obj;
         for (size_t i = 0; i < n_obj; ++i) {

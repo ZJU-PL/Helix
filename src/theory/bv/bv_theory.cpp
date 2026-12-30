@@ -369,6 +369,7 @@ void BvTheory::push() {
 }
 
 void BvTheory::pop(uint32_t levels) {
+    if (sat_) sat_->release_model();
     for (uint32_t i = 0; i < levels; ++i) {
         if (cur_level_ == 0) break;
         if (sat_) {
@@ -483,10 +484,18 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
                          std::string_view backend,
                          bool track_cores,
                          bool track_assumptions) {
-    if (!can_handle(th_, assertions, assumptions)) {
+    if (is_prefix_synced(assertions)) {
+        auto suffix = assertions.subspan(synced_assertions_.size());
+        if (!suffix.empty() || !assumptions.empty()) {
+            auto scan = fp::scan_pure_bv_fp(suffix, assumptions,
+                                            /*allow_quant=*/false, /*allow_lambda=*/true);
+            if (!scan.supported) return BvResult::UNSUPPORTED;
+        }
+    } else if (!can_handle(th_, assertions, assumptions)) {
         return BvResult::UNSUPPORTED;
     }
     ensure_initialized(backend, track_cores);
+    sat_->release_model();
     unsat_core_names_.clear();
     unsat_assumptions_.clear();
     last_lrat_proof_.clear();
@@ -504,7 +513,8 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
     size_t start_idx = synced_assertions_.size();
     const size_t saved_subst_undo_sz = subst_undo_.size();
     const size_t saved_bv_merge_cnt = bv_merge_.merge_count();
-    std::unordered_set<Term*, TermPtrHash, TermPtrEq> prev_used_syms;
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> newly_declared_in_subst;
+    bool any_new_subst_def = false;
     const bool allow_global_preproc = !lrat_mode_ && !track_cores && !track_assumptions && cur_level_ == 0 &&
                                       assertion_marks.empty() && start_idx == 0;
     // On fresh single-query FP solves, run a bounded-conflict eager probe first so SAT FP chains
@@ -517,13 +527,6 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
         explicit EagerProbeGuard(bool& f) noexcept : flag(f) {}
         ~EagerProbeGuard() noexcept { flag = false; }
     } eager_probe_guard(eager_fp_probe_);
-    if (!allow_global_preproc) {
-        prev_used_syms.reserve(declared_consts_.size() + opaque_id_.size() + bv_cache_.size() + bool_cache_.size() + 1);
-        for (Term* d : declared_consts_) prev_used_syms.insert(d);
-        for (const auto& [k, _] : opaque_id_) prev_used_syms.insert(k);
-        for (const auto& [k, _] : bv_cache_) prev_used_syms.insert(k);
-        for (const auto& [k, _] : bool_cache_) prev_used_syms.insert(k);
-    }
     std::vector<Term*> new_rewritten;
     new_rewritten.reserve(assertions.size() > start_idx ? assertions.size() - start_idx : 0);
     for (size_t i = start_idx; i < assertions.size(); ++i) {
@@ -605,8 +608,11 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
                 if (!keep[ci]) continue;
                 subst_map_.emplace(cands[ci].var, cands[ci].rhs);
                 subst_undo_.push_back(cands[ci].var);
-                declared_consts_.insert(cands[ci].var);
+                if (declared_consts_.insert(cands[ci].var).second) {
+                    newly_declared_in_subst.insert(cands[ci].var);
+                }
                 is_subst_def[cands[ci].idx] = true;
+                any_new_subst_def = true;
                 this_changed = true;
             }
             if (this_changed) {
@@ -697,7 +703,11 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
     // In incremental mode, safely elide pure fresh lambda-alias definitions `(= v rhs)` (already
     // installed in `subst_map_`) when `v` had no prior uses and does not occur in any remaining
     // active assertion/assumption, so statically-eliminable `(= a (lambda ...))` works across push/pop.
-    if (!track_cores && !allow_global_preproc) {
+    if (!track_cores && !allow_global_preproc && any_new_subst_def) {
+        auto was_prev_used = [&](Term* x) noexcept -> bool {
+            if (opaque_id_.count(x) || bv_cache_.count(x) || bool_cache_.count(x)) return true;
+            return declared_consts_.count(x) && !newly_declared_in_subst.count(x);
+        };
         auto subst_has_lambda = [&](Term* t) -> bool {
             std::unordered_set<Term*, TermPtrHash, TermPtrEq> vis;
             std::vector<Term*> st{t};
@@ -733,8 +743,8 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
                 Term* b = rw->as_app()->param(1);
                 Term* var = nullptr;
                 Term* rhs = nullptr;
-                if (subst_map_.count(a) && !prev_used_syms.count(a)) { var = a; rhs = b; }
-                else if (subst_map_.count(b) && !prev_used_syms.count(b)) { var = b; rhs = a; }
+                if (subst_map_.count(a) && !was_prev_used(a)) { var = a; rhs = b; }
+                else if (subst_map_.count(b) && !was_prev_used(b)) { var = b; rhs = a; }
                 if (!var || !subst_has_lambda(rhs)) continue;
                 bool used_elsewhere = false;
                 for (size_t j = 0; j < new_rewritten.size(); ++j) {
@@ -828,12 +838,25 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
         enc_->assert_aig(lit, 0);
     }
 
-    // Encode per-call assumptions (never permanently asserted)
+    // Encode per-call assumptions (never permanently asserted).
+    // Assume encoded non-constant SAT literals directly whenever they are distinct within
+    // this call, avoiding fresh activation variables and clauses on incremental OMT/MaxSMT loops.
     std::vector<std::pair<int32_t, Term*>> call_assumps;
     call_assumps.reserve(rewritten_assumps.size());
+    std::unordered_set<int32_t> used_direct_lits;
+    if (track_assumptions && rewritten_assumps.size() > 1) {
+        used_direct_lits.reserve(rewritten_assumps.size() * 2 + 1);
+    }
     for (const auto& [orig_a, rw] : rewritten_assumps) {
         if (should_cancel()) return BvResult::UNKNOWN;
         AigLit alit = encode_bool(rw, empty);
+        if (alit != AIG_TRUE && alit != AIG_FALSE) {
+            int32_t sl = enc_->encode(alit);
+            if (!track_assumptions || rewritten_assumps.size() == 1 || used_direct_lits.insert(sl).second) {
+                call_assumps.emplace_back(sl, orig_a);
+                continue;
+            }
+        }
         int32_t aa = sat_->new_var();
         enc_->assert_aig(alit, aa);
         call_assumps.emplace_back(aa, orig_a);
