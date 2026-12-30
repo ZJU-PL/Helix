@@ -1592,7 +1592,7 @@ Term* ModelBuilder::get_class_value(CCTerm* rep) {
         for (CCAppTerm* p : rep->parents) {
             if (!p || p->num_args() != 1) continue;
             std::string_view pnm = p->func()->name();
-            if (pnm == smtlib::UBV_TO_INT || pnm == smtlib::BV2NAT) {
+            if (pnm == smtlib::UBV_TO_INT || pnm == smtlib::BV2NAT || pnm == "bv2int") {
                 Term* iv = eval_lowered_int_term(p->flat_term());
                 if (iv && iv->is_constant()) {
                     Term* v = mk_bv_const(iv->as_const()->rational().numerator(), rs->bitvec_width());
@@ -3191,7 +3191,7 @@ Term* ModelBuilder::eval_bv_app(Theory& th, ApplicationTerm* app,
         return x >= half ? (x - BigInt::pow2(bw)) : x;
     };
 
-    if ((name == smtlib::BV2NAT || name == smtlib::UBV_TO_INT) && ps.size() == 1) {
+    if ((name == smtlib::BV2NAT || name == smtlib::UBV_TO_INT || name == "bv2int") && ps.size() == 1) {
         Term* v = eval_child(ps[0]);
         if (v && v->is_constant()) return th.numeral(v->as_const()->rational().numerator(), th.int_sort());
     }
@@ -3202,7 +3202,7 @@ Term* ModelBuilder::eval_bv_app(Theory& th, ApplicationTerm* app,
             return th.numeral(to_signed(v->as_const()->rational().numerator(), pw), th.int_sort());
         }
     }
-    if ((name == smtlib::NAT2BV || name == smtlib::INT_TO_BV) && ps.size() == 1 &&
+    if ((name == smtlib::NAT2BV || name == smtlib::INT_TO_BV || name == "int2bv") && ps.size() == 1 &&
         app->sort()->real_sort()->is_bitvec_sort()) {
         Term* v = eval_child(ps[0]);
         if (v && v->is_constant()) {

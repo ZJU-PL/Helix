@@ -86,9 +86,9 @@ Helix_decl_kind classify_decl(FunctionSymbol* f) {
     if (n == smtlib::ROTATE_LEFT) return HELIX_OP_ROTATE_LEFT;
     if (n == smtlib::ROTATE_RIGHT) return HELIX_OP_ROTATE_RIGHT;
     if (n == smtlib::BVCOMP) return HELIX_OP_BCOMP;
-    if (n == smtlib::UBV_TO_INT || n == smtlib::BV2NAT) return HELIX_OP_BV2INT;
+    if (n == smtlib::UBV_TO_INT || n == smtlib::BV2NAT || n == "bv2int") return HELIX_OP_BV2INT;
     if (n == smtlib::SBV_TO_INT) return HELIX_OP_SBV2INT;
-    if (n == smtlib::INT_TO_BV || n == smtlib::NAT2BV) return HELIX_OP_INT2BV;
+    if (n == smtlib::INT_TO_BV || n == smtlib::NAT2BV || n == "int2bv") return HELIX_OP_INT2BV;
     if (n == smtlib::BVNEGO) return HELIX_OP_BNEGO;
     if (n == smtlib::BVUADDO) return HELIX_OP_BUADDO;
     if (n == smtlib::BVSADDO) return HELIX_OP_BSADDO;

@@ -934,8 +934,8 @@ Term* BvToIntUtils::lower_term(Term* t) {
     auto ps = app->parameters();
     Sort* i2[2] = {int_sort_, int_sort_};
 
-    if (fn == smtlib::BV2NAT || fn == smtlib::UBV_TO_INT) return to_uint(ps[0]);
-    if (fn == smtlib::SBV_TO_INT || fn == "bv2int") return to_sint(ps[0]);
+    if (fn == smtlib::BV2NAT || fn == smtlib::UBV_TO_INT || fn == "bv2int") return to_uint(ps[0]);
+    if (fn == smtlib::SBV_TO_INT) return to_sint(ps[0]);
     if (fn == smtlib::BVULT) return th_.term(th_.get_function(smtlib::LT, i2), to_uint(ps[0]), to_uint(ps[1]));
     if (fn == smtlib::BVULE) return th_.term(th_.get_function(smtlib::LEQ, i2), to_uint(ps[0]), to_uint(ps[1]));
     if (fn == smtlib::BVUGT) return th_.term(th_.get_function(smtlib::GT, i2), to_uint(ps[0]), to_uint(ps[1]));

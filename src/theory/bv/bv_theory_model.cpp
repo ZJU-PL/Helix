@@ -1013,7 +1013,7 @@ Term* BvTheory::eval_term_rec_uncached(Term* t, const LetEnv& env) {
                                         eval_term_rec(ps[1], env), eval_term_rec(ps[2], env));
     }
     if (name == smtlib::CONST_SYM && ps.size() == 1) return th_.term(fn, eval_term_rec(ps[0], env));
-    if ((name == smtlib::BV2NAT || name == smtlib::UBV_TO_INT) && ps.size() == 1 &&
+    if ((name == smtlib::BV2NAT || name == smtlib::UBV_TO_INT || name == "bv2int") && ps.size() == 1 &&
         ps[0]->sort()->real_sort()->is_bitvec_sort()) {
         Term* v = eval_term_rec(ps[0], env);
         if (v && v->is_constant()) return th_.numeral(v->as_const()->rational().numerator(), th_.int_sort());
@@ -1026,7 +1026,7 @@ Term* BvTheory::eval_term_rec_uncached(Term* t, const LetEnv& env) {
             return th_.numeral(to_signed_bv(v->as_const()->rational().numerator(), pw), th_.int_sort());
         }
     }
-    if ((name == smtlib::NAT2BV || name == smtlib::INT_TO_BV) && ps.size() == 1 &&
+    if ((name == smtlib::NAT2BV || name == smtlib::INT_TO_BV || name == "int2bv") && ps.size() == 1 &&
         t->sort()->real_sort()->is_bitvec_sort()) {
         Term* v = eval_term_rec(ps[0], env);
         if (v && v->is_constant()) {

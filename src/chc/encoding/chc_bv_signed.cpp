@@ -1598,7 +1598,7 @@ BvSignedProfile ChcBvSigned::analyze_profile(const ChcProblem& orig) {
                     if (ps.size() != 2 || !extract_bv_const_val(ps[1], dv)) ++pf.nonconst_div;
                 } else if (fn == smtlib::BVULE || fn == smtlib::BVULT || fn == smtlib::BVUGE ||
                            fn == smtlib::BVUGT || fn == smtlib::ZERO_EXTEND || fn == smtlib::BVLSHR ||
-                           fn == smtlib::UBV_TO_INT || fn == smtlib::BV2NAT) {
+                           fn == smtlib::UBV_TO_INT || fn == smtlib::BV2NAT || fn == "bv2int") {
                     ++pf.unsigned_ops;
                 } else if (fn == smtlib::BVUDIV || fn == smtlib::BVUREM) {
                     ++pf.unsigned_ops;

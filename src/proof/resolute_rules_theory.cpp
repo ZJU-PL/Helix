@@ -1035,7 +1035,7 @@ bool verify_bv_axiom(ResoluteRule rule, const std::vector<Term*>& lits, std::str
         return false;
     }
     if (rule == ResoluteRule::INT2SBV2INT || rule == ResoluteRule::UBV2INT2BV) {
-        if (!any_lit_has_fn({smtlib::SBV_TO_INT, smtlib::UBV_TO_INT, "int_to_bv", smtlib::BV2NAT, smtlib::NAT2BV})) {
+        if (!any_lit_has_fn({smtlib::SBV_TO_INT, smtlib::UBV_TO_INT, "bv2int", "int_to_bv", "int2bv", smtlib::BV2NAT, smtlib::NAT2BV})) {
             out_error = std::string(resolute_rule_name(rule)) + " missing BV/Int conversion term";
             return false;
         }

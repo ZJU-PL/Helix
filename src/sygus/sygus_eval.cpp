@@ -198,7 +198,7 @@ bool is_bv_op_name_eval(std::string_view name) noexcept {
            name == smtlib::BVUMULO || name == smtlib::BVSMULO ||
            name == smtlib::BVUSUBO || name == smtlib::BVSSUBO || name == smtlib::BVSDIVO ||
            name == smtlib::BV2NAT || name == smtlib::UBV_TO_INT || name == smtlib::SBV_TO_INT ||
-           name == smtlib::INT_TO_BV || name == smtlib::NAT2BV || name == "int2bv";
+           name == "bv2int" || name == smtlib::INT_TO_BV || name == smtlib::NAT2BV || name == "int2bv";
 }
 
 bool is_arith_op_name_eval(std::string_view name) noexcept {
@@ -1143,7 +1143,7 @@ ConcreteValue SygusEvaluator::eval_bv_app(ApplicationTerm* app, EvalFrame& frame
     Sort* ret_s = app->sort()->real_sort();
 
     // BV <-> Int conversions.
-    if ((name == smtlib::BV2NAT || name == smtlib::UBV_TO_INT) && ps.size() == 1) {
+    if ((name == smtlib::BV2NAT || name == smtlib::UBV_TO_INT || name == "bv2int") && ps.size() == 1) {
         ConcreteValue a = eval_rec(ps[0], frame, depth + 1);
         if (!a.is_bv()) return ConcreteValue::invalid();
         if (a.is_fast_bv() && a.bv_u64() <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {

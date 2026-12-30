@@ -1235,9 +1235,9 @@ public:
             std::string_view fn = fs->name();
             auto ps = app->parameters();
 
-            if ((fn == smtlib::BV2NAT || fn == smtlib::UBV_TO_INT) && ps.size() == 1) {
+            if ((fn == smtlib::BV2NAT || fn == smtlib::UBV_TO_INT || fn == "bv2int") && ps.size() == 1) {
                 res = encode_bv_to_uint(ps[0]);
-            } else if ((fn == smtlib::SBV_TO_INT || fn == "bv2int") && ps.size() == 1) {
+            } else if (fn == smtlib::SBV_TO_INT && ps.size() == 1) {
                 res = to_sint(encode_bv_to_uint(ps[0]), ps[0]->sort()->real_sort()->bitvec_width());
             } else if (fn == smtlib::BVULT && ps.size() == 2) {
                 res = th_.term(th_.get_function(smtlib::LT, i2), encode_bv_to_uint(ps[0]), encode_bv_to_uint(ps[1]));

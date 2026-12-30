@@ -738,7 +738,7 @@ PureBvFpScanResult scan_pure_bv_fp(std::span<Term* const> roots_a,
         return nm == smtlib::BV2NAT || nm == smtlib::UBV_TO_INT ||
                nm == smtlib::SBV_TO_INT || nm == smtlib::NAT2BV ||
                nm == smtlib::INT_TO_BV || nm == smtlib::FP_TO_REAL ||
-               nm == "int2bv" || nm == "int_to_bv";
+               nm == "bv2int" || nm == "int2bv" || nm == "int_to_bv";
     };
 
     using VisSet = std::unordered_set<const Term*>;

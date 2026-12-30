@@ -4279,6 +4279,35 @@ static void test_opt_z3_audit_regressions() {
             CHECK(rt_out.find("(error") == std::string::npos);
             CHECK(rt_out.find("(nm_x 5)") != std::string::npos);
         }
+        {
+            // (e6) Z3 aliases `bv2int` (unsigned) and `(_ int2bv w)` must lower, evaluate,
+            //      bypass linear fast-path, and pass opt.validate=true cleanly (including high-bit BV).
+            const std::string smt = R"(
+(set-option :print-success false)
+(set-option :opt.validate true)
+(declare-const b (_ BitVec 4))
+(declare-const x Int)
+(declare-const y Int)
+(assert (bvule b (_ bv14 4)))
+(assert (= x (bv2int b)))
+(assert (= y (sbv_to_int b)))
+(assert (= ((_ int2bv 4) x) b))
+(maximize x)
+(maximize y)
+(check-sat)
+(get-objectives)
+)";
+            HelixSolver hs;
+            std::ostringstream out;
+            SMTLIB2Parser p(hs, hs.options(), out);
+            CHECK(p.parse_string(smt, "<test-opt-e6-bv2int>") == 0);
+            const std::string o = out.str();
+            CHECK(o.find("(error") == std::string::npos);
+            CHECK(o.find("sat") != std::string::npos);
+            // Unsigned max of b <= 14 is 14 (0b1110), whose signed value is -2!
+            CHECK(o.find("(x 14)") != std::string::npos);
+            CHECK(o.find("(y (- 2))") != std::string::npos);
+        }
     }
 
     std::cout << "[PASS] test_opt_z3_audit_regressions\n";

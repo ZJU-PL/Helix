@@ -94,7 +94,7 @@ bool is_bv_op_name(std::string_view name) noexcept {
            name == smtlib::BVUMULO || name == smtlib::BVSMULO ||
            name == smtlib::BVUSUBO || name == smtlib::BVSSUBO || name == smtlib::BVSDIVO ||
            name == smtlib::BV2NAT || name == smtlib::UBV_TO_INT || name == smtlib::SBV_TO_INT ||
-           name == smtlib::INT_TO_BV || name == smtlib::NAT2BV || name == "int2bv";
+           name == "bv2int" || name == smtlib::INT_TO_BV || name == smtlib::NAT2BV || name == "int2bv";
 }
 
 bool is_ff_op_name(std::string_view name) noexcept {

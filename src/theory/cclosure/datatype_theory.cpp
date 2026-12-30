@@ -456,7 +456,7 @@ Clause* DataTypeTheory::check_bv_bridge() {
         if (app->num_args() != 1) continue;
         if (!app->arg(0)->sort()->real_sort()->is_bitvec_sort()) continue;
         std::string_view nm = app->func()->name();
-        if (nm == smtlib::UBV_TO_INT || nm == smtlib::BV2NAT) {
+        if (nm == smtlib::UBV_TO_INT || nm == smtlib::BV2NAT || nm == "bv2int") {
             u_apps.push_back(app);
         } else if (nm == smtlib::SBV_TO_INT) {
             s_apps.push_back(app);

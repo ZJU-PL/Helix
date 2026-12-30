@@ -155,7 +155,7 @@ bool check_linear_term_impl(const Term* root, bool allow_uf_array_dt) {
             // Pure BitVec sub-expressions (without int<->bv conversions) only act as
             // Boolean propositions relative to the linear arithmetic solver.
             if (rs->is_bitvec_sort()) {
-                if (nm == smtlib::INT_TO_BV || nm == smtlib::NAT2BV) return false;
+                if (nm == smtlib::INT_TO_BV || nm == smtlib::NAT2BV || nm == "int2bv") return false;
                 for (Term* p : app->parameters()) stk.push_back(p);
                 continue;
             }

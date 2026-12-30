@@ -1718,6 +1718,29 @@ class TestPythonOptimizeAPI(unittest.TestCase):
         self.assertEqual(o_str2.check(), helix.sat)
         self.assertEqual(o_str2.upper(helix.OptimizeObjective(o_str2, 0, True)).as_long(), 4)
 
+        # 22. Z3 aliases (bv2int b) [unsigned] and ((_ int2bv w) x) with opt.validate=True
+        for pri in ("lex", "box"):
+            c_bi = helix.Context()
+            o_bi = helix.Optimize(ctx=c_bi)
+            o_bi.set(priority=pri, validate=True)
+            o_bi.from_string(
+                "(declare-const b (_ BitVec 4))\n"
+                "(declare-const x Int) (declare-const s Int)\n"
+                "(assert (bvule b (_ bv14 4)))\n"
+                "(assert (= x (bv2int b)))\n"
+                "(assert (= s (sbv_to_int b)))\n"
+                "(assert (= ((_ int2bv 4) x) b))\n"
+                "(maximize x)\n"
+                "(maximize s)\n"
+            )
+            self.assertEqual(o_bi.check(), helix.sat, msg=pri)
+            self.assertEqual(o_bi.upper(helix.OptimizeObjective(o_bi, 0, True)).as_long(), 14, msg=pri)
+            self.assertEqual(
+                o_bi.upper(helix.OptimizeObjective(o_bi, 1, True)).as_long(),
+                -2 if pri == "lex" else 7,
+                msg=pri,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
