@@ -374,7 +374,9 @@ OptContext::WorkerState& OptContext::ensure_worker(bool pure_linear_mode,
     s->set_option(":mcsat-na-bound-max", params_.mcsat_na_bound_max);
     s->set_option(":mcsat-l2o", params_.mcsat_l2o);
     s->set_option(":mcsat-partial-restart", params_.mcsat_partial_restart);
-    s->set_option(smtlib::CORE_MINIMIZE, params_.core_minimize);
+    // Keep internal worker core minimization off during MaxSMT/OMT iterations;
+    // capture_worker_unsat_core() enables it solely for user-facing UNSAT cores.
+    s->set_option(smtlib::CORE_MINIMIZE, false);
     if (pure_linear_mode) {
         s->set_option(":diff-logic-fast", false);
         s->set_option(":core-preproc", false);
@@ -437,12 +439,12 @@ OptModelSnapshot OptContext::translate_model_from(
     out.model_string = wmodel_str;
     out.const_interps.reserve(wconsts.size());
     for (const auto& [fn, val] : wconsts) {
-        if (!fn || fn->is_intern() || fn->name().rfind("@opt_", 0) == 0) continue;
+        if (is_opt_internal_aux(fn) || !th_.lookup_declared_fun(fn->name())) continue;
         out.const_interps.emplace_back(tr.translate_fun(fn), tr.translate_term(val));
     }
     out.func_interps.reserve(wfis.size());
     for (const auto& rf : wfis) {
-        if (!rf.fun || rf.fun->is_intern() || rf.fun->name().rfind("@opt_", 0) == 0) continue;
+        if (is_opt_internal_aux(rf.fun) || !th_.lookup_declared_fun(rf.fun->name())) continue;
         ModelBuilder::FuncInterpData nf;
         nf.fun = tr.translate_fun(rf.fun);
         nf.else_val = tr.translate_term(rf.else_val);
@@ -585,6 +587,16 @@ void OptContext::capture_worker_unsat_core(WorkerState& ws,
                                            bool had_assumps) {
     unsat_core_.clear();
     if (!had_assumps && tracked_.empty()) return;
+    struct ScopedCoreMin {
+        HelixSolver& s;
+        bool active = false;
+        ScopedCoreMin(HelixSolver& solver, bool en) : s(solver), active(en) {
+            if (active) s.set_option(smtlib::CORE_MINIMIZE, true);
+        }
+        ~ScopedCoreMin() {
+            if (active) s.set_option(smtlib::CORE_MINIMIZE, false);
+        }
+    } cm_guard(*ws.solver, params_.core_minimize);
     std::vector<Term*> raw = ws.solver->get_unsat_assumptions();
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen;
     for (Term* a : raw) {

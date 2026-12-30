@@ -288,11 +288,29 @@ bool OptTranslator::sort_supported_in_dst(Sort* s) const {
     if (rs->is_bool_sort()) return true;
     if (rs->is_int_sort()) return dst_.int_sort() != nullptr;
     if (rs->is_real_sort()) return dst_.real_sort() != nullptr;
-    if (rs->is_bitvec_sort() || rs->is_fp_sort() || rs->is_rm_sort() ||
-        rs->is_string_sort() || rs->is_reglan_sort() || rs->is_finite_field_sort()) {
+    const bool any_logic = !dst_.has_logic() || dst_.logic().name() == "ALL";
+    if (rs->is_bitvec_sort()) {
+        return any_logic || dst_.logic().is_bit_vector();
+    }
+    if (rs->is_fp_sort() || rs->is_rm_sort()) {
+        return any_logic || dst_.logic().is_floating_point();
+    }
+    if (rs->is_string_sort() || rs->is_reglan_sort()) {
+        return any_logic || dst_.logic().is_string();
+    }
+    if (rs->is_finite_field_sort()) {
+        return any_logic || dst_.logic().is_finite_field();
+    }
+    if (rs->is_array_sort()) {
+        if (!dst_.lookup_sort_symbol("Array")) return false;
+        if (!any_logic && !dst_.logic().is_array()) return false;
+        for (Sort* a : rs->args()) {
+            if (!sort_supported_in_dst(a)) return false;
+        }
         return true;
     }
     if (rs->symbol()->is_datatype()) {
+        if (!any_logic && !dst_.logic().is_datatype()) return false;
         for (const auto& oc : rs->symbol()->dt_constructors()) {
             for (Sort* ss : oc.selector_sorts) {
                 if (ss && !ss->real_sort()->symbol()->is_datatype() &&
@@ -310,10 +328,12 @@ bool OptTranslator::sort_supported_in_dst(Sort* s) const {
 
 bool OptTranslator::clone_declarations() {
     bool added = false;
+    const bool any_logic = !dst_.has_logic() || dst_.logic().name() == "ALL";
     for (const auto& e : src_.declared_sorts()) {
         SortSymbol* ss = e.value;
         if (ss->is_internal()) continue;
         if (ss->is_datatype()) {
+            if (!any_logic && !dst_.logic().is_datatype()) continue;
             bool ok = true;
             for (const auto& oc : ss->dt_constructors()) {
                 for (Sort* sel_s : oc.selector_sorts) {
@@ -327,6 +347,7 @@ bool OptTranslator::clone_declarations() {
             }
             if (ok && ensure_datatype(ss)) added = true;
         } else if (!dst_.lookup_sort_symbol(ss->name())) {
+            if (!any_logic && !dst_.logic().is_uf() && !dst_.logic().is_array()) continue;
             dst_.declare_sort(ss->name(), ss->num_params());
             added = true;
         }
@@ -334,6 +355,10 @@ bool OptTranslator::clone_declarations() {
     for (FunctionSymbol* f : src_.all_declared_funs_order()) {
         if (f->is_constructor() || f->is_selector() || f->is_tester()) continue;
         if (f->is_uninterpreted() || f->is_defined()) {
+            if (f->is_uninterpreted() && f->num_params() > 0 &&
+                !any_logic && !dst_.logic().is_uf()) {
+                continue;
+            }
             bool ok = sort_supported_in_dst(f->return_sort());
             for (Sort* ps : f->param_sorts()) {
                 if (!sort_supported_in_dst(ps)) { ok = false; break; }

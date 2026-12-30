@@ -751,6 +751,7 @@ LBool OptContext::execute_lex(WorkerState& ws, const std::vector<Term*>& assumpt
             ws.sync_slice(*this, tracked_.size(), hard_.size(), init_vals_.size(), /*clone_decls=*/true);
         }
         if (!need_restart) break;
+        model_.available = false;
     }
     return overall;
 }
@@ -987,6 +988,9 @@ LBool OptContext::execute_box(WorkerState& ws, const std::vector<Term*>& assumpt
                 }
                 callback_extra_hard_.clear();
                 if (i > 0) {
+                    model_.available = false;
+                    box_models_.assign(n_obj, OptModelSnapshot{});
+                    box_statuses_.assign(n_obj, LBool::UNKNOWN);
                     need_restart = true;
                     break;
                 }
@@ -1302,6 +1306,7 @@ LBool OptContext::execute_pareto(WorkerState& ws, const std::vector<Term*>& assu
             unwind_worker_pareto();
             ws.sync_slice(*this, tracked_.size(), hard_.size(), init_vals_.size(), /*clone_decls=*/true);
             if (model_violated) {
+                model_.available = false;
                 continue;
             }
         }

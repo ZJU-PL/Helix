@@ -60,6 +60,15 @@ private:
     std::vector<ScopeMark> scope_marks_;
 };
 
+inline bool is_opt_internal_aux(const FunctionSymbol* fn) noexcept {
+    if (!fn || fn->is_intern()) return true;
+    const std::string_view nm = fn->name();
+    return nm.rfind("@opt_", 0) == 0 ||
+           nm.rfind("@maxcore_", 0) == 0 ||
+           nm.rfind("@tot_", 0) == 0 ||
+           nm.rfind("@lex_unb_", 0) == 0;
+}
+
 bool logic_subsumes(const Logics& have, const Logics& need) noexcept;
 bool contains_quantifier(const Term* root);
 Term* apply_lra_qe_if_needed(Theory& th, Term* f, bool enabled);

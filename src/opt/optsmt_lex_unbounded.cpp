@@ -173,6 +173,34 @@ OptSmtResult optimize_lex_after_unbounded(HelixSolver& s,
         std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> d_vars;
         uint32_t node_budget = 2048;
 
+        auto mentions_numeric = [&](const Term* root) -> bool {
+            if (!root) return false;
+            std::unordered_set<const Term*> vis;
+            std::vector<const Term*> stk{root};
+            uint32_t exp_cnt = 0;
+            while (!stk.empty()) {
+                const Term* cur = stk.back();
+                stk.pop_back();
+                if (!cur || !vis.insert(cur).second) continue;
+                if (cur->sort() && cur->sort()->real_sort()->is_numeric_sort()) return true;
+                if (cur->is_annotated()) stk.push_back(cur->as_annot()->subterm());
+                else if (cur->is_let()) {
+                    for (Term* v : cur->as_let()->values()) stk.push_back(v);
+                    stk.push_back(cur->as_let()->subterm());
+                } else if (cur->is_application()) {
+                    const auto* app = cur->as_app();
+                    if (app->function()->is_defined() && app->function()->definition() && ++exp_cnt <= 128) {
+                        stk.push_back(app->function()->definition());
+                    }
+                    for (Term* p : app->parameters()) stk.push_back(p);
+                } else if (cur->is_match()) {
+                    stk.push_back(cur->as_match()->data_term());
+                    for (const auto& c : cur->as_match()->cases()) stk.push_back(c.body);
+                }
+            }
+            return false;
+        };
+
         auto get_dvar = [&](Term* x) -> Term* {
             auto it = d_vars.find(x);
             if (it != d_vars.end()) return it->second;
@@ -298,6 +326,11 @@ OptSmtResult optimize_lex_after_unbounded(HelixSolver& s,
                 return th.term(th.get_function(smtlib::MUL, d2),
                                th.constant(Rational::one().div(denom), d_sort), hv);
             }
+            if (nm == smtlib::ITE && ps.size() == 3 && !mentions_numeric(ps[0])) {
+                Term* ht = homog(ps[1]);
+                Term* he = homog(ps[2]);
+                if (ht && he && ht == he) return ht;
+            }
             return nullptr;
         };
 
@@ -421,6 +454,11 @@ OptSmtResult optimize_lex_after_unbounded(HelixSolver& s,
             if (nm == smtlib::DISTINCT && ps.size() == 2 && ps[0]->sort()->real_sort()->is_numeric_sort()) {
                 return ray_cmp_pair(nm, ps[0], ps[1], neg);
             }
+            // Any Boolean atom containing no Int/Real subterms (e.g., pure BV/Bool/UF/DT)
+            // is invariant along arithmetic recession rays x + t*d.
+            if (!mentions_numeric(f)) {
+                return neg ? th.mk_not(f) : f;
+            }
             return nullptr;
         };
 
@@ -495,7 +533,8 @@ OptSmtResult optimize_lex_after_unbounded(HelixSolver& s,
 
         // 3. Finite (or open Real r +- epsilon) limit: achieved on rays with H(v) == 0.
         s.assert_term(th.mk_eq(hv, d_zero));
-        out = optimize_objective(s, obj, is_max, silent_cfg, false, true);
+        out = optimize_objective(s, obj, is_max, silent_cfg, false,
+                                 is_pure_linear_problem(s.get_assertions(), obj));
         return true;
     };
 
@@ -707,7 +746,7 @@ OptSmtResult optimize_lex_after_unbounded(HelixSolver& s,
                     if (is_pure_linear_problem(s.get_assertions(), max_obj)) {
                         static uint64_t hint_ctr = 0;
                         Term* hvar = th.term(th.get_or_create_fresh_aux_fun(
-                            "@lex_unb_h_" + std::to_string(hint_ctr++), {}, rs));
+                            "@opt_lex_unb_h_" + std::to_string(hint_ctr++), {}, rs));
                         s.assert_term(th.mk_eq(hvar, max_obj));
                         if (s.check_sat() == LBool::SAT && s.has_simplex_model()) {
                             if (LinVar* lv = s.linar()->find_base_var(hvar)) {

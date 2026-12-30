@@ -655,7 +655,7 @@ void Totalizer::increase_node(Node* n, size_t bound) {
     if (!n || bound <= n->emitted_bound || n->num_inputs <= 1) return;
     size_t target = std::min(bound, n->num_inputs);
     while (n->outputs.size() < target) {
-        n->outputs.push_back(mk_fresh_bool(th, "@tot_o_", aux_ctr));
+        n->outputs.push_back(mk_fresh_bool(th, "@opt_tot_o_", aux_ctr));
     }
     size_t l_max = std::min(n->left->num_inputs, target);
     size_t r_max = std::min(n->right->num_inputs, target);

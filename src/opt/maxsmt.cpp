@@ -123,6 +123,12 @@ MaxSmtResult solve_linear(HelixSolver& s,
                 }
                 persisted_extra.insert(persisted_extra.end(), newly_added.begin(), newly_added.end());
                 have_model = false;
+                res.const_model.clear();
+                res.model_string.clear();
+                res.func_interps.clear();
+                res.sort_universes.clear();
+                res.div_zero_interps.clear();
+                res.fp_partial_interps.clear();
                 continue;
             }
             if (best.is_zero()) {
@@ -210,7 +216,7 @@ MaxSmtResult solve_core_guided(HelixSolver& s,
         ScopedPop scope(s, !keep_clauses);
 
         for (const auto& sc : softs) {
-            Term* r = mk_fresh_bool(th, "@maxcore_r_", aux_ctr);
+            Term* r = mk_fresh_bool(th, "@opt_maxcore_r_", aux_ctr);
             s.assert_term(th.mk_implies(r, sc.formula));
             orig_sels.push_back(r);
             active.push_back({r, sc.weight, nullptr, 0});
@@ -229,6 +235,12 @@ MaxSmtResult solve_core_guided(HelixSolver& s,
             fire_on_model(s, cfg, res, out_extra_added, &persisted_extra);
             if (out_extra_added) {
                 have_model = false;
+                res.const_model.clear();
+                res.model_string.clear();
+                res.func_interps.clear();
+                res.sort_universes.clear();
+                res.div_zero_interps.clear();
+                res.fp_partial_interps.clear();
                 upper = total_weight;
                 lp_lower = Rational::zero();
             }

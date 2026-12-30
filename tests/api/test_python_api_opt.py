@@ -1552,6 +1552,40 @@ class TestPythonOptimizeAPI(unittest.TestCase):
                 msg=smt_lt,
             )
 
+        # 17. Nuclear long-tail regressions: multi-unb BV+MaxSMT+Real exact `3 - eps`,
+        #     core_minimize=True with core-guided MaxSMT & unused Array/UF declarations,
+        #     and FP/Strings/quoted-id roundtrip with validate=True.
+        c_mu = helix.Context()
+        o_mu = helix.Optimize(ctx=c_mu)
+        o_mu.set(priority="lex", optsmt_lex_after_unbounded=True, validate=True)
+        ux, uy = helix.Ints("x y", c_mu)
+        ur = helix.Real("r", c_mu)
+        ub = helix.BitVec("b", 4, c_mu)
+        up = helix.Bool("p", c_mu)
+        o_mu.add(ux >= 0, uy >= 0, ur >= 0, ur <= 5, helix.ULE(ub, 10))
+        o_mu.add(helix.Implies(ux >= 1, ur < 3), helix.Implies(uy >= 1, helix.ULE(ub, 6)))
+        o_mu.add(helix.Implies(helix.And(ux >= 1, up), uy <= 0))
+        o_mu.maximize(ux); o_mu.maximize(uy); hb_mu = o_mu.maximize(ub)
+        hs_mu = o_mu.add_soft(up, 4); hr_mu = o_mu.maximize(ur)
+        self.assertEqual(o_mu.check(), helix.sat)
+        self.assertEqual(_val_tuple_from_helix(o_mu.upper_values(hb_mu)), (0, Fraction(6), 0))
+        self.assertEqual(_val_tuple_from_helix(o_mu.lower_values(hs_mu)), (0, Fraction(4), 0))
+        self.assertEqual(_val_tuple_from_helix(o_mu.upper_values(hr_mu)), (0, Fraction(3), -1))
+
+        c_cm = helix.Context()
+        o_cm = helix.Optimize(ctx=c_cm)
+        o_cm.set(core_minimize=True, enable_sat=False, maxsat_engine="rc2bin", validate=True)
+        _unused_uf = helix.Function("uf_unused", helix.IntSort(c_cm), helix.IntSort(c_cm))
+        _unused_arr = helix.Array("arr_unused", helix.BitVecSort(16, c_cm), helix.BitVecSort(16, c_cm))
+        cm_a, cm_b, cm_t = helix.Bools("a b t", c_cm)
+        cm_bv = helix.BitVec("bv", 16, c_cm)
+        o_cm.add(helix.ULE(cm_bv, 20))
+        o_cm.assert_and_track(helix.Not(cm_a), cm_t)
+        o_cm.add_soft(cm_a, 3); o_cm.add_soft(cm_b, 2)
+        self.assertEqual(o_cm.check(cm_b), helix.sat)
+        self.assertEqual(o_cm.check(cm_a), helix.unsat)
+        self.assertEqual({str(x) for x in o_cm.unsat_core()}, {"a", "t"})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -183,6 +183,7 @@ MaxSmtResult solve_sat_maxsmt(Theory& th,
                     extra_hard_added = true;
                     // Old model may violate newly injected constraint; reset upper bound.
                     have_model = false;
+                    best_snap = OptModelSnapshot{};
                     upper = total_orig_weight;
                     lp_lower = Rational::zero();
                     return true;

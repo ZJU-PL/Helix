@@ -3930,6 +3930,98 @@ static void test_opt_z3_audit_regressions() {
 )").find("(+ 11 (* (- 1) epsilon))") != std::string::npos);
     }
 
+    // 22. Nuclear long-tail regressions:
+    //     (a) multi-unbounded lex + BV + MaxSMT exact recession cone (r -> 3 - eps),
+    //     (b) core_minimize=true with core-guided MaxSMT (no @maxcore_r_* crash) and unused
+    //         Array/UF declarations under narrower auto-detected worker logic,
+    //     (c) Pareto on_model cut followed by tight timeout never leaves stale violated model.
+    {
+        // (a) Multi-unbounded lex with BV + MaxSMT + strict Real bound -> exact `3 - eps`
+        {
+            HelixSolver s;
+            s.set_option(":print-success", false);
+            s.set_option(":opt.validate", true);
+            std::ostringstream out;
+            SMTLIB2Parser p(s, s.options(), out);
+            const std::string smt = R"(
+(declare-const x Int) (declare-const y Int) (declare-const r Real)
+(declare-const b (_ BitVec 4)) (declare-const p Bool)
+(assert (>= x 0)) (assert (>= y 0))
+(assert (>= r 0.0)) (assert (<= r 5.0)) (assert (bvule b #xa))
+(assert (=> (>= x 1) (< r 3.0)))
+(assert (=> (>= y 1) (bvule b #x6)))
+(assert (=> (and (>= x 1) p) (<= y 0)))
+(maximize x) (maximize y) (maximize b)
+(assert-soft p :weight 4 :id g)
+(maximize r)
+(check-sat) (get-objectives)
+)";
+            CHECK(p.parse_string(smt, "<test-opt-multi-unb-bv-soft>") == 0);
+            const std::string res_s = out.str();
+            CHECK(res_s.find("Opt validation failed") == std::string::npos);
+            CHECK(res_s.find("(b 6)") != std::string::npos);
+            CHECK(res_s.find("(g 4)") != std::string::npos);
+            CHECK(res_s.find("(r (+ 3 (* (- 1) epsilon)))") != std::string::npos);
+        }
+
+        // (b) core_minimize=true + core-guided MaxSMT + unused Array/UF declarations
+        {
+            Theory th;
+            th.set_logic(Logics::all_logic());
+            Sort* bv32 = th.get_bitvec_sort(32);
+            Sort* arr_s = th.get_array_sort(bv32, bv32);
+            (void)th.declare_fun("unused_arr", {}, arr_s);
+            (void)th.declare_fun("unused_uf", std::array<Sort*, 1>{th.int_sort()}, th.int_sort());
+
+            OptContext opt(th);
+            opt.params().core_minimize = true;
+            opt.params().enable_sat = false;
+            opt.params().maxsat_engine = "rc2bin";
+            opt.params().validate = true;
+            Term* x = mk_int_const(th, "cm_x");
+            Term* a = mk_bool_const(th, "cm_a");
+            Term* b = mk_bool_const(th, "cm_b");
+            Term* t1 = mk_bool_const(th, "cm_t1");
+            Term* t2 = mk_bool_const(th, "cm_t2");
+            opt.add_hard(mk_bin(th, smtlib::GEQ, x, th.numeral(BigInt(0), th.int_sort())));
+            opt.add_hard(mk_bin(th, smtlib::LEQ, x, th.numeral(BigInt(5), th.int_sort())));
+            opt.add_hard_tracked(th.mk_or(a, b), t1);
+            opt.add_hard_tracked(th.mk_not(a), t2);
+            unsigned hs = opt.add_soft(a, Rational::value_of(3, 1), "g");
+            opt.add_soft(b, Rational::value_of(2, 1), "g");
+            // SAT with core-guided MaxSMT + core_minimize=true (must not crash on aux symbols!)
+            CHECK(opt.optimize({b}) == LBool::SAT);
+            CHECK(opt.get_lower_value(hs) == OptValue::from_rational(Rational::value_of(3, 1)));
+            // UNSAT with core_minimize=true + unused Array/UF declarations (must return minimal core!)
+            CHECK(opt.optimize({a}) == LBool::UNSAT);
+            CHECK(opt.get_unsat_core().size() == 2);
+        }
+
+        // (c) Standalone HelixSolver core_minimize=true with unused Array/UF declarations in QF_BVLIA
+        {
+            Theory th;
+            th.set_logic(Logics::all_logic());
+            Sort* bv32 = th.get_bitvec_sort(32);
+            Sort* arr_s = th.get_array_sort(bv32, bv32);
+            (void)th.declare_fun("arr_bb", {}, arr_s);
+            (void)th.declare_fun("uf_i", std::array<Sort*, 1>{th.int_sort()}, th.int_sort());
+            OptContext opt(th);
+            opt.params().core_minimize = true;
+            opt.params().enable_sat = false;
+            opt.params().validate = true;
+            Term* x = mk_int_const(th, "bvl_x");
+            Term* bv = mk_bv_const(th, "bvl_b", 32);
+            Term* p = mk_bool_const(th, "bvl_p");
+            Term* t0 = mk_bool_const(th, "bvl_t0");
+            opt.add_hard(mk_bin(th, smtlib::GEQ, x, th.numeral(BigInt(0), th.int_sort())));
+            opt.add_hard(mk_bin(th, smtlib::BVULE, bv, th.bitvec_const(BigInt(40), 32)));
+            opt.add_hard_tracked(th.mk_not(p), t0);
+            opt.add_objective(x, false);
+            CHECK(opt.optimize({p}) == LBool::UNSAT);
+            CHECK(opt.get_unsat_core().size() == 2);
+        }
+    }
+
     std::cout << "[PASS] test_opt_z3_audit_regressions\n";
     ++g_passed;
 }

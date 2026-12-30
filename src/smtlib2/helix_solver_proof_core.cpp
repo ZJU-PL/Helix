@@ -278,9 +278,13 @@ void HelixSolver::clone_declarations_to(HelixSolver& checker, bool include_rec_f
         if (!fsym->is_uninterpreted() || fsym->is_defined() ||
             fsym->is_constructor() || fsym->is_selector() || fsym->is_tester()) continue;
         if (rec_fns.count(fsym)) continue;
-        std::vector<Sort*> ps;
-        for (Sort* s : fsym->param_sorts()) ps.push_back(clone_sort(s));
-        checker.declare_fun(fsym->name(), ps, clone_sort(fsym->return_sort()));
+        try {
+            std::vector<Sort*> ps;
+            for (Sort* s : fsym->param_sorts()) ps.push_back(clone_sort(s));
+            checker.declare_fun(fsym->name(), ps, clone_sort(fsym->return_sort()));
+        } catch (const SMTLIBException&) {
+            if (options_.strict_logic_check()) throw;
+        }
     }
     if (include_rec_fun_defs && !rec_fun_defs_.empty()) {
         std::ostringstream ss;
@@ -532,58 +536,105 @@ std::vector<Term*> HelixSolver::get_unsat_assumptions() {
             if (a && seen.insert(a).second) dedup.push_back(a);
         }
         if (!dedup.empty()) {
-            DefaultLogger silent;
-            silent.set_loglevel(LogProxy::LOGLEVEL_OFF);
-            OptionMap opts(silent, false);
-            opts.set(":produce-unsat-assumptions", true);
-            opts.set(":core.minimize", false);
-            if (options_.timeout_ms() > 0) {
-                opts.set(smtlib::TIMEOUT, options_.timeout_ms());
-            }
-            HelixSolver checker(opts);
-            clone_declarations_to(checker);
-            SMTLIB2Parser parser(checker, opts, std::cerr);
-            for (Term* a : assertions_) {
-                checker.assert_term(parser.parse_term_from_string(print_term::format_term(a, false)));
-            }
-            std::vector<std::pair<Term*, Term*>> unk;
-            unk.reserve(dedup.size());
-            std::unordered_map<Term*, Term*> parsed_to_orig;
-            for (Term* a : dedup) {
-                Term* pa = parser.parse_term_from_string(print_term::format_term(a, false));
-                unk.emplace_back(a, pa);
-                parsed_to_orig[pa] = a;
-            }
-            std::vector<std::pair<Term*, Term*>> req;
-            while (!unk.empty()) {
-                auto cand = unk.back();
-                unk.pop_back();
-                std::vector<Term*> assumps;
-                assumps.reserve(req.size() + unk.size());
-                for (const auto& [_, pa] : req) assumps.push_back(pa);
-                for (const auto& [_, pa] : unk) assumps.push_back(pa);
-                LBool r = checker.check_sat_assuming(assumps);
-                if (r == LBool::SAT) {
-                    req.push_back(cand);
-                } else if (r == LBool::UNSAT) {
-                    std::unordered_set<Term*> failed;
-                    for (Term* ft : checker.get_unsat_assumptions()) failed.insert(ft);
-                    std::vector<std::pair<Term*, Term*>> next_unk;
-                    next_unk.reserve(unk.size());
-                    for (const auto& p : unk) {
-                        if (failed.count(p.second)) next_unk.push_back(p);
-                    }
-                    unk = std::move(next_unk);
-                } else {
-                    req.push_back(cand);
-                    for (const auto& p : unk) req.push_back(p);
-                    unk.clear();
-                    break;
+            try {
+                DefaultLogger silent;
+                silent.set_loglevel(LogProxy::LOGLEVEL_OFF);
+                OptionMap opts(silent, false);
+                opts.set(":produce-unsat-assumptions", true);
+                opts.set(":core.minimize", false);
+                opts.set(":strict-logic-check", options_.strict_logic_check());
+                if (options_.timeout_ms() > 0) {
+                    opts.set(smtlib::TIMEOUT, options_.timeout_ms());
                 }
+                HelixSolver checker(opts);
+                clone_declarations_to(checker);
+                // Also declare any internal auxiliary symbols (e.g. from get_or_create_fresh_aux_fun)
+                // referenced in assertions_ or dedup so reparsing never fails on aux names.
+                {
+                    std::unordered_set<const Term*> vis;
+                    std::vector<const Term*> stk;
+                    stk.reserve(assertions_.size() + dedup.size());
+                    for (Term* a : assertions_) if (a) stk.push_back(a);
+                    for (Term* a : dedup) if (a) stk.push_back(a);
+                    std::function<Sort*(Sort*)> map_s = [&](Sort* s) -> Sort* {
+                        Sort* rs = s->real_sort();
+                        std::vector<Sort*> cargs;
+                        cargs.reserve(rs->num_args());
+                        for (Sort* a : rs->args()) cargs.push_back(map_s(a));
+                        return checker.theory().get_sort(rs->name(), rs->indices(), cargs);
+                    };
+                    while (!stk.empty()) {
+                        const Term* t = stk.back();
+                        stk.pop_back();
+                        if (!t || !vis.insert(t).second) continue;
+                        if (t->is_annotated()) stk.push_back(t->as_annot()->subterm());
+                        else if (t->is_let()) {
+                            for (Term* v : t->as_let()->values()) stk.push_back(v);
+                            stk.push_back(t->as_let()->subterm());
+                        } else if (t->is_application()) {
+                            const auto* app = t->as_app();
+                            FunctionSymbol* fn = app->function();
+                            if (fn && !fn->is_intern() && !fn->is_constructor() &&
+                                !fn->is_selector() && !fn->is_tester() && !fn->is_defined() &&
+                                !checker.theory().lookup_declared_fun(fn->name())) {
+                                std::vector<Sort*> ps;
+                                ps.reserve(fn->num_params());
+                                for (Sort* s : fn->param_sorts()) ps.push_back(map_s(s));
+                                checker.theory().declare_fun(fn->name(), ps, map_s(fn->return_sort()));
+                            }
+                            for (Term* p : app->parameters()) stk.push_back(p);
+                        } else if (t->is_match()) {
+                            stk.push_back(t->as_match()->data_term());
+                            for (const auto& c : t->as_match()->cases()) stk.push_back(c.body);
+                        }
+                    }
+                }
+                SMTLIB2Parser parser(checker, opts, std::cerr);
+                for (Term* a : assertions_) {
+                    checker.assert_term(parser.parse_term_from_string(print_term::format_term(a, false)));
+                }
+                std::vector<std::pair<Term*, Term*>> unk;
+                unk.reserve(dedup.size());
+                std::unordered_map<Term*, Term*> parsed_to_orig;
+                for (Term* a : dedup) {
+                    Term* pa = parser.parse_term_from_string(print_term::format_term(a, false));
+                    unk.emplace_back(a, pa);
+                    parsed_to_orig[pa] = a;
+                }
+                std::vector<std::pair<Term*, Term*>> req;
+                while (!unk.empty()) {
+                    auto cand = unk.back();
+                    unk.pop_back();
+                    std::vector<Term*> assumps;
+                    assumps.reserve(req.size() + unk.size());
+                    for (const auto& [_, pa] : req) assumps.push_back(pa);
+                    for (const auto& [_, pa] : unk) assumps.push_back(pa);
+                    LBool r = checker.check_sat_assuming(assumps);
+                    if (r == LBool::SAT) {
+                        req.push_back(cand);
+                    } else if (r == LBool::UNSAT) {
+                        std::unordered_set<Term*> failed;
+                        for (Term* ft : checker.get_unsat_assumptions()) failed.insert(ft);
+                        std::vector<std::pair<Term*, Term*>> next_unk;
+                        next_unk.reserve(unk.size());
+                        for (const auto& p : unk) {
+                            if (failed.count(p.second)) next_unk.push_back(p);
+                        }
+                        unk = std::move(next_unk);
+                    } else {
+                        req.push_back(cand);
+                        for (const auto& p : unk) req.push_back(p);
+                        unk.clear();
+                        break;
+                    }
+                }
+                res.clear();
+                res.reserve(req.size());
+                for (const auto& [orig, _] : req) res.push_back(orig);
+            } catch (const SMTLIBException&) {
+                // Keep the valid unminimized core if minimization re-parsing encounters
+                // an unsupported logic/declaration combination.
             }
-            res.clear();
-            res.reserve(req.size());
-            for (const auto& [orig, _] : req) res.push_back(orig);
         }
     }
     if (options_.unsat_assumptions_check_mode()) {
