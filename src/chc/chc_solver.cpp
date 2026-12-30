@@ -1,6 +1,7 @@
 #include "chc/chc_solver.hpp"
 
 #include "chc/analysis/chc_karr.hpp"
+#include "chc/chc_engine_contract.hpp"
 #include "chc/engines/bit_ic3/chc_bit_ic3.hpp"
 #include "chc/encoding/chc_bv_encoding.hpp"
 #include "chc/encoding/chc_bv_signed.hpp"
@@ -151,219 +152,6 @@ private:
     uint64_t rlimit_ = 0;
     mutable std::atomic<uint64_t> used_{0};
 };
-
-struct ProblemProfile {
-    bool is_linear = true;
-    bool has_bv = false;
-    bool has_arrays = false;
-    bool has_datatypes = false;
-    bool has_reals = false;
-    bool has_ints = false;
-    bool has_bg_funs = false;
-    bool has_uninterp_sort = false;
-    bool has_div_mod = false;
-    bool has_nonlinear_arith = false;
-    bool has_nonlinear_bv_op = false;
-    bool has_nonlinear_bv_or_let = false;
-    bool pure_bool = false;
-    bool pure_lia_lin = false;
-    bool pure_lra_lin = false;
-    bool linear_modulo_helpers = false;
-    bool large_lia_lin = false;
-    bool spacer_first = false;
-    uint32_t num_rels = 0;
-    uint32_t num_clauses = 0;
-    uint32_t max_arity = 0;
-    uint32_t total_arity = 0;
-    uint32_t total_dag_nodes = 0;
-};
-
-ProblemProfile analyze_problem_profile(const ChcProblem& prob) {
-    ProblemProfile pf;
-    pf.is_linear = prob.is_linear();
-    pf.has_bv = prob.has_bv();
-    pf.has_arrays = prob.has_arrays();
-    pf.has_datatypes = prob.has_datatypes();
-    pf.has_reals = prob.has_reals();
-    pf.has_ints = prob.has_ints();
-    pf.has_bg_funs = !prob.bg_funs.empty();
-    pf.num_rels = static_cast<uint32_t>(prob.rels.size());
-    pf.num_clauses = static_cast<uint32_t>(prob.clauses.size());
-
-    for (const RelSym& r : prob.rels) {
-        uint32_t ar = r.arity();
-        pf.max_arity = std::max(pf.max_arity, ar);
-        pf.total_arity += ar;
-        for (Sort* s : r.arg_sorts) {
-            Sort* rs = s ? s->real_sort() : nullptr;
-            if (!rs) continue;
-            if (!rs->is_bool_sort() && !rs->is_int_sort() && !rs->is_real_sort() &&
-                !rs->is_bitvec_sort() && !rs->is_array_sort() && !rs->symbol()->is_datatype()) {
-                pf.has_uninterp_sort = true;
-            }
-        }
-    }
-
-    // Scan clause terms once for div/mod and nonlinear arithmetic
-    std::unordered_set<const Term*> visited;
-    auto is_const_num = [](const Term* t) -> bool {
-        if (!t) return false;
-        if (t->is_constant()) return true;
-        if (t->is_application() && t->as_app()->function()->name() == smtlib::MINUS &&
-            t->as_app()->num_params() == 1 && t->as_app()->param(0)->is_constant()) {
-            return true;
-        }
-        return false;
-    };
-    auto scan_term = [&](const Term* root) {
-        if (!root) return;
-        std::vector<const Term*> stk{root};
-        while (!stk.empty()) {
-            const Term* cur = stk.back();
-            stk.pop_back();
-            if (!cur || !visited.insert(cur).second) continue;
-            if (pf.total_dag_nodes < 8192) ++pf.total_dag_nodes;
-            if (cur->is_let()) {
-                pf.has_nonlinear_bv_or_let = true;
-                for (Term* v : cur->as_let()->values()) stk.push_back(v);
-                stk.push_back(cur->as_let()->subterm());
-            } else if (cur->is_application()) {
-                auto* app = cur->as_app();
-                std::string_view fn = app->function()->name();
-                auto ps = app->parameters();
-                if (fn == smtlib::DIV || fn == smtlib::MOD || fn == "rem" ||
-                    fn == smtlib::ABS || fn == smtlib::TO_INT) {
-                    pf.has_div_mod = true;
-                    if (ps.size() == 2 && !is_const_num(ps[1])) {
-                        pf.has_nonlinear_arith = true;
-                    }
-                } else if (fn == smtlib::MUL) {
-                    uint32_t non_const = 0;
-                    for (Term* p : ps) {
-                        if (!is_const_num(p)) ++non_const;
-                    }
-                    if (non_const >= 2) pf.has_nonlinear_arith = true;
-                } else if (fn == smtlib::DIVIDE && ps.size() == 2 && !is_const_num(ps[1])) {
-                    pf.has_nonlinear_arith = true;
-                } else if (fn == smtlib::BVMUL) {
-                    uint32_t non_const = 0;
-                    for (Term* p : ps) {
-                        if (!is_const_num(p)) ++non_const;
-                    }
-                    if (non_const >= 2) {
-                        pf.has_nonlinear_bv_op = true;
-                        pf.has_nonlinear_bv_or_let = true;
-                    }
-                } else if (fn == smtlib::BVUDIV || fn == smtlib::BVUREM ||
-                           fn == smtlib::BVSDIV || fn == smtlib::BVSREM || fn == smtlib::BVSMOD) {
-                    if (ps.size() != 2 || !is_const_num(ps[1])) {
-                        pf.has_nonlinear_bv_op = true;
-                        pf.has_nonlinear_bv_or_let = true;
-                    }
-                }
-                for (Term* p : ps) stk.push_back(p);
-            } else if (cur->is_annotated()) {
-                stk.push_back(cur->as_annot()->subterm());
-            }
-        }
-    };
-    for (const HornClause& c : prob.clauses) {
-        scan_term(c.constraint);
-        if (c.head.has_value()) {
-            for (Term* a : c.head->args) scan_term(a);
-        }
-        for (const RelApp& b : c.body) {
-            for (Term* a : b.args) scan_term(a);
-        }
-    }
-
-    const bool pure_theory_clean =
-        !pf.has_bv && !pf.has_arrays && !pf.has_datatypes &&
-        !pf.has_bg_funs && !pf.has_uninterp_sort;
-    pf.pure_bool = pure_theory_clean && !pf.has_ints && !pf.has_reals;
-    pf.pure_lia_lin = pure_theory_clean && pf.is_linear && pf.has_ints &&
-                      !pf.has_reals && !pf.has_nonlinear_arith;
-    pf.pure_lra_lin = pure_theory_clean && pf.is_linear && pf.has_reals &&
-                      !pf.has_nonlinear_arith;
-    if (pure_theory_clean && !pf.is_linear && !pf.has_nonlinear_arith &&
-        pf.num_rels > 0 && pf.num_rels <= 512) {
-        // Detect transition systems factored with acyclic non-recursive helper predicates
-        // (e.g. Lustre/Kind2-style CHCs): Tarjan SCC finds cyclic relations; if every clause
-        // has at most 1 cyclic body relation, ChcKind and ChcTpa inline the acyclic helpers
-        // into a clean LinearTS.
-        const uint32_t R = pf.num_rels;
-        std::vector<std::vector<uint32_t>> adj(R);
-        std::vector<bool> self_loop(R, false);
-        for (const HornClause& c : prob.clauses) {
-            if (!c.head.has_value()) continue;
-            uint32_t h = c.head->rel_id;
-            for (const RelApp& b : c.body) {
-                if (b.rel_id == h) self_loop[h] = true;
-                else adj[b.rel_id].push_back(h);
-            }
-        }
-        std::vector<int> idx(R, -1), low(R, 0), scc_id(R, -1);
-        std::vector<bool> on_stk(R, false);
-        std::vector<uint32_t> stk;
-        std::vector<uint32_t> scc_size;
-        int cur_idx = 0;
-        auto dfs = [&](auto&& self, uint32_t u) -> void {
-            idx[u] = low[u] = cur_idx++;
-            stk.push_back(u);
-            on_stk[u] = true;
-            for (uint32_t v : adj[u]) {
-                if (idx[v] < 0) {
-                    self(self, v);
-                    low[u] = std::min(low[u], low[v]);
-                } else if (on_stk[v]) {
-                    low[u] = std::min(low[u], idx[v]);
-                }
-            }
-            if (low[u] == idx[u]) {
-                int sid = static_cast<int>(scc_size.size());
-                uint32_t sz = 0;
-                while (true) {
-                    uint32_t w = stk.back();
-                    stk.pop_back();
-                    on_stk[w] = false;
-                    scc_id[w] = sid;
-                    ++sz;
-                    if (w == u) break;
-                }
-                scc_size.push_back(sz);
-            }
-        };
-        for (uint32_t r = 0; r < R; ++r) {
-            if (idx[r] < 0) dfs(dfs, r);
-        }
-        std::vector<bool> is_cyclic(R, false);
-        bool any_cyclic = false;
-        for (uint32_t r = 0; r < R; ++r) {
-            if (self_loop[r] || (scc_id[r] >= 0 && scc_size[static_cast<size_t>(scc_id[r])] > 1)) {
-                is_cyclic[r] = true;
-                any_cyclic = true;
-            }
-        }
-        bool all_at_most_one_cyclic = any_cyclic;
-        if (all_at_most_one_cyclic) {
-            for (const HornClause& c : prob.clauses) {
-                uint32_t cyc = 0;
-                for (const RelApp& b : c.body) {
-                    if (is_cyclic[b.rel_id]) ++cyc;
-                }
-                if (cyc > 1) {
-                    all_at_most_one_cyclic = false;
-                    break;
-                }
-            }
-        }
-        pf.linear_modulo_helpers = all_at_most_one_cyclic;
-    }
-    pf.large_lia_lin = pf.pure_lia_lin && !pf.has_div_mod &&
-                       (pf.max_arity >= 5 || pf.num_clauses >= 10 || pf.num_rels >= 4);
-    pf.spacer_first = pf.pure_bool || (pf.pure_lia_lin && !pf.has_div_mod);
-    return pf;
-}
 
 // Proportional wall-clock safety cap, active ONLY when a global timeout is set.
 // Returns 0 when unbounded so portfolio slicing is 100% deterministic (rlimit + step limits).
@@ -610,7 +398,8 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
     const CoreNonBvOptions& opts) {
     ChcSolveResult out;
     std::vector<ChcStageTrace>& trace = opts.trace_sink ? *opts.trace_sink : out.stats.stage_trace;
-    ProblemProfile profile = analyze_problem_profile(prob);
+    ChcProblemFeatures profile = analyze_problem_features(prob);
+    const bool bv_native = (params_.bv_encoding == "native");
     if (opts.prefer_cegar) {
         profile.spacer_first = false;
     }
@@ -639,10 +428,13 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
 
     auto ensure_karr_analyzed = [&]() {
         if (karr_computed || terminated() || !params_.share_hints) return;
-        if (params_.engine != "symex" && params_.engine != "kind" && params_.engine != "tpa" &&
-            params_.engine != "bit-ic3" && params_.engine != "quic3" &&
-            (prob.has_ints() || prob.has_reals()) && !prob.has_bv() &&
-            prob.rels.size() <= 256) {
+        const auto explicit_eid = parse_engine_id(params_.engine);
+        const bool engine_uses_karr_hints =
+            !explicit_eid.has_value() ||
+            engine_contract(*explicit_eid).consumes_hints != ChcHintCaps::None;
+        if (engine_uses_karr_hints && !profile.has_any_quantifiers() &&
+            (profile.has_ints || profile.has_reals) && !profile.has_bv &&
+            profile.num_rels <= 256) {
             // Only apply a proportional wall-clock safety cap when a global timeout is set;
             // otherwise Karr runs deterministically under its built-in step bound.
             const int64_t karr_cap_ms = compute_proportional_wall_cap_ms(timeout, 10);
@@ -753,12 +545,14 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
         // Keep CEGAR predicate hints separate from clean Karr/cover Spacer lemmas; live Spacer
         // sessions only accept hints proven globally 1-inductive (INF_LEVEL).
         if (params_.share_hints && !cr.discovered_preds.empty()) {
-            if (!prob.has_datatypes() && !prob.has_arrays() && !prob.has_bv()) {
+            if (can_share_hints(ChcEngineId::Cegar, ChcEngineId::Spacer, profile)) {
                 merge_term_hints(cegar_spacer_hints, cr.discovered_preds, 8u, 14u,
                                  /*allow_false=*/false, th_);
             }
-            merge_term_hints(shared_cegar_preds, cr.discovered_preds, 24u, 24u,
-                             /*allow_false=*/false, th_);
+            if (can_share_hints(ChcEngineId::Cegar, ChcEngineId::Ice, profile)) {
+                merge_term_hints(shared_cegar_preds, cr.discovered_preds, 24u, 24u,
+                                 /*allow_false=*/false, th_);
+            }
         }
         if (!cr.reason_unknown.empty()) out.reason_unknown = cr.reason_unknown;
         return false;
@@ -786,7 +580,7 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
         }
         // Only try compact CEGAR hints on Round 2, strictly filtered to globally 1-inductive lemmas.
         if (params_.share_hints && round == 2u && !cegar_spacer_hints.empty() &&
-            !prob.has_datatypes() && !prob.has_arrays()) {
+            can_share_hints(ChcEngineId::Cegar, ChcEngineId::Spacer, profile)) {
             std::unordered_map<uint32_t, std::vector<Term*>> compact_hints;
             merge_term_hints(compact_hints, cegar_spacer_hints, 8u, 14u,
                              /*allow_false=*/false, th_);
@@ -799,7 +593,8 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
         }
         out.stats.spacer_max_level = std::max<uint64_t>(out.stats.spacer_max_level, sr.max_level_reached);
         if (!sr.frames.empty()) {
-            if (params_.share_hints) {
+            if (params_.share_hints &&
+                can_share_hints(ChcEngineId::Spacer, ChcEngineId::Cegar, profile)) {
                 harvest_spacer_frames(sr.frames, shared_cegar_preds, th_);
             }
             out.spacer_frames = std::move(sr.frames);
@@ -828,6 +623,14 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
     auto run_kind = [&](uint32_t max_k, int64_t cap_ms, uint64_t slice_rlimit, uint32_t round) -> bool {
         if (terminated()) return false;
         const auto t_start = Clock::now();
+        if (ChcApplicability app = check_engine_contract(ChcEngineId::Kind, profile, bv_native);
+            !app.applicable) {
+            kind_inapplicable = true;
+            trace.push_back(ChcStageTrace{
+                "kind", round, cap_ms, slice_rlimit, 0, elapsed_ms_since(t_start), "inapplicable"});
+            if (out.reason_unknown.empty()) out.reason_unknown = std::move(app.reason);
+            return false;
+        }
         ScopedSliceBudget slice(timeout, cap_ms, slice_rlimit);
         if (!kind_sess) {
             KindConfig kc;
@@ -871,6 +674,14 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
                        uint64_t slice_rlimit, uint32_t round) -> bool {
         if (terminated()) return false;
         const auto t_start = Clock::now();
+        if (ChcApplicability app = check_engine_contract(ChcEngineId::Tpa, profile, bv_native);
+            !app.applicable) {
+            tpa_inapplicable = true;
+            trace.push_back(ChcStageTrace{
+                "tpa", round, cap_ms, slice_rlimit, 0, elapsed_ms_since(t_start), "inapplicable"});
+            if (out.reason_unknown.empty()) out.reason_unknown = std::move(app.reason);
+            return false;
+        }
         ScopedSliceBudget slice(timeout, cap_ms, slice_rlimit);
         if (!tpa_sess) {
             TpaConfig tc;
@@ -958,6 +769,14 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
         if (terminated()) return false;
         const auto t_start = Clock::now();
         std::string inapp;
+        if (ChcApplicability app = check_engine_contract(ChcEngineId::Ice, profile, bv_native);
+            !app.applicable) {
+            ice_inapplicable = true;
+            trace.push_back(ChcStageTrace{
+                "ice", round, cap_ms, slice_rlimit, 0, elapsed_ms_since(t_start), "inapplicable"});
+            if (out.reason_unknown.empty()) out.reason_unknown = std::move(app.reason);
+            return false;
+        }
         if (!ChcIce::is_applicable(prob, &inapp)) {
             ice_inapplicable = true;
             trace.push_back(ChcStageTrace{
@@ -974,15 +793,22 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
             ic.precomputed_karr = (params_.share_hints && karr_computed) ? &karr_invs : nullptr;
             ic.verify_solution = params_.verify_solution;
             ic.sat_solver = params_.sat_solver;
-            ic.initial_quals = params_.share_hints ? shared_cegar_preds : seed_preds;
-            if (params_.share_hints) {
+            ic.initial_quals =
+                (params_.share_hints && can_share_hints(ChcEngineId::Cegar, ChcEngineId::Ice, profile))
+                    ? shared_cegar_preds
+                    : seed_preds;
+            if (params_.share_hints && can_share_hints(ChcEngineId::Spacer, ChcEngineId::Ice, profile)) {
                 merge_term_hints(ic.initial_quals, shared_spacer_lemmas, 24u, 32u,
                                  /*allow_false=*/false, th_);
             }
             ice_sess = std::make_unique<ChcIceSession>(prob, ic);
         } else if (params_.share_hints) {
-            ice_sess->add_qualifiers(shared_cegar_preds);
-            ice_sess->add_qualifiers(shared_spacer_lemmas);
+            if (can_share_hints(ChcEngineId::Cegar, ChcEngineId::Ice, profile)) {
+                ice_sess->add_qualifiers(shared_cegar_preds);
+            }
+            if (can_share_hints(ChcEngineId::Spacer, ChcEngineId::Ice, profile)) {
+                ice_sess->add_qualifiers(shared_spacer_lemmas);
+            }
         }
         IceResult ir = ice_sess->run(max_iters, max_samples, &slice);
         if (ir.iterations > ice_prev_iters) {
@@ -1010,7 +836,8 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
             out.stats.winning_engine = "ice";
             return true;
         }
-        if (params_.share_hints && !ir.discovered_quals.empty()) {
+        if (params_.share_hints && !ir.discovered_quals.empty() &&
+            can_share_hints(ChcEngineId::Ice, ChcEngineId::Cegar, profile)) {
             merge_term_hints(shared_cegar_preds, ir.discovered_quals, 16u, 24u,
                              /*allow_false=*/false, th_);
         }
@@ -1582,10 +1409,30 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
         return r;
     };
 
-    if (prob.has_quantifiers_in_constraints()) {
+    const ChcProblemFeatures orig_pf = analyze_problem_features(prob);
+    const bool bv_native = (params_.bv_encoding == "native");
+    const auto explicit_eid = parse_engine_id(params_.engine);
+
+    // Pure non-relational quantified background axioms (e.g. `(forall x. f(x) >= 0)`) must
+    // fall back to Core SMT rather than being treated as 0-body refutation queries.
+    if (orig_pf.has_quantified_bg_axioms) {
         res.status = LBool::UNKNOWN;
         res.reason_unknown = "quantified-constraint";
         return finish(std::move(res));
+    }
+
+    // For relational clauses with remaining uneliminated quantifiers, enforce the
+    // engine capability contract upfront for explicit single-engine modes.
+    if (orig_pf.has_rel_clause_quantifiers && explicit_eid.has_value() &&
+        !budget.is_termination_requested()) {
+        if (ChcApplicability app = check_engine_contract(*explicit_eid, orig_pf, bv_native);
+            !app.applicable) {
+            res.stats.stage_trace.push_back(ChcStageTrace{
+                std::string(engine_id_name(*explicit_eid)), 1u, 0, 0, 0, 0.0, "inapplicable"});
+            res.status = LBool::UNKNOWN;
+            res.reason_unknown = std::move(app.reason);
+            return finish(std::move(res));
+        }
     }
 
     if (!prob.has_queries()) {
@@ -1676,8 +1523,11 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
         }
     };
 
-    const bool main_pp_array_split = params_.array_split && (params_.engine != "quic3");
-    if (params_.preprocess) {
+    const bool main_pp_array_split =
+        params_.array_split &&
+        (!explicit_eid.has_value() ||
+         engine_contract(*explicit_eid).preproc_mode != ChcPreprocMode::ArrayPreserving);
+    if (params_.preprocess && can_run_preprocessor(orig_pf)) {
         const auto t_pp = Clock::now();
         PreprocConfig pcfg;
         pcfg.enable_array_split = main_pp_array_split;
@@ -1836,7 +1686,7 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
     auto ensure_quic3_preprocessed = [&]() -> bool {
         if (quic3_pp_ready) return false;
         quic3_pp_ready = true;
-        if (!params_.preprocess || !prob.has_arrays()) return false;
+        if (!params_.preprocess || !can_run_preprocessor(orig_pf) || !prob.has_arrays()) return false;
         if (!main_pp_array_split && work_prob != &prob) {
             quic3_prob = work_prob;
             quic3_bts = &pp_res.back_translators;
@@ -1992,6 +1842,89 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
         return false;
     };
 
+    // Quantified relational-clause portfolio ("auto" / "portfolio"):
+    // dispatch ONLY to engines whose ChcEngineContract supports quantified constraints
+    // (`symex` + `quic3`), skipping incompatible QF-only engines and preprocessing.
+    if (orig_pf.has_rel_clause_quantifiers && !explicit_eid.has_value()) {
+        auto run_quant_symex = [&](uint32_t depth, uint32_t max_states, int64_t cap_ms,
+                                   uint64_t slice_rlimit, uint32_t round) -> bool {
+            if (budget.is_termination_requested()) return false;
+            const auto t_start = Clock::now();
+            ScopedSliceBudget slice(eff_timeout, cap_ms, slice_rlimit);
+            SymexConfig sc;
+            sc.max_depth = depth;
+            sc.max_states = max_states;
+            sc.max_states_per_rel = (max_states == 0u) ? 0u : std::max<uint32_t>(128u, max_states / 2u);
+            sc.timeout_ms = 0;
+            sc.use_loop_acceleration = false;
+            sc.sat_solver = params_.sat_solver;
+            SymexResult sr = ChcSymex::solve(prob, sc, &slice);
+            res.stats.symex_states += sr.states_explored;
+            const bool wall_tmo = slice.is_wall_timed_out() || budget.is_termination_requested();
+            const bool rlim_out = slice.is_slice_rlimit_out();
+            if (sr.status == LBool::UNSAT && verify_orig_unsat(std::move(sr.cex), res)) {
+                res.stats.stage_trace.push_back(ChcStageTrace{
+                    "symex", round, cap_ms, slice_rlimit, slice.resource_used(), elapsed_ms_since(t_start), "unsat"});
+                res.stats.winning_engine = "symex";
+                return true;
+            }
+            if (sr.status == LBool::SAT && verify_orig_sat(std::move(sr.solution), res)) {
+                res.stats.stage_trace.push_back(ChcStageTrace{
+                    "symex", round, cap_ms, slice_rlimit, slice.resource_used(), elapsed_ms_since(t_start), "sat"});
+                res.stats.winning_engine = "symex";
+                return true;
+            }
+            res.stats.stage_trace.push_back(ChcStageTrace{
+                "symex", round, cap_ms, slice_rlimit, slice.resource_used(), elapsed_ms_since(t_start),
+                classify_stage_outcome(LBool::UNKNOWN, "", wall_tmo, rlim_out)});
+            return false;
+        };
+
+        const bool symex_ok = check_engine_contract(ChcEngineId::Symex, orig_pf, bv_native).applicable;
+        const bool quic3_ok = params_.enable_quic3 &&
+                              check_engine_contract(ChcEngineId::Quic3, orig_pf, bv_native).applicable;
+        const uint32_t eff_max_rounds = std::max<uint32_t>(1u, params_.portfolio_max_rounds);
+
+        // Round 1: quick SymEx CEX probe + Quic3 quantified PDR
+        if (symex_ok && !budget.is_termination_requested()) {
+            const uint32_t d = params_.symex_max_depth > 0 ? std::min<uint32_t>(params_.symex_max_depth, 10u) : 10u;
+            if (run_quant_symex(d, 256u, compute_proportional_wall_cap_ms(eff_timeout, 12), 40000ULL, 1u)) {
+                return finish(std::move(res));
+            }
+        }
+        if (quic3_ok && !budget.is_termination_requested()) {
+            const uint32_t q_lvls = params_.max_iterations > 0 ? params_.max_iterations : 40u;
+            if (run_quic3_on(prob, nullptr, q_lvls, 2500u,
+                             compute_proportional_wall_cap_ms(eff_timeout, 40), 150000ULL, 1u)) {
+                return finish(std::move(res));
+            }
+        }
+
+        // Escalation Rounds 2..eff_max_rounds
+        if (params_.max_iterations == 0 && eff_max_rounds > 1u && !budget.is_termination_requested()) {
+            for (uint32_t r = 2u; r <= eff_max_rounds && !budget.is_termination_requested(); ++r) {
+                const uint32_t slots = (quic3_ok ? 1u : 0u) + (symex_ok ? 1u : 0u);
+                if (slots == 0u) break;
+                const int64_t rem = remaining_ms_or_unbounded(eff_timeout);
+                const ChcRoundBudget rb = compute_escalation_round_budget(r, eff_max_rounds, rem, slots);
+                if (quic3_ok && run_quic3_on(prob, nullptr, rb.quic3_max_level, rb.quic3_max_pobs,
+                                             rb.base_slice_ms, rb.base_slice_rlimit, r)) {
+                    return finish(std::move(res));
+                }
+                if (symex_ok && !budget.is_termination_requested() &&
+                    run_quant_symex(rb.symex_max_depth, rb.symex_max_states,
+                                    rb.symex_slice_ms, rb.symex_slice_rlimit, r)) {
+                    return finish(std::move(res));
+                }
+            }
+        }
+
+        res.status = LBool::UNKNOWN;
+        if (budget.is_termination_requested()) res.reason_unknown = budget.termination_reason();
+        else res.reason_unknown = "quantified-constraint";
+        return finish(std::move(res));
+    }
+
     // Explicit engine dispatch for engines that bypass BV-to-Int / array-splitting transforms
     if (params_.engine == "bit-ic3") {
         const uint32_t ml = params_.max_iterations > 0 ? params_.max_iterations : 1000000u;
@@ -2064,6 +1997,17 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
 
         if (params_.engine == "tpa") {
             const auto t_start = Clock::now();
+            if (!budget.is_termination_requested()) {
+                ChcProblemFeatures work_pf = analyze_problem_features(*work_prob);
+                if (ChcApplicability app = check_engine_contract(ChcEngineId::Tpa, work_pf, bv_native);
+                    !app.applicable) {
+                    res.stats.stage_trace.push_back(ChcStageTrace{
+                        "tpa", 1u, 0, 0, 0, elapsed_ms_since(t_start), "inapplicable"});
+                    res.status = LBool::UNKNOWN;
+                    res.reason_unknown = std::move(app.reason);
+                    return finish(std::move(res));
+                }
+            }
             ScopedSliceBudget slice(eff_timeout, 0, 0);
             TpaConfig tc;
             tc.max_level = params_.max_iterations > 0 ? params_.max_iterations : 60u;
@@ -2104,15 +2048,15 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
         const bool bit_ic3_ok = bit_ic3_work_ok || bit_ic3_orig_ok;
         const ChcProblem& bit_ic3_prob = bit_ic3_work_ok ? *work_prob : prob;
         const bool bit_ic3_needs_bt = bit_ic3_work_ok && (work_prob != &prob);
-        ProblemProfile bv_pf = auto_or_port ? analyze_problem_profile(*work_prob) : ProblemProfile{};
+        ChcProblemFeatures bv_pf = auto_or_port ? analyze_problem_features(*work_prob) : ChcProblemFeatures{};
         BvSignedProfile bv_signed_pf = ChcBvSigned::analyze_profile(*work_prob);
         const bool wide_signed_word_first =
             bv_signed_pf.signed_dominant &&
             (bv_signed_pf.no_overflow_eligible || bv_signed_pf.max_rel_bv_bits > 64u) &&
             bv_signed_pf.max_bv_width >= 16u;
         const bool bv_kind_ok = auto_or_port && params_.enable_kind &&
-                                bv_pf.is_linear && !bv_pf.has_arrays && !bv_pf.has_datatypes &&
-                                !bv_pf.has_bg_funs && !bv_pf.has_uninterp_sort &&
+                                check_engine_contract(ChcEngineId::Kind, bv_pf, true).applicable &&
+                                bv_pf.is_linear && !bv_pf.has_bg_funs &&
                                 !bv_pf.has_nonlinear_bv_or_let && bv_pf.total_dag_nodes <= 1500;
         bool bv_kind_inapplicable = false;
         std::unique_ptr<ChcKindSession> bv_kind_sess;

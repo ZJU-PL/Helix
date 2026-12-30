@@ -10,6 +10,7 @@
 #include "chc/encoding/chc_bv_signed.hpp"
 #include "chc/engines/cegar/chc_cegar.hpp"
 #include "chc/chc_clause.hpp"
+#include "chc/chc_engine_contract.hpp"
 #include "chc/engines/spacer/chc_convex_closure.hpp"
 #include "chc/engines/spacer/chc_global_guide.hpp"
 #include "chc/engines/ice/chc_ice.hpp"

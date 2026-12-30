@@ -2220,6 +2220,7 @@ void test_quic3_lightweight_preprocessing();
 void test_chc_refutation_proof_export();
 void test_single_engine_uncapped_defaults();
 void test_horn_quantifier_lifting_and_local_qe();
+void test_engine_contract_and_quantified_constraints();
 
 } // namespace helix_chc_test
 
@@ -2282,6 +2283,7 @@ int run_chc_tests() {
     test_chc_refutation_proof_export();
     test_single_engine_uncapped_defaults();
     test_horn_quantifier_lifting_and_local_qe();
+    test_engine_contract_and_quantified_constraints();
     std::cout << "All " << g_passed << " CHC unit tests passed!\n";
     return 0;
 }

@@ -324,6 +324,19 @@ SymexResult ChcSymex::solve(const ChcProblem& prob,
             for (Term* ax : sz_axioms) w.assert_formula(ax);
         }
         LBool r = w.check_sat();
+        if (r == LBool::UNKNOWN && term_contains_quantifier(combined)) {
+            if (Term* under = try_underapprox_array_foralls_for_sat(th, combined)) {
+                ChcWorkerSolver w2(th, wmode, 200, eff_timeout, cfg.sat_solver);
+                w2.assert_formula(under);
+                if (work_prob.has_datatypes()) {
+                    std::vector<Term*> sz_axioms;
+                    Term* one_f[1] = {under};
+                    ChcVerifier::collect_dt_size_axioms(th, one_f, sz_axioms);
+                    for (Term* ax : sz_axioms) w2.assert_formula(ax);
+                }
+                if (w2.check_sat() == LBool::SAT) r = LBool::SAT;
+            }
+        }
         if (r == LBool::UNSAT) return false;
         if (r == LBool::UNKNOWN) {
             truncated = true;

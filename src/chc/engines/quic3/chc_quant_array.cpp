@@ -141,6 +141,8 @@ public:
           head_clauses_(num_rels_),
           succ_rels_(num_rels_),
           simp_constraints_(prob.clauses.size(), nullptr),
+          clause_qf_constraints_(prob.clauses.size(), nullptr),
+          clause_forall_quants_(prob.clauses.size()),
           lemmas_(num_rels_),
           lemma_idx_(num_rels_),
           samples_(num_rels_),
@@ -152,7 +154,26 @@ public:
           frame_solvers_(num_rels_),
           clause_solvers_(prob.clauses.size()) {
         for (const HornClause& c : prob_.clauses) {
-            simp_constraints_[c.id] = simplify_clause_constraint(th_, c);
+            Term* sc = simplify_clause_constraint(th_, c);
+            simp_constraints_[c.id] = sc;
+            if (sc && term_contains_quantifier(sc)) {
+                std::vector<Term*> conjs;
+                flatten_conjunction(sc, conjs);
+                std::vector<Term*> qf_parts;
+                qf_parts.reserve(conjs.size());
+                for (Term* cj : conjs) {
+                    Term* s = strip_annotations(cj);
+                    if (s && s->is_quantified() && s->as_quant()->is_forall() &&
+                        !term_contains_quantifier(s->as_quant()->subformula())) {
+                        clause_forall_quants_[c.id].push_back(s->as_quant());
+                    } else {
+                        qf_parts.push_back(cj);
+                    }
+                }
+                clause_qf_constraints_[c.id] = simplify_chc_term(th_, mk_conj(th_, qf_parts));
+            } else {
+                clause_qf_constraints_[c.id] = sc;
+            }
             if (c.is_query()) {
                 query_clauses_.push_back(c.id);
             } else {
@@ -164,7 +185,7 @@ public:
                 }
             }
         }
-        metas_ = analyze_relations(th_, prob_, simp_constraints_);
+        metas_ = analyze_relations(th_, prob_, clause_qf_constraints_);
     }
 
     QuantArrayResult run() {
@@ -186,10 +207,11 @@ public:
             return res;
         }
 
-        // Seed simple verified inductive ground scalar invariants (e.g., L > 0, E >= 0, P > 0)
-        // and verified loop-write quantified invariants (with topological forward propagation).
+        // Seed simple verified inductive ground scalar invariants (e.g., L > 0, E >= 0, P > 0),
+        // verified fact-level `forall` preconditions, and verified loop-write quantified invariants.
         seed_inductive_scalar_bounds();
         if (cfg_.use_quant_gen) {
+            seed_clause_forall_invariants();
             seed_loop_write_quant_invariants();
         }
 
@@ -384,6 +406,12 @@ private:
                    : c.constraint;
     }
 
+    Term* clause_qf_constraint(const HornClause& c) const noexcept {
+        return (c.id < clause_qf_constraints_.size() && clause_qf_constraints_[c.id])
+                   ? clause_qf_constraints_[c.id]
+                   : clause_constraint(c);
+    }
+
     TermVariable* get_canonical_skvar(Sort* s, size_t slot) const {
         Sort* rs = s->real_sort();
         auto& vec = canon_skvars_[rs];
@@ -543,7 +571,7 @@ private:
             ccs.queries = 0;
             ccs.always_unsat = false;
             ccs.checked_out = false;
-            Term* cc = clause_constraint(c);
+            Term* cc = clause_qf_constraint(c);
             if (cc && cc != th_.true_term()) {
                 if (cc == th_.false_term()) {
                     ccs.always_unsat = true;
@@ -614,9 +642,13 @@ private:
                                    ? negate_cube_to_lemma(th_, cube_lits)
                                    : nullptr;
 
-        // Collect ground index terms & active body quantifiers (array-scoped for fast E-matching).
-        Term* cc = clause_constraint(c);
+        // Collect ground index terms & active body/clause quantifiers (array-scoped for fast E-matching).
+        Term* cc = clause_qf_constraint(c);
         if (cc == th_.false_term()) return LBool::UNSAT;
+        const auto& c_foralls = clause_forall_quants_[c.id];
+        for (QuantifiedFormula* cq : c_foralls) {
+            active_quants.push_back(cq);
+        }
         IndexPool idx_pool;
         if (cc && cc != th_.true_term()) {
             collect_index_pool(cc, idx_pool);
@@ -734,6 +766,44 @@ private:
         if (st == LBool::SAT && !active_quants.empty()) {
             st = refine_quant_sat_model(*worker, active_quants, idx_pool.all, w_assumps, seen_inst);
         }
+        bool leased_under_fresh = false;
+        if (st == LBool::SAT && !c_foralls.empty()) {
+            for (QuantifiedFormula* cq : c_foralls) worker->assert_formula(cq);
+            st = w_assumps.empty() ? worker->check_sat() : worker->check_sat_assuming_worker(w_assumps);
+            if (st == LBool::UNKNOWN) {
+                if (Term* under = try_underapprox_array_foralls_for_sat(th_, clause_constraint(c))) {
+                    auto uw = std::make_unique<ChcWorkerSolver>(
+                        th_, worker_mode(), 0, timeout_, cfg_.sat_solver);
+                    uw->assert_formula(under);
+                    for (const RelApp& b : c.body) {
+                        std::vector<Term*> bg;
+                        std::vector<QuantifiedFormula*> unused_q;
+                        collect_active_lemmas(b.rel_id, body_lvl, bg, unused_q);
+                        const auto& bp = prob_.rels[b.rel_id].canonical_params;
+                        for (Term* g : bg) {
+                            Term* sg = simplify_chc_term(th_, subst_rel_params(th_, bp, b.args, g));
+                            if (sg != th_.true_term()) uw->assert_formula(sg);
+                        }
+                    }
+                    for (Term* sn : self_neg_terms) uw->assert_formula(sn);
+                    for (Term* inst : insts) uw->assert_formula(inst);
+                    for (Term* hl : head_lits) {
+                        if (hl != th_.true_term()) uw->assert_formula(hl);
+                    }
+                    for (Term* ax : size_axioms) uw->assert_formula(ax);
+                    if (uw->check_sat() == LBool::SAT) {
+                        if (use_cached) {
+                            worker->pop(1);
+                            ccs_ptr->worker.reset();
+                        }
+                        fresh_worker = std::move(uw);
+                        worker = fresh_worker.get();
+                        leased_under_fresh = true;
+                        st = LBool::SAT;
+                    }
+                }
+            }
+        }
 
         if (st == LBool::UNSAT) {
             if (!act_to_idx.empty()) {
@@ -749,7 +819,7 @@ private:
             return LBool::UNSAT;
         }
         if (st == LBool::SAT && out_sat_lease) {
-            if (use_cached) {
+            if (use_cached && !leased_under_fresh) {
                 ccs_ptr->checked_out = true;
                 out_sat_lease->worker = worker;
                 out_sat_lease->owner = ccs_ptr;
@@ -762,7 +832,7 @@ private:
             }
             return LBool::SAT;
         }
-        if (use_cached) {
+        if (use_cached && !leased_under_fresh) {
             worker->pop(1);
             if (st == LBool::UNKNOWN) ccs_ptr->worker.reset();
         }
@@ -788,7 +858,7 @@ private:
             return LBool::UNKNOWN;
         }
         auto* hq = h_inst->as_quant();
-        Term* cc = clause_constraint(c);
+        Term* cc = clause_qf_constraint(c);
         if (cc == th_.false_term()) return LBool::UNSAT;
         std::vector<Term*> sk_vars;
         std::unordered_map<TermVariable*, Term*> sk_sub;
@@ -802,6 +872,10 @@ private:
         if (neg_head == th_.false_term()) return LBool::UNSAT;
 
         std::vector<QuantifiedFormula*> active_quants;
+        const auto& c_foralls = clause_forall_quants_[c.id];
+        for (QuantifiedFormula* cq : c_foralls) {
+            active_quants.push_back(cq);
+        }
         IndexPool idx_pool;
         for (Term* sk : sk_vars) idx_pool.add_global(sk);
         if (cc && cc != th_.true_term()) {
@@ -899,6 +973,10 @@ private:
         LBool st = w_assumps.empty() ? worker->check_sat() : worker->check_sat_assuming_worker(w_assumps);
         if (st == LBool::SAT && !active_quants.empty()) {
             st = refine_quant_sat_model(*worker, active_quants, idx_pool.all, w_assumps, seen_inst);
+        }
+        if (st == LBool::SAT && !c_foralls.empty()) {
+            for (QuantifiedFormula* cq : c_foralls) worker->assert_formula(cq);
+            st = w_assumps.empty() ? worker->check_sat() : worker->check_sat_assuming_worker(w_assumps);
         }
         if (use_cached) {
             worker->pop(1);
@@ -1224,6 +1302,68 @@ private:
                 }
             }
             if (!any_added) break;
+        }
+    }
+
+    // Seed verified globally 1-inductive (INF_LEVEL) quantified invariants directly from
+    // top-level `forall` preconditions in fact clauses.
+    void seed_clause_forall_invariants() {
+        for (const HornClause& c : prob_.clauses) {
+            if (is_cancelled()) return;
+            if (!c.is_fact() || !c.head.has_value()) continue;
+            const auto& c_foralls = clause_forall_quants_[c.id];
+            if (c_foralls.empty()) continue;
+
+            const uint32_t hrel = c.head->rel_id;
+            const auto& cparams = prob_.rels[hrel].canonical_params;
+            std::unordered_map<TermVariable*, Term*> var_to_cparam;
+            std::unordered_set<TermVariable*> allowed(cparams.begin(), cparams.end());
+            for (size_t i = 0; i < c.head->args.size() && i < cparams.size(); ++i) {
+                Term* arg = strip_annotations(c.head->args[i]);
+                if (arg && arg->is_variable() && !var_to_cparam.count(arg->as_var())) {
+                    var_to_cparam[arg->as_var()] = cparams[i];
+                }
+            }
+            Term* qf_cc = clause_qf_constraint(c);
+            if (qf_cc && qf_cc != th_.true_term()) {
+                std::vector<Term*> conjs;
+                flatten_conjunction(qf_cc, conjs);
+                for (Term* cj : conjs) {
+                    Term* s = strip_annotations(cj);
+                    if (!s || !s->is_application() ||
+                        s->as_app()->function()->name() != smtlib::EQUALS ||
+                        s->as_app()->num_params() != 2) {
+                        continue;
+                    }
+                    Term* a = strip_annotations(s->as_app()->param(0));
+                    Term* b = strip_annotations(s->as_app()->param(1));
+                    if (a->is_variable() && b->is_variable()) {
+                        if (auto it = var_to_cparam.find(b->as_var());
+                            it != var_to_cparam.end() && !var_to_cparam.count(a->as_var())) {
+                            var_to_cparam[a->as_var()] = it->second;
+                        } else if (auto it2 = var_to_cparam.find(a->as_var());
+                                   it2 != var_to_cparam.end() && !var_to_cparam.count(b->as_var())) {
+                            var_to_cparam[b->as_var()] = it2->second;
+                        }
+                    }
+                }
+            }
+
+            for (QuantifiedFormula* cq : c_foralls) {
+                if (is_cancelled()) return;
+                Term* mapped = substitute_term(th_, cq, var_to_cparam);
+                if (!mapped || !mapped->is_quantified() || !mapped->as_quant()->is_forall()) continue;
+                bool pure = true;
+                for (TermVariable* fv : mapped->free_vars()) {
+                    if (!allowed.count(fv)) { pure = false; break; }
+                }
+                if (!pure) continue;
+                QuantifiedFormula* cand_q = mapped->as_quant();
+                if (lemma_idx_[hrel].count(cand_q)) continue;
+                if (verify_quant_candidate(hrel, INF_LEVEL, cand_q)) {
+                    (void)add_lemma(hrel, INF_LEVEL, cand_q, /*is_quant=*/true);
+                }
+            }
         }
     }
 
@@ -3166,6 +3306,8 @@ private:
     std::vector<std::vector<uint32_t>> succ_rels_;
     std::vector<uint32_t> query_clauses_;
     std::vector<Term*> simp_constraints_;
+    std::vector<Term*> clause_qf_constraints_;
+    std::vector<std::vector<QuantifiedFormula*>> clause_forall_quants_;
     std::vector<RelArrayMeta> metas_;
 
     std::vector<std::vector<LemmaRec>> lemmas_;

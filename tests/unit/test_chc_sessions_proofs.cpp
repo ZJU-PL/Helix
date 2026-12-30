@@ -995,4 +995,212 @@ void test_horn_quantifier_lifting_and_local_qe() {
     ++g_passed;
 }
 
+void test_engine_contract_and_quantified_constraints() {
+    std::string verr;
+
+    // 1. Static capability contract table & feature applicability invariants
+    {
+        CHECK(all_engine_contracts().size() == static_cast<size_t>(ChcEngineId::Count));
+        CHECK(parse_engine_id("spacer") == ChcEngineId::Spacer);
+        CHECK(parse_engine_id("bit-ic3") == ChcEngineId::BitIc3);
+        CHECK(parse_engine_id("bit_ic3") == ChcEngineId::BitIc3);
+        CHECK(parse_engine_id("quic3") == ChcEngineId::Quic3);
+        CHECK(!parse_engine_id("auto").has_value());
+        CHECK(engine_contract(ChcEngineId::Quic3).preproc_mode == ChcPreprocMode::ArrayPreserving);
+        CHECK(engine_contract(ChcEngineId::Quic3).outputs_quantified_invariants);
+        CHECK(engine_contract(ChcEngineId::Quic3).supports_quantified_constraints);
+        CHECK(engine_contract(ChcEngineId::Symex).supports_quantified_constraints);
+        CHECK(!engine_contract(ChcEngineId::Spacer).supports_quantified_constraints);
+        CHECK(!engine_contract(ChcEngineId::Kind).supports_quantified_constraints);
+        CHECK(!engine_contract(ChcEngineId::Tpa).supports_quantified_constraints);
+        CHECK(!engine_contract(ChcEngineId::Ice).supports_quantified_constraints);
+        CHECK(!engine_contract(ChcEngineId::BitIc3).supports_quantified_constraints);
+
+        // Pure LIA linear features
+        ChcProblemFeatures lia_pf;
+        lia_pf.has_ints = true;
+        lia_pf.is_linear = true;
+        CHECK(check_engine_contract(ChcEngineId::Spacer, lia_pf).applicable);
+        CHECK(check_engine_contract(ChcEngineId::Kind, lia_pf).applicable);
+        CHECK(check_engine_contract(ChcEngineId::Tpa, lia_pf).applicable);
+        CHECK(check_engine_contract(ChcEngineId::Ice, lia_pf).applicable);
+        CHECK(!check_engine_contract(ChcEngineId::BitIc3, lia_pf).applicable);
+        CHECK(can_share_hints(ChcEngineId::Cegar, ChcEngineId::Spacer, lia_pf));
+        CHECK(can_share_hints(ChcEngineId::Spacer, ChcEngineId::Cegar, lia_pf));
+        CHECK(can_share_hints(ChcEngineId::Cegar, ChcEngineId::Ice, lia_pf));
+        CHECK(!can_share_hints(ChcEngineId::Kind, ChcEngineId::Spacer, lia_pf));
+        CHECK(can_run_preprocessor(lia_pf));
+
+        // Pure BV features
+        ChcProblemFeatures bv_pf;
+        bv_pf.has_bv = true;
+        bv_pf.is_linear = true;
+        CHECK(check_engine_contract(ChcEngineId::BitIc3, bv_pf).applicable);
+        CHECK(check_engine_contract(ChcEngineId::Kind, bv_pf).applicable);
+        CHECK(!check_engine_contract(ChcEngineId::Tpa, bv_pf).applicable);
+        CHECK(check_engine_contract(ChcEngineId::Ice, bv_pf, /*bv_native=*/false).applicable);
+        CHECK(!check_engine_contract(ChcEngineId::Ice, bv_pf, /*bv_native=*/true).applicable);
+        CHECK(!can_share_hints(ChcEngineId::Cegar, ChcEngineId::Spacer, bv_pf));
+
+        // Array features
+        ChcProblemFeatures arr_pf;
+        arr_pf.has_ints = true;
+        arr_pf.has_arrays = true;
+        arr_pf.is_linear = true;
+        CHECK(check_engine_contract(ChcEngineId::Quic3, arr_pf).applicable);
+        CHECK(check_engine_contract(ChcEngineId::Spacer, arr_pf).applicable);
+        CHECK(!check_engine_contract(ChcEngineId::Kind, arr_pf).applicable);
+        CHECK(!check_engine_contract(ChcEngineId::Tpa, arr_pf).applicable);
+        CHECK(!check_engine_contract(ChcEngineId::Ice, arr_pf).applicable);
+        CHECK(!check_engine_contract(ChcEngineId::BitIc3, arr_pf).applicable);
+        CHECK(!can_share_hints(ChcEngineId::Cegar, ChcEngineId::Spacer, arr_pf));
+
+        // Relational-clause quantifier features
+        ChcProblemFeatures qrel_pf = arr_pf;
+        qrel_pf.has_rel_clause_quantifiers = true;
+        CHECK(check_engine_contract(ChcEngineId::Quic3, qrel_pf).applicable);
+        CHECK(check_engine_contract(ChcEngineId::Symex, qrel_pf).applicable);
+        CHECK(!check_engine_contract(ChcEngineId::Spacer, qrel_pf).applicable);
+        CHECK(!check_engine_contract(ChcEngineId::Cegar, qrel_pf).applicable);
+        CHECK(!check_engine_contract(ChcEngineId::Kind, qrel_pf).applicable);
+        CHECK(!check_engine_contract(ChcEngineId::Tpa, qrel_pf).applicable);
+        CHECK(!check_engine_contract(ChcEngineId::Ice, qrel_pf).applicable);
+        CHECK(!check_engine_contract(ChcEngineId::BitIc3, qrel_pf).applicable);
+        CHECK(!can_run_preprocessor(qrel_pf));
+        CHECK(!can_share_hints(ChcEngineId::Spacer, ChcEngineId::Cegar, qrel_pf));
+
+        // Quantified background axiom: ALL engines inapplicable
+        ChcProblemFeatures qbg_pf = lia_pf;
+        qbg_pf.has_quantified_bg_axioms = true;
+        for (const ChcEngineContract& c : all_engine_contracts()) {
+            CHECK(!check_engine_contract(c.id, qbg_pf).applicable);
+        }
+    }
+
+    // 2. SAT: Array CHC with symbolic-bound `forall` initialization precondition
+    //    solved by both explicit `quic3` and contract-routed `auto` (with ChcVerifier check!).
+    const std::string quant_sat_smt = R"(
+        (set-logic HORN)
+        (declare-fun P ((Array Int Int) Int Int) Bool)
+        (assert (forall ((a (Array Int Int)) (n Int))
+            (=> (and (>= n 0)
+                     (forall ((i Int)) (=> (and (<= 0 i) (< i n)) (= (select a i) 0))))
+                (P a 0 n))))
+        (assert (forall ((a (Array Int Int)) (k Int) (n Int))
+            (=> (and (P a k n) (< k n))
+                (P (store a k 0) (+ k 1) n))))
+        (assert (forall ((a (Array Int Int)) (k Int) (n Int) (j Int))
+            (=> (and (P a k n) (<= 0 j) (< j n) (distinct (select a j) 0)) false)))
+    )";
+    for (const char* eng : {"quic3", "auto"}) {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, quant_sat_smt, ok, err);
+        CHECK_MSG(ok, err);
+        ChcProblemFeatures pf = analyze_problem_features(prob);
+        CHECK(pf.has_rel_clause_quantifiers && !pf.has_quantified_bg_axioms &&
+              pf.rel_quantifiers_top_forall_only);
+
+        ChcSolver solver(th);
+        solver.params().engine = eng;
+        solver.params().timeout_ms = 5000;
+        ChcSolveResult r = solver.solve_problem(prob);
+        CHECK_MSG(r.status == LBool::SAT,
+                  std::string("quantified forall precondition SAT [") + eng + "] got " +
+                      std::string(lbool_to_string(r.status)) + " [" + r.reason_unknown + "]");
+        CHECK_MSG(r.stats.winning_engine == "quic3",
+                  "expected quic3 winner, got " + r.stats.winning_engine);
+        for (const auto& st : r.stats.stage_trace) {
+            CHECK_MSG(st.engine == "quic3" || st.engine == "symex",
+                      "quantified portfolio must only run contract-compatible engines, ran " + st.engine);
+        }
+        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
+    }
+
+    // 3. Explicit inapplicable guard for QF-only engines on quantified clause constraints
+    for (const char* eng : {"spacer", "cegar", "kind", "tpa", "ice", "bit-ic3"}) {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, quant_sat_smt, ok, err);
+        CHECK_MSG(ok, err);
+
+        ChcSolver solver(th);
+        solver.params().engine = eng;
+        ChcSolveResult r = solver.solve_problem(prob);
+        CHECK_MSG(r.status == LBool::UNKNOWN, std::string("QF engine ") + eng + " must be UNKNOWN");
+        CHECK_MSG(r.reason_unknown.find("quantified-constraint") != std::string::npos,
+                  std::string("QF engine ") + eng + " reason=" + r.reason_unknown);
+        CHECK(!r.stats.stage_trace.empty() && r.stats.stage_trace[0].outcome == "inapplicable");
+    }
+
+    // 4. UNSAT: Array CHC with symbolic-bound `forall` precondition + buggy store
+    //    refuted cleanly by `symex`, `quic3`, and `auto` (with verified CEX!).
+    const std::string quant_unsat_smt = R"(
+        (set-logic HORN)
+        (declare-fun P ((Array Int Int) Int Int) Bool)
+        (assert (forall ((a (Array Int Int)) (n Int))
+            (=> (and (>= n 2)
+                     (forall ((i Int)) (=> (and (<= 0 i) (< i n)) (= (select a i) 0))))
+                (P a 0 n))))
+        (assert (forall ((a (Array Int Int)) (k Int) (n Int))
+            (=> (and (P a k n) (< k n))
+                (P (store a k 1) (+ k 1) n))))
+        (assert (forall ((a (Array Int Int)) (k Int) (n Int))
+            (=> (and (P a k n) (> k 0) (= (select a 0) 1)) false)))
+    )";
+    for (const char* eng : {"symex", "quic3", "auto"}) {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, quant_unsat_smt, ok, err);
+        CHECK_MSG(ok, err);
+
+        ChcSolver solver(th);
+        solver.params().engine = eng;
+        solver.params().timeout_ms = 5000;
+        ChcSolveResult r = solver.solve_problem(prob);
+        CHECK_MSG(r.status == LBool::UNSAT,
+                  std::string("quantified forall UNSAT [") + eng + "] got " +
+                      std::string(lbool_to_string(r.status)) + " [" + r.reason_unknown + "]");
+        CHECK_MSG(ChcVerifier::verify_counterexample(prob, r.cex, verr), verr);
+    }
+
+    // 5. Quantified background axiom remains strictly rejected even for `quic3` and `symex`
+    {
+        const std::string bg_ax_smt = R"(
+            (set-logic HORN)
+            (declare-fun f (Int) Int)
+            (declare-fun P (Int) Bool)
+            (assert (forall ((x Int)) (>= (f x) 0)))
+            (assert (P 0))
+            (assert (forall ((x Int)) (=> (P x) (P (+ x (f x))))))
+            (assert (forall ((x Int)) (=> (and (P x) (< x 0)) false)))
+        )";
+        for (const char* eng : {"auto", "quic3", "symex"}) {
+            Theory th;
+            th.set_logic(Logics::all_logic());
+            bool ok = false;
+            std::string err;
+            ChcProblem prob = parse_horn_script(th, bg_ax_smt, ok, err);
+            CHECK_MSG(ok, err);
+            ChcProblemFeatures pf = analyze_problem_features(prob);
+            CHECK(pf.has_quantified_bg_axioms);
+
+            ChcSolver solver(th);
+            solver.params().engine = eng;
+            ChcSolveResult r = solver.solve_problem(prob);
+            CHECK_MSG(r.status == LBool::UNKNOWN && r.reason_unknown == "quantified-constraint",
+                      std::string("bg axiom must be rejected for ") + eng);
+        }
+    }
+
+    std::cout << "[PASS] test_engine_contract_and_quantified_constraints\n";
+    ++g_passed;
+}
+
 } // namespace helix_chc_test

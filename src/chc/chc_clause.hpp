@@ -44,6 +44,13 @@ bool term_contains_var(const Term* root, const TermVariable* var);
 bool term_contains_fun(const Term* root, const FunctionSymbol* fn);
 bool term_has_leaked_aux_symbol(const Term* root);
 
+// Sound under-approximation for SAT checking formulas containing top-level `forall` array
+// constraints: instantiates array variables `a` to constant arrays `((as const ...) val)`
+// whenever substituting `a -> const_array(val)` simplifies the `forall` body identically
+// to `true`. Guarantees `(result => formula)` while preserving original variable bindings
+// via explicit `(= a (const val))` conjuncts. Returns nullptr if no quantifier was eliminated.
+Term* try_underapprox_array_foralls_for_sat(Theory& th, Term* formula);
+
 // =========================================================================
 // Memoized Cross-Theory AST Translator
 // =========================================================================

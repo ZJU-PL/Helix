@@ -450,6 +450,140 @@ Term* substitute_terms_map(Theory& th, Term* root,
     return go(root);
 }
 
+Term* try_underapprox_array_foralls_for_sat(Theory& th, Term* formula) {
+    if (!formula || !term_contains_quantifier(formula)) return nullptr;
+    std::vector<Term*> conjs;
+    flatten_conjunction(formula, conjs);
+
+    std::unordered_map<TermVariable*, Term*> witness;
+    std::vector<TermVariable*> witness_order;
+    std::vector<bool> eliminated_conj(conjs.size(), false);
+
+    auto contains_any_bvar = [](const Term* t, const std::unordered_set<TermVariable*>& bvars) -> bool {
+        if (!t) return false;
+        for (TermVariable* fv : t->free_vars()) {
+            if (bvars.count(fv)) return true;
+        }
+        return false;
+    };
+
+    for (size_t ci = 0; ci < conjs.size(); ++ci) {
+        Term* s = strip_annotations(conjs[ci]);
+        if (!s || !s->is_quantified() || !s->as_quant()->is_forall()) continue;
+        auto* q = s->as_quant();
+        std::unordered_set<TermVariable*> bvars(q->variables().begin(), q->variables().end());
+
+        // Collect candidate `(array_var, const_val)` pairs from `(op (select arr idx) val)` atoms.
+        std::vector<std::pair<TermVariable*, Term*>> cands;
+        std::unordered_set<const Term*> vis;
+        std::vector<Term*> stk{q->subformula()};
+        while (!stk.empty()) {
+            Term* cur = strip_annotations(stk.back());
+            stk.pop_back();
+            if (!cur || !vis.insert(cur).second) continue;
+            if (!cur->is_application()) continue;
+            auto* app = cur->as_app();
+            std::string_view fn = app->function()->name();
+            auto ps = app->parameters();
+            if (ps.size() == 2 &&
+                (fn == smtlib::EQUALS || fn == smtlib::LEQ || fn == smtlib::GEQ ||
+                 fn == smtlib::LT || fn == smtlib::GT)) {
+                auto try_pair = [&](Term* sel_side, Term* val_side, bool sel_is_lhs) {
+                    sel_side = strip_annotations(sel_side);
+                    val_side = strip_annotations(val_side);
+                    if (!sel_side || !sel_side->is_application() ||
+                        sel_side->as_app()->function()->name() != smtlib::SELECT ||
+                        sel_side->as_app()->num_params() != 2) {
+                        return;
+                    }
+                    Term* arr_t = strip_annotations(sel_side->as_app()->param(0));
+                    Term* idx_t = strip_annotations(sel_side->as_app()->param(1));
+                    if (!arr_t || !arr_t->is_variable() || bvars.count(arr_t->as_var())) return;
+                    if (!arr_t->sort() || !arr_t->sort()->real_sort()->is_array_sort()) return;
+                    if (!contains_any_bvar(idx_t, bvars) || contains_any_bvar(val_side, bvars)) return;
+                    Sort* val_sort = arr_t->sort()->real_sort()->args()[1]->real_sort();
+                    if (!val_side->sort() || !val_side->sort()->real_sort()->equals_sort(val_sort)) return;
+
+                    Term* cand_val = val_side;
+                    const bool strict_lt = (fn == smtlib::LT && sel_is_lhs) || (fn == smtlib::GT && !sel_is_lhs);
+                    const bool strict_gt = (fn == smtlib::GT && sel_is_lhs) || (fn == smtlib::LT && !sel_is_lhs);
+                    if (strict_lt || strict_gt) {
+                        if (val_sort->is_int_sort()) {
+                            Sort* i2[2] = {val_sort, val_sort};
+                            Term* one = th.numeral(1, val_sort);
+                            cand_val = simplify_chc_term(
+                                th, th.term(th.get_function(strict_gt ? smtlib::PLUS : smtlib::MINUS, i2),
+                                            val_side, one));
+                        } else if (val_sort->is_real_sort()) {
+                            Sort* r2[2] = {val_sort, val_sort};
+                            Term* one = th.constant(Rational::one(), val_sort);
+                            cand_val = simplify_chc_term(
+                                th, th.term(th.get_function(strict_gt ? smtlib::PLUS : smtlib::MINUS, r2),
+                                            val_side, one));
+                        } else {
+                            return;
+                        }
+                    }
+                    cands.emplace_back(arr_t->as_var(), cand_val);
+                };
+                try_pair(ps[0], ps[1], true);
+                try_pair(ps[1], ps[0], false);
+            }
+            for (Term* p : ps) stk.push_back(p);
+        }
+
+        // First check if existing witnesses already make this `forall` identically true.
+        if (!witness.empty()) {
+            Term* sub_check = simplify_chc_term(th, substitute_term(th, q->subformula(), witness));
+            if (sub_check == th.true_term()) {
+                eliminated_conj[ci] = true;
+                continue;
+            }
+        }
+
+        // Try each candidate `(arr, cand_val)` and accept ONLY if substituting `arr -> const(cand_val)`
+        // simplifies `q->subformula()` identically to `th.true_term()`!
+        for (const auto& [arr_v, cand_val] : cands) {
+            if (witness.count(arr_v)) continue;
+            Term* carr = th.term(th.get_const_array_fun(arr_v->sort()), cand_val);
+            std::unordered_map<TermVariable*, Term*> trial = witness;
+            trial[arr_v] = carr;
+            Term* sub_check = simplify_chc_term(th, substitute_term(th, q->subformula(), trial));
+            if (sub_check == th.true_term()) {
+                witness[arr_v] = carr;
+                witness_order.push_back(arr_v);
+                eliminated_conj[ci] = true;
+                break;
+            }
+        }
+    }
+
+    if (witness.empty()) return nullptr;
+
+    // Re-check all remaining `forall` conjuncts under the combined witness map.
+    for (size_t ci = 0; ci < conjs.size(); ++ci) {
+        if (eliminated_conj[ci]) continue;
+        Term* s = strip_annotations(conjs[ci]);
+        if (s && s->is_quantified() && s->as_quant()->is_forall()) {
+            Term* sub_check = simplify_chc_term(th, substitute_term(th, s->as_quant()->subformula(), witness));
+            if (sub_check == th.true_term()) {
+                eliminated_conj[ci] = true;
+            }
+        }
+    }
+
+    std::vector<Term*> out_parts;
+    out_parts.reserve(witness_order.size() + conjs.size());
+    for (TermVariable* arr_v : witness_order) {
+        out_parts.push_back(th.mk_eq(arr_v, witness[arr_v]));
+    }
+    for (size_t ci = 0; ci < conjs.size(); ++ci) {
+        if (eliminated_conj[ci]) continue;
+        out_parts.push_back(simplify_chc_term(th, substitute_term(th, conjs[ci], witness)));
+    }
+    return simplify_chc_term(th, mk_conj(th, out_parts));
+}
+
 void collect_free_vars_ordered(const Term* root, std::vector<TermVariable*>& out) {
     if (!root) return;
     std::unordered_set<TermVariable*> seen(out.begin(), out.end());

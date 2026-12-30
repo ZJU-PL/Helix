@@ -838,6 +838,22 @@ bool ChcVerifier::verify_counterexample(const ChcProblem& prob,
         for (Term* ax : size_axioms) worker.assert_formula(ax);
 
         LBool r = worker.check_sat();
+        std::unique_ptr<ChcWorkerSolver> under_worker;
+        ChcWorkerSolver* model_worker = &worker;
+        if (r == LBool::UNKNOWN) {
+            Term* full_conj = mk_conj(th, constraints);
+            if (Term* under = try_underapprox_array_foralls_for_sat(th, full_conj)) {
+                under_worker = std::make_unique<ChcWorkerSolver>(
+                    th, pure_bv ? WorkerMode::NativeBv : WorkerMode::Standard,
+                    0, timeout, sat_solver);
+                under_worker->assert_formula(under);
+                for (Term* ax : size_axioms) under_worker->assert_formula(ax);
+                if (under_worker->check_sat() == LBool::SAT) {
+                    r = LBool::SAT;
+                    model_worker = under_worker.get();
+                }
+            }
+        }
         if (r != LBool::SAT) {
             out_error = "Counterexample semantic check failed (expected sat, got " +
                         std::string(lbool_to_string(r)) + ")";
@@ -859,7 +875,7 @@ bool ChcVerifier::verify_counterexample(const ChcProblem& prob,
                 ground_args.reserve(r_args.second.size());
                 bool all_ok = true;
                 for (size_t j = 0; j < r_args.second.size(); ++j) {
-                    Term* ev = worker.eval(r_args.second[j]);
+                    Term* ev = model_worker->eval(r_args.second[j]);
                     if (!ev || !ev->free_vars().empty() ||
                         !ev->sort()->real_sort()->equals_sort(expected_sorts[j]->real_sort())) {
                         all_ok = false;
@@ -875,7 +891,7 @@ bool ChcVerifier::verify_counterexample(const ChcProblem& prob,
                 if (nid >= populate_instances->nodes.size()) continue;
                 auto& dst = populate_instances->nodes[nid].model_subst;
                 for (const auto& [orig_v, fresh_t] : ren) {
-                    Term* ev = worker.eval(fresh_t);
+                    Term* ev = model_worker->eval(fresh_t);
                     if (ev && ev->free_vars().empty() &&
                         ev->sort()->real_sort()->equals_sort(orig_v->sort()->real_sort())) {
                         dst[orig_v] = ev;
