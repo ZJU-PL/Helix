@@ -93,6 +93,8 @@ void OptionMap::init_defaults() {
     opt_maxsat_engine_ = "maxres";
     opt_optsmt_engine_ = "basic";
     opt_bisect_rounds_ = 64;
+    opt_bv_box_threads_ = 1;
+    opt_bv_box_chunk_bits_ = 1;
     opt_elim_quantifiers_ = true;
     opt_maxlex_enable_ = true;
     opt_enable_core_rotate_ = true;
@@ -260,6 +262,8 @@ bool OptionMap::has_option(std::string_view key) const {
            key == ":opt.maxsat_engine" ||
            key == ":opt.optsmt_engine" ||
            key == ":opt.optsmt_bisect_rounds" ||
+           key == ":opt.bv_box_threads" ||
+           key == ":opt.bv_box_chunk_bits" ||
            key == ":opt.elim_quantifiers" ||
            key == ":opt.maxlex_enable" ||
            key == ":opt.enable_core_rotate" ||
@@ -335,6 +339,8 @@ void OptionMap::set_from_string(std::string_view key, std::string_view raw) {
         key == smtlib::REPRODUCIBLE_RESOURCE_LIMIT || key == smtlib::RANDOM_SEED ||
         key == ":mcsat-na-bound-min" || key == ":mcsat-na-bound-max" ||
         key == ":opt.optsmt_bisect_rounds" ||
+        key == ":opt.bv_box_threads" ||
+        key == ":opt.bv_box_chunk_bits" ||
         key == ":opt.maxres_lp_relaxation_rlimit" ||
         key == ":opt.lns_conflicts" ||
         key == ":chc.max-iterations" ||
@@ -606,6 +612,18 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
         return;
     }
     if (key == ":opt.optsmt_bisect_rounds") { opt_bisect_rounds_ = as_i64(); return; }
+    if (key == ":opt.bv_box_threads") {
+        const int64_t v = as_i64();
+        if (v < 0) throw SMTLIBException("Invalid opt.bv_box_threads: must be non-negative");
+        opt_bv_box_threads_ = v;
+        return;
+    }
+    if (key == ":opt.bv_box_chunk_bits") {
+        const int64_t v = as_i64();
+        if (v < 1) throw SMTLIBException("Invalid opt.bv_box_chunk_bits: must be >= 1");
+        opt_bv_box_chunk_bits_ = v;
+        return;
+    }
     if (key == ":opt.elim_quantifiers") { opt_elim_quantifiers_ = as_bool(); return; }
     if (key == ":opt.maxlex_enable") { opt_maxlex_enable_ = as_bool(); return; }
     if (key == ":opt.enable_core_rotate") { opt_enable_core_rotate_ = as_bool(); return; }
@@ -907,6 +925,8 @@ OptionValue OptionMap::get(std::string_view key) const {
     if (key == ":opt.maxsat_engine") return opt_maxsat_engine_;
     if (key == ":opt.optsmt_engine") return opt_optsmt_engine_;
     if (key == ":opt.optsmt_bisect_rounds") return opt_bisect_rounds_;
+    if (key == ":opt.bv_box_threads") return opt_bv_box_threads_;
+    if (key == ":opt.bv_box_chunk_bits") return opt_bv_box_chunk_bits_;
     if (key == ":opt.elim_quantifiers") return opt_elim_quantifiers_;
     if (key == ":opt.maxlex_enable") return opt_maxlex_enable_;
     if (key == ":opt.enable_core_rotate") return opt_enable_core_rotate_;

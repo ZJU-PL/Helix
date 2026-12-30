@@ -3,6 +3,7 @@
 #include "logic/print_term.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "logic/theory.hpp"
+#include "opt/bv_box_parallel.hpp"
 #include "opt/lp_relaxation.hpp"
 #include "opt/opt_context.hpp"
 #include "opt/opt_parse.hpp"
@@ -2505,6 +2506,381 @@ static void test_opt_gap_closure_suite() {
     ++g_passed;
 }
 
+static void test_bv_box_parallel() {
+    auto verify_snapshot_models = [](OptContext& opt,
+                                     const std::vector<Term*>& hard_terms,
+                                     const std::vector<Term*>& obj_terms,
+                                     const std::vector<BigInt>& expected_vals) {
+        CHECK(opt.num_box_models() == obj_terms.size());
+        for (size_t i = 0; i < obj_terms.size(); ++i) {
+            CHECK(opt.get_lower_value(static_cast<unsigned>(i)).is_finite());
+            CHECK(opt.get_upper_value(static_cast<unsigned>(i)).is_finite());
+            CHECK(opt.get_lower_value(static_cast<unsigned>(i)).finite.numerator() == expected_vals[i]);
+            CHECK(opt.get_upper_value(static_cast<unsigned>(i)).finite.numerator() == expected_vals[i]);
+
+            const auto& snap = opt.get_box_model(static_cast<unsigned>(i));
+            CHECK(snap.available);
+
+            // Independently check that box model i satisfies every hard assertion and attains
+            // exact optimal value for objective i on a fresh HelixSolver.
+            HelixSolver chk;
+            chk.set_option(":print-success", false);
+            chk.set_logic("QF_BV");
+            std::ostringstream smt;
+            smt << snap.model_string;
+            (void)smt;
+
+            // Build fresh check directly via OptContext's theory model substitution.
+            Theory& th = opt.theory();
+            std::unordered_map<FunctionSymbol*, Term*> mmap;
+            for (const auto& [fn, val] : snap.const_interps) mmap.emplace(fn, val);
+
+            // Evaluate via a separate HelixSolver by asserting (= sym val) and original hard constraints.
+            std::ostringstream script;
+            script << "(set-logic QF_BV)\n";
+            for (FunctionSymbol* f : th.all_declared_funs_order()) {
+                if (!f || f->num_params() != 0 || !f->is_uninterpreted() || f->is_defined() ||
+                    f->is_intern()) continue;
+                script << "(declare-fun " << print_term::quote_identifier(f->name())
+                       << " () " << f->return_sort()->to_string() << ")\n";
+            }
+            for (const auto& [fn, val] : snap.const_interps) {
+                script << "(assert (= " << print_term::quote_identifier(fn->name())
+                       << " " << print_term::format_term(val, false) << "))\n";
+            }
+            for (Term* hf : hard_terms) {
+                script << "(assert " << print_term::format_term(hf, false) << ")\n";
+            }
+            uint32_t w = obj_terms[i]->sort()->real_sort()->bitvec_width();
+            Term* exp_t = th.bitvec_const(expected_vals[i], w);
+            script << "(assert (= " << print_term::format_term(obj_terms[i], false)
+                   << " " << print_term::format_term(exp_t, false) << "))\n";
+            script << "(check-sat)\n";
+
+            std::ostringstream out;
+            SMTLIB2Parser parser(chk, chk.options(), out);
+            CHECK(parser.parse_string(script.str(), "<verify-bv-box-model>") == 0);
+            CHECK(trim(out.str()) == "sat");
+        }
+    };
+
+    // 1. Multi-objective pure QF_BV boxed optimization across widths (8, 16, 40 bits with wide bvmul),
+    //    mixed maximize/minimize, variable aliasing (= y x), Bool switches, and constant objective.
+    //    Cross-check reference sequential OBV-BS (enable_sat=false) against 1-thread and 4-thread
+    //    bit-level (chunk=1), grouped (chunk=4), objective-level (chunk=64), and auto threads (0).
+    struct ModeCfg {
+        bool enable_sat;
+        uint32_t threads;
+        uint32_t chunk_bits;
+    };
+    const ModeCfg modes[] = {
+        {false, 1, 1},  // Reference sequential HelixSolver OBV-BS
+        {true,  1, 1},  // Single-threaded one-shot bit-level
+        {true,  4, 1},  // Parallel bit-level divide-and-conquer
+        {true,  4, 4},  // Parallel grouped-bit chunks
+        {true,  4, 64}, // Parallel objective-level
+        {true,  0, 2},  // Auto hardware threads
+    };
+
+    std::vector<BigInt> ref_opt_vals;
+    for (size_t mi = 0; mi < std::size(modes); ++mi) {
+        Theory th;
+        th.set_logic(Logics::value_of("QF_BV"));
+        OptContext opt(th);
+        opt.params().priority = "box";
+        opt.params().enable_sat = modes[mi].enable_sat;
+        opt.params().bv_box_threads = modes[mi].threads;
+        opt.params().bv_box_chunk_bits = modes[mi].chunk_bits;
+
+        Term* x = mk_bv_const(th, "x", 8);
+        Term* y = mk_bv_const(th, "y", 8);
+        Term* z = mk_bv_const(th, "z", 8);
+        Term* w16 = mk_bv_const(th, "w16", 16);
+        Term* big_a = mk_bv_const(th, "big_a", 40);
+        Term* big_b = mk_bv_const(th, "big_b", 40);
+        Term* flag = mk_bool_const(th, "flag");
+
+        auto bvc = [&](uint64_t v, uint32_t bw) { return th.bitvec_const(BigInt(v), bw); };
+
+        std::vector<Term*> hard;
+        // 10 <= x <= 200, y = x (tests alias/merge), 5 <= z <= 120
+        hard.push_back(mk_bin(th, smtlib::BVUGE, x, bvc(10, 8)));
+        hard.push_back(mk_bin(th, smtlib::BVULE, x, bvc(200, 8)));
+        hard.push_back(th.mk_eq(y, x));
+        hard.push_back(mk_bin(th, smtlib::BVUGE, z, bvc(5, 8)));
+        hard.push_back(mk_bin(th, smtlib::BVULE, z, bvc(120, 8)));
+        // Coupled trade-off: x + z <= 220 (no 8-bit overflow since 200 + 120 could overflow, guard via zero_extend or range)
+        // Use (bvule (bvadd x z) #xdc) AND (bvuge (bvadd x z) x) so no wrap-around!
+        Term* x_plus_z = mk_bin(th, smtlib::BVADD, x, z);
+        hard.push_back(mk_bin(th, smtlib::BVUGE, x_plus_z, x));
+        hard.push_back(mk_bin(th, smtlib::BVULE, x_plus_z, bvc(220, 8)));
+        // Bool switch couples w16 with flag and (concat x z)
+        Sort* cs[2] = {x->sort(), z->sort()};
+        Term* cat_xz = th.term(th.get_function(smtlib::CONCAT, cs), x, z);
+        hard.push_back(th.mk_implies(flag, mk_bin(th, smtlib::BVULE, w16, cat_xz)));
+        hard.push_back(th.mk_implies(th.mk_not(flag), mk_bin(th, smtlib::BVULE, w16, bvc(0x1234, 16))));
+        hard.push_back(mk_bin(th, smtlib::BVUGE, w16, bvc(0x0100, 16)));
+        // Wide 40-bit lazy bvmul test: big_a in [3, 17], big_b in [5, 19], big_a * big_b <= 250
+        hard.push_back(mk_bin(th, smtlib::BVUGE, big_a, bvc(3, 40)));
+        hard.push_back(mk_bin(th, smtlib::BVULE, big_a, bvc(17, 40)));
+        hard.push_back(mk_bin(th, smtlib::BVUGE, big_b, bvc(5, 40)));
+        hard.push_back(mk_bin(th, smtlib::BVULE, big_b, bvc(19, 40)));
+        Term* prod40 = mk_bin(th, smtlib::BVMUL, big_a, big_b);
+        hard.push_back(mk_bin(th, smtlib::BVULE, prod40, bvc(250, 40)));
+
+        for (Term* hf : hard) opt.add_hard(hf);
+
+        // 6 mixed objectives (maximize, minimize, alias, 16-bit, 40-bit wide bvmul, constant)
+        std::vector<Term*> objs = {
+            x,                                   // max x -> 200
+            z,                                   // min z -> 5
+            mk_bin(th, smtlib::BVXOR, y, z),     // max (bvxor y z)
+            w16,                                 // max w16
+            prod40,                              // max (bvmul big_a big_b) -> <= 250 (13*19 = 247 or 16*15=240 or 14*17=238 -> 13*19=247, 15*16=240, 17*14=238 -> 247!)
+            bvc(0x2a, 8),                        // min constant -> 42
+        };
+        const bool is_max[6] = {true, false, true, true, true, false};
+        for (size_t i = 0; i < objs.size(); ++i) {
+            opt.add_objective(objs[i], is_max[i]);
+        }
+
+        CHECK(opt.optimize() == LBool::SAT);
+        if (mi == 0) {
+            for (size_t i = 0; i < objs.size(); ++i) {
+                CHECK(opt.get_lower_value(static_cast<unsigned>(i)) ==
+                      opt.get_upper_value(static_cast<unsigned>(i)));
+                ref_opt_vals.push_back(opt.get_upper_value(static_cast<unsigned>(i)).finite.numerator());
+            }
+            CHECK(ref_opt_vals[0] == BigInt(200));
+            CHECK(ref_opt_vals[1] == BigInt(5));
+            CHECK(ref_opt_vals[4] == BigInt(247)); // 13 * 19 = 247 <= 250
+            CHECK(ref_opt_vals[5] == BigInt(42));
+        }
+        verify_snapshot_models(opt, hard, objs, ref_opt_vals);
+    }
+
+    // 2. UNSAT cases (both preprocessing-level trivial UNSAT and SAT-level UNSAT).
+    {
+        Theory th;
+        th.set_logic(Logics::value_of("QF_BV"));
+        OptContext opt(th);
+        opt.params().priority = "box";
+        opt.params().bv_box_threads = 4;
+        Term* x = mk_bv_const(th, "x", 8);
+        Term* y = mk_bv_const(th, "y", 8);
+        opt.add_hard(th.mk_eq(x, th.bitvec_const(BigInt(1), 8)));
+        opt.add_hard(th.mk_eq(x, th.bitvec_const(BigInt(2), 8)));
+        opt.add_objective(x, true);
+        opt.add_objective(y, false);
+        CHECK(opt.optimize() == LBool::UNSAT);
+    }
+    {
+        Theory th;
+        th.set_logic(Logics::value_of("QF_BV"));
+        OptContext opt(th);
+        opt.params().priority = "box";
+        opt.params().bv_box_threads = 4;
+        Term* a = mk_bv_const(th, "a", 8);
+        Term* b = mk_bv_const(th, "b", 8);
+        Term* c = mk_bv_const(th, "c", 8);
+        // (a xor b) = #x0f, (b xor c) = #x0f, (a xor c) = #x01 -> UNSAT
+        opt.add_hard(th.mk_eq(mk_bin(th, smtlib::BVXOR, a, b), th.bitvec_const(BigInt(0x0f), 8)));
+        opt.add_hard(th.mk_eq(mk_bin(th, smtlib::BVXOR, b, c), th.bitvec_const(BigInt(0x0f), 8)));
+        opt.add_hard(th.mk_eq(mk_bin(th, smtlib::BVXOR, a, c), th.bitvec_const(BigInt(0x01), 8)));
+        opt.add_objective(a, true);
+        opt.add_objective(b, true);
+        opt.add_objective(c, false);
+        CHECK(opt.optimize() == LBool::UNSAT);
+    }
+
+    // 3. Tracked assertions & per-call assumptions (execute_box path + UNSAT core extraction).
+    {
+        Theory th;
+        th.set_logic(Logics::value_of("QF_BV"));
+        OptContext opt(th);
+        opt.params().priority = "box";
+        opt.params().bv_box_threads = 4;
+        opt.params().bv_box_chunk_bits = 2;
+        Term* x = mk_bv_const(th, "x", 8);
+        Term* y = mk_bv_const(th, "y", 8);
+        Term* t1 = mk_bool_const(th, "t1");
+        Term* a_hi = mk_bool_const(th, "a_hi");
+        opt.add_hard_tracked(mk_bin(th, smtlib::BVULE, x, th.bitvec_const(BigInt(50), 8)), t1);
+        opt.add_hard(th.mk_implies(a_hi, mk_bin(th, smtlib::BVUGE, x, th.bitvec_const(BigInt(100), 8))));
+        opt.add_hard(mk_bin(th, smtlib::BVULE, y, th.bitvec_const(BigInt(77), 8)));
+        opt.add_objective(x, true);
+        opt.add_objective(y, true);
+
+        // With a_hi assumed -> UNSAT with core containing a_hi and t1
+        CHECK(opt.optimize({a_hi}) == LBool::UNSAT);
+        CHECK(!opt.get_unsat_core().empty());
+
+        // With (not a_hi) assumed -> SAT, x=50, y=77
+        CHECK(opt.optimize({th.mk_not(a_hi)}) == LBool::SAT);
+        CHECK(opt.get_upper_value(0).finite.numerator() == BigInt(50));
+        CHECK(opt.get_upper_value(1).finite.numerator() == BigInt(77));
+    }
+
+    // 4. Mixed BV + MaxSMT boxed optimization.
+    {
+        Theory th;
+        th.set_logic(Logics::value_of("QF_BV"));
+        OptContext opt(th);
+        opt.params().priority = "box";
+        opt.params().bv_box_threads = 2;
+        Term* x = mk_bv_const(th, "x", 8);
+        Term* y = mk_bv_const(th, "y", 8);
+        Term* p = mk_bool_const(th, "p");
+        opt.add_hard(mk_bin(th, smtlib::BVULE, x, th.bitvec_const(BigInt(99), 8)));
+        opt.add_hard(mk_bin(th, smtlib::BVUGE, y, th.bitvec_const(BigInt(12), 8)));
+        opt.add_hard(th.mk_implies(p, mk_bin(th, smtlib::BVULE, x, th.bitvec_const(BigInt(10), 8))));
+        opt.add_objective(x, true);
+        opt.add_objective(y, false);
+        opt.add_soft(p, Rational::value_of(5, 1), "s");
+        opt.add_soft(th.mk_not(p), Rational::value_of(2, 1), "s");
+
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_upper_value(0).finite.numerator() == BigInt(99));
+        CHECK(opt.get_lower_value(1).finite.numerator() == BigInt(12));
+        CHECK(opt.get_lower_value(2).finite.numerator() == BigInt(2));
+        CHECK(opt.get_upper_value(2).finite.numerator() == BigInt(2));
+    }
+
+    // 5. End-to-end SMT-LIB2 parsing with :opt.priority box, :opt.bv_box_threads, :opt.bv_box_chunk_bits.
+    {
+        const std::string smt = R"(
+(set-logic QF_BV)
+(set-option :produce-models true)
+(set-option :opt.priority box)
+(set-option :opt.bv_box_threads 4)
+(set-option :opt.bv_box_chunk_bits 2)
+(declare-const a (_ BitVec 8))
+(declare-const b (_ BitVec 8))
+(define-fun diff ((u (_ BitVec 8)) (v (_ BitVec 8))) (_ BitVec 8) (bvsub u v))
+(assert (bvule a #x64))
+(assert (bvuge b #x0a))
+(assert (bvule b a))
+(maximize a)
+(minimize b)
+(maximize (diff a b))
+(check-sat)
+(get-objectives)
+(get-model)
+)";
+        HelixSolver hs;
+        hs.set_option(":print-success", false);
+        std::ostringstream out;
+        SMTLIB2Parser parser(hs, hs.options(), out);
+        CHECK(parser.parse_string(smt, "<test-smtlib2-bv-box>") == 0);
+        const std::string s = out.str();
+        CHECK(s.find("sat") != std::string::npos);
+        CHECK(s.find("(a 100)") != std::string::npos);
+        CHECK(s.find("(b 10)") != std::string::npos);
+        CHECK(s.find("((diff a b) 90)") != std::string::npos);
+        CHECK(s.find("define-fun a") != std::string::npos);
+        CHECK(s.find("define-fun b") != std::string::npos);
+    }
+
+    // 6. Fallback safety: QF_ABV and QF_UFBV must be rejected by is_pure_qfbv_box_problem
+    //    and still produce exact optimal results via OptContext fallback.
+    {
+        Theory th;
+        th.set_logic(Logics::value_of("QF_ABV"));
+        Sort* bv8 = th.get_bitvec_sort(8);
+        Sort* arr_s = th.get_array_sort(bv8, bv8);
+        Term* arr = th.term(th.declare_fun("arr", {}, arr_s));
+        Term* k = mk_bv_const(th, "k", 8);
+        Term* v = mk_bv_const(th, "v", 8);
+        Term* sel = th.term(th.get_select_fun(arr_s), arr, k);
+        Term* h1 = th.mk_eq(sel, v);
+        Term* h2 = mk_bin(th, smtlib::BVULE, v, th.bitvec_const(BigInt(33), 8));
+        Term* h3 = mk_bin(th, smtlib::BVUGE, k, th.bitvec_const(BigInt(7), 8));
+
+        std::vector<Term*> asserts = {h1, h2, h3};
+        std::vector<BoxObjectiveSpec> specs = {{v, true, false}, {k, false, false}};
+        CHECK(!is_pure_qfbv_box_problem(asserts, specs));
+
+        OptContext opt(th);
+        opt.params().priority = "box";
+        opt.params().bv_box_threads = 4;
+        for (Term* hf : asserts) opt.add_hard(hf);
+        opt.add_objective(v, true);
+        opt.add_objective(k, false);
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_upper_value(0).finite.numerator() == BigInt(33));
+        CHECK(opt.get_lower_value(1).finite.numerator() == BigInt(7));
+    }
+    {
+        Theory th;
+        th.set_logic(Logics::value_of("QF_UFBV"));
+        Sort* bv8 = th.get_bitvec_sort(8);
+        FunctionSymbol* f = th.declare_fun("f", std::array<Sort*, 1>{bv8}, bv8);
+        Term* x = mk_bv_const(th, "x", 8);
+        Term* fx = th.term(f, x);
+        Term* h1 = mk_bin(th, smtlib::BVULE, fx, th.bitvec_const(BigInt(45), 8));
+        Term* h2 = mk_bin(th, smtlib::BVULE, x, th.bitvec_const(BigInt(15), 8));
+
+        std::vector<Term*> asserts = {h1, h2};
+        std::vector<BoxObjectiveSpec> specs = {{fx, true, false}, {x, true, false}};
+        CHECK(!is_pure_qfbv_box_problem(asserts, specs));
+
+        OptContext opt(th);
+        opt.params().priority = "box";
+        opt.params().bv_box_threads = 4;
+        for (Term* hf : asserts) opt.add_hard(hf);
+        opt.add_objective(fx, true);
+        opt.add_objective(x, true);
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_upper_value(0).finite.numerator() == BigInt(45));
+        CHECK(opt.get_upper_value(1).finite.numerator() == BigInt(15));
+    }
+
+    // 7. Direct single-thread engine check + partial-bound soundness under tight timeout.
+    {
+        Theory th;
+        th.set_logic(Logics::value_of("QF_BV"));
+        Term* a = mk_bv_const(th, "a", 16);
+        Term* b = mk_bv_const(th, "b", 16);
+        Term* h1 = mk_bin(th, smtlib::BVULE, a, th.bitvec_const(BigInt(1000), 16));
+        Term* h2 = mk_bin(th, smtlib::BVUGE, b, th.bitvec_const(BigInt(200), 16));
+        Term* h3 = mk_bin(th, smtlib::BVULE, b, th.bitvec_const(BigInt(900), 16));
+        std::vector<Term*> asserts = {h1, h2, h3};
+        std::vector<BoxObjectiveSpec> specs = {{a, true, false}, {b, false, false}};
+        CHECK(is_pure_qfbv_box_problem(asserts, specs));
+
+        // Direct 1-thread bit-level call must compute exact bounds without spawning worker threads.
+        {
+            BvBoxParallelConfig cfg1;
+            cfg1.threads = 1;
+            cfg1.chunk_bits = 1;
+            bool fb1 = false;
+            auto br1 = optimize_box_bv_parallel(th, asserts, specs, cfg1, fb1);
+            CHECK(!fb1);
+            CHECK(br1.overall == LBool::SAT);
+            CHECK(br1.results[0].lower.finite.numerator() == BigInt(1000));
+            CHECK(br1.results[0].upper.finite.numerator() == BigInt(1000));
+            CHECK(br1.results[1].lower.finite.numerator() == BigInt(200));
+            CHECK(br1.results[1].upper.finite.numerator() == BigInt(200));
+        }
+
+        BvBoxParallelConfig cfg;
+        cfg.threads = 2;
+        cfg.chunk_bits = 1;
+        cfg.timeout_ms = 1;
+        bool fb = false;
+        auto br = optimize_box_bv_parallel(th, asserts, specs, cfg, fb);
+        CHECK(!fb);
+        CHECK(br.overall == LBool::SAT || br.overall == LBool::UNKNOWN);
+        CHECK(br.results[0].lower.finite.numerator() <= BigInt(1000));
+        CHECK(BigInt(1000) <= br.results[0].upper.finite.numerator());
+        CHECK(br.results[1].lower.finite.numerator() <= BigInt(200));
+        CHECK(BigInt(200) <= br.results[1].upper.finite.numerator());
+    }
+
+    std::cout << "[PASS] test_bv_box_parallel\n";
+    ++g_passed;
+}
+
 int run_opt_tests() {
     std::cout << std::unitbuf;
     g_passed = 0;
@@ -2521,6 +2897,7 @@ int run_opt_tests() {
     test_opt_options_reuse_and_maxsmt_enhancements();
     test_fuzz_regressions();
     test_opt_gap_closure_suite();
+    test_bv_box_parallel();
     std::cout << "All " << g_passed << " opt tests passed.\n";
     return 0;
 }

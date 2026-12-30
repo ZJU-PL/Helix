@@ -22,6 +22,8 @@ param_descrs_ref* mk_opt_param_descrs(context* ctx) {
         {"maxsat_engine", HELIX_PK_SYMBOL, "MaxSMT engine: 'maxres' (default), 'rc2', 'linear', 'maxresw', 'pd-maxres', 'maxres-bin', or 'rc2bin'"},
         {"optsmt_engine", HELIX_PK_SYMBOL, "OMT engine: 'basic' (default) or 'symba'"},
         {"optsmt_bisect_rounds", HELIX_PK_UINT, "max bisection rounds for non-linear Real objectives (default 64)"},
+        {"bv_box_threads", HELIX_PK_UINT, "parallel worker threads for pure QF_BV boxed optimization (1 = disabled/default, 0 = auto, >=2 = parallel)"},
+        {"bv_box_chunk_bits", HELIX_PK_UINT, "bit-decision steps per checkout in QF_BV boxed optimization (default 1)"},
         {"elim_quantifiers", HELIX_PK_BOOL, "eliminate LRA quantifiers on hard constraints before optimizing (default true)"},
         {"maxlex_enable", HELIX_PK_BOOL, "use lexicographic weight decomposition for super-increasing MaxSMT weights (default true)"},
         {"enable_core_rotate", HELIX_PK_BOOL, "enable core rotation / model tightening in core-guided MaxSMT (default true)"},
@@ -441,6 +443,8 @@ void apply_selected_options_to_opt(opt::OptContext* opt_ptr,
         else if (k == ":opt.maxsat_engine") p.maxsat_engine = src.opt_maxsat_engine();
         else if (k == ":opt.optsmt_engine") p.optsmt_engine = src.opt_optsmt_engine();
         else if (k == ":opt.optsmt_bisect_rounds") p.bisect_rounds = static_cast<uint32_t>(src.opt_bisect_rounds());
+        else if (k == ":opt.bv_box_threads") p.bv_box_threads = static_cast<uint32_t>(src.opt_bv_box_threads());
+        else if (k == ":opt.bv_box_chunk_bits") p.bv_box_chunk_bits = static_cast<uint32_t>(src.opt_bv_box_chunk_bits());
         else if (k == ":opt.elim_quantifiers") p.elim_quantifiers = src.opt_elim_quantifiers();
         else if (k == ":opt.maxlex_enable") p.maxlex_enable = src.opt_maxlex_enable();
         else if (k == ":opt.enable_core_rotate") p.enable_core_rotate = src.opt_enable_core_rotate();
@@ -774,6 +778,17 @@ void HELIX_API Helix_optimize_set_params(Helix_context c, Helix_optimize o, Heli
                 next.optsmt_engine = std::move(l);
             } else if (k == "optsmt_bisect_rounds") {
                 if (std::holds_alternative<uint32_t>(v)) next.bisect_rounds = std::get<uint32_t>(v);
+            } else if (k == "bv_box_threads") {
+                if (std::holds_alternative<uint32_t>(v)) next.bv_box_threads = std::get<uint32_t>(v);
+            } else if (k == "bv_box_chunk_bits") {
+                if (std::holds_alternative<uint32_t>(v)) {
+                    uint32_t cb = std::get<uint32_t>(v);
+                    if (cb < 1) {
+                        ctx->set_error(HELIX_INVALID_ARG, "Invalid bv_box_chunk_bits: must be >= 1");
+                        return;
+                    }
+                    next.bv_box_chunk_bits = cb;
+                }
             } else if (k == "elim_quantifiers") {
                 if (std::holds_alternative<bool>(v)) next.elim_quantifiers = std::get<bool>(v);
             } else if (k == "maxlex_enable") {

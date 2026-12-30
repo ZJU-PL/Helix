@@ -431,6 +431,14 @@ Optimization (MaxSMT & OMT)
      - int
      - ``64``
      - Binary-search bisection rounds for OMT
+   * - ``:opt.bv_box_threads``
+     - int
+     - ``1``
+     - Parallel worker threads for pure ``QF_BV`` boxed bit-level optimization (``1`` = disabled/sequential default, ``0`` = auto, ``>= 2`` = parallel)
+   * - ``:opt.bv_box_chunk_bits``
+     - int
+     - ``1``
+     - SAT bit-decision steps per objective checkout in ``QF_BV`` boxed optimization (``1`` = bit-level, ``>= width`` = objective-level)
    * - ``:opt.elim_quantifiers``
      - bool
      - ``true``

@@ -56,6 +56,7 @@ endif()
 # Dependencies
 # ---------------------------------------------------------------------------
 find_package(GMP REQUIRED)
+find_package(Threads REQUIRED)
 
 set(HELIX_HAS_MPFR OFF)
 if(HELIX_USE_MPFR)

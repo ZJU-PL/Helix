@@ -5,6 +5,7 @@
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
 #include "model/mbp/lra_qe.hpp"
+#include "opt/bv_box_parallel.hpp"
 #include "opt/sat_maxsat.hpp"
 
 #include <atomic>
@@ -1951,6 +1952,73 @@ LBool OptContext::optimize(const std::vector<Term*>& assumptions) {
         }
     }
 
+    // Parallel pure QF_BV boxed optimization fast path: engaged explicitly when
+    // `:opt.bv_box_threads != 1` (0 = auto hardware concurrency, >= 2 = worker count),
+    // avoiding WorkerState construction and duplicate bit-blasting when there are no
+    // tracked assertions, assumptions, or callbacks.
+    if (params_.bv_box_threads != 1 && params_.priority == "box" &&
+        !on_model_cb_ && !need_assumps && params_.rlimit == 0 && !objectives_.empty()) {
+        bool all_bv_opt = true;
+        std::vector<BoxObjectiveSpec> bv_specs;
+        bv_specs.reserve(objectives_.size());
+        for (const auto& obj : objectives_) {
+            if (obj.kind == ObjKind::MaxSmt || !obj.term ||
+                !obj.term->sort()->real_sort()->is_bitvec_sort()) {
+                all_bv_opt = false;
+                break;
+            }
+            bv_specs.push_back({obj.term, obj.kind == ObjKind::Maximize, false});
+        }
+        if (all_bv_opt && is_pure_qfbv_box_problem(hard_, bv_specs)) {
+            BvBoxParallelConfig bv_cfg;
+            bv_cfg.threads = params_.bv_box_threads;
+            bv_cfg.chunk_bits = params_.bv_box_chunk_bits;
+            bv_cfg.timeout_ms = params_.timeout_ms;
+            bv_cfg.sat_profile = params_.sat_profile;
+            bool fallback = false;
+            uint64_t sat_calls = 0;
+            auto br = optimize_box_bv_parallel(th_, hard_, bv_specs, bv_cfg, fallback, &sat_calls);
+            if (!fallback) {
+                stats_.solver_checks += std::max<uint64_t>(1, sat_calls);
+                box_models_.assign(objectives_.size(), OptModelSnapshot{});
+                box_statuses_.assign(objectives_.size(), LBool::UNKNOWN);
+                for (size_t i = 0; i < objectives_.size(); ++i) {
+                    objectives_[i].lower = br.results[i].lower;
+                    objectives_[i].upper = br.results[i].upper;
+                    box_statuses_[i] = br.results[i].status;
+                    box_models_[i] = std::move(br.results[i].model);
+                }
+                if (br.overall == LBool::UNSAT) {
+                    model_.available = false;
+                    last_result_ = LBool::UNSAT;
+                    stats_.last_time_sec = std::chrono::duration<double>(
+                        std::chrono::steady_clock::now() - t0).count();
+                    return LBool::UNSAT;
+                }
+                if (br.overall == LBool::UNKNOWN) {
+                    reason_unknown_ = br.reason_unknown;
+                }
+                if (!box_models_.empty()) {
+                    if (box_models_[0].available) {
+                        model_ = box_models_[0];
+                    } else {
+                        for (const auto& bm : box_models_) {
+                            if (bm.available) { model_ = bm; break; }
+                        }
+                    }
+                    box_active_ = true;
+                    box_index_ = 1;
+                    box_assumps_ = assumptions;
+                    if (model_.available) emit_model_hooks(model_);
+                }
+                last_result_ = br.overall;
+                stats_.last_time_sec = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - t0).count();
+                return br.overall;
+            }
+        }
+    }
+
     bool has_maxsmt = false;
     bool any_lin = false;
     bool any_quant_hard = false;
@@ -2416,6 +2484,67 @@ LBool OptContext::execute_box(WorkerState& ws, const std::vector<Term*>& assumpt
         }
     };
 
+    // Parallel pure QF_BV boxed optimization inside execute_box (handles tracked
+    // assertions, per-call assumptions, and mixed BV + MaxSMT box problems when
+    // `:opt.bv_box_threads != 1`).
+    std::vector<bool> pre_solved(n_obj, false);
+    if (params_.bv_box_threads != 1 && !on_model_cb_ && params_.rlimit == 0) {
+        std::vector<BoxObjectiveSpec> bv_specs;
+        std::vector<size_t> bv_to_obj;
+        for (size_t i = 0; i < n_obj; ++i) {
+            const auto& obj = objectives_[i];
+            if (obj.kind == ObjKind::MaxSmt || !obj.term ||
+                !obj.term->sort()->real_sort()->is_bitvec_sort()) {
+                continue;
+            }
+            bv_specs.push_back({ws.tr.translate_term(obj.term), obj.kind == ObjKind::Maximize, false});
+            bv_to_obj.push_back(i);
+        }
+        auto base_asserts = w.get_assertions();
+        if (!bv_specs.empty() && is_pure_qfbv_box_problem(base_asserts, bv_specs)) {
+            if (!clamp_box_budget()) {
+                overall = LBool::UNKNOWN;
+                reason_unknown_ = "timeout";
+                finalize_box_state();
+                return overall;
+            }
+            BvBoxParallelConfig bv_cfg;
+            bv_cfg.threads = params_.bv_box_threads;
+            bv_cfg.chunk_bits = params_.bv_box_chunk_bits;
+            bv_cfg.timeout_ms = cfg.timeout_ms;
+            bv_cfg.sat_profile = params_.sat_profile;
+            bool fallback = false;
+            uint64_t sat_calls = 0;
+            auto br = optimize_box_bv_parallel(w.theory(), base_asserts, bv_specs, bv_cfg, fallback, &sat_calls);
+            if (!fallback) {
+                stats_.solver_checks += std::max<uint64_t>(1, sat_calls);
+                for (size_t k = 0; k < bv_to_obj.size(); ++k) {
+                    size_t oi = bv_to_obj[k];
+                    objectives_[oi].lower = br.results[k].lower;
+                    objectives_[oi].upper = br.results[k].upper;
+                    box_statuses_[oi] = br.results[k].status;
+                    if (br.results[k].model.available) {
+                        box_models_[oi] = translate_model_snapshot(w, br.results[k].model);
+                    }
+                    pre_solved[oi] = true;
+                }
+                if (br.overall == LBool::UNSAT) return LBool::UNSAT;
+                if (br.overall == LBool::UNKNOWN) {
+                    overall = LBool::UNKNOWN;
+                    reason_unknown_ = br.reason_unknown;
+                }
+                bool all_done = true;
+                for (size_t i = 0; i < n_obj; ++i) {
+                    if (!pre_solved[i]) { all_done = false; break; }
+                }
+                if (all_done) {
+                    finalize_box_state();
+                    return overall;
+                }
+            }
+        }
+    }
+
     // Symba-style cooperative solving for non-MaxSMT box objectives on the shared worker
     // (disabled when a dynamic on_model callback is registered so per-objective restarts
     // can guarantee every box model respects dynamically added hard constraints).
@@ -2424,6 +2553,7 @@ LBool OptContext::execute_box(WorkerState& ws, const std::vector<Term*>& assumpt
         std::vector<size_t> spec_to_obj;
         auto base_asserts = w.get_assertions();
         for (size_t i = 0; i < n_obj; ++i) {
+            if (pre_solved[i]) continue;
             const auto& obj = objectives_[i];
             if (obj.kind == ObjKind::MaxSmt) continue;
             Term* wobj = ws.tr.translate_term(obj.term);
@@ -2500,11 +2630,14 @@ LBool OptContext::execute_box(WorkerState& ws, const std::vector<Term*>& assumpt
         }
     }
 
+    const LBool pre_overall = overall;
+    const std::string pre_reason = reason_unknown_;
     while (true) {
-        overall = LBool::SAT;
-        reason_unknown_.clear();
+        overall = pre_overall;
+        reason_unknown_ = pre_reason;
         bool need_restart = false;
         for (size_t i = 0; i < n_obj; ++i) {
+            if (pre_solved[i]) continue;
             if (!clamp_box_budget()) {
                 overall = LBool::UNKNOWN;
                 reason_unknown_ = "timeout";

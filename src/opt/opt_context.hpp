@@ -30,6 +30,8 @@ struct OptParams {
     std::string maxsat_engine = "maxres"; // "maxres" | "rc2" | "linear" | "maxresw" | "pd-maxres" | "maxres-bin" | "rc2bin"
     std::string optsmt_engine = "basic";  // "basic" | "symba"
     uint32_t bisect_rounds = 64;
+    uint32_t bv_box_threads = 1;          // 0 = auto (hardware_concurrency), 1 = single-threaded, >=2 = parallel
+    uint32_t bv_box_chunk_bits = 1;       // Bit-decision steps per checkout (1 = bit-level, >=w = objective-level)
     bool elim_quantifiers = true;
     bool maxlex_enable = true;
     bool enable_core_rotate = true;

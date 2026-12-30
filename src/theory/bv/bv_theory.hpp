@@ -34,6 +34,22 @@ enum class BvResult : uint8_t {
     UNSUPPORTED = 3, // fall back to bv_to_int + DPLLEngine
 };
 
+// Self-contained CNF export of a pure QF_BV problem (assertions + BV objectives + declared
+// nullary Bool/BV symbols) produced by BvTheory::export_pure_bv_cnf.
+struct PureBvCnfExport {
+    int32_t num_vars = 0;
+    // IPASIR clause stream: each clause is a sequence of non-zero literals terminated by 0.
+    std::vector<int32_t> cnf_stream;
+    // Per-objective SAT literals ordered LSB (index 0) to MSB (index w - 1).
+    std::vector<std::vector<int32_t>> obj_lits;
+    // User-declared nullary Bool constants mapped to their SAT literal.
+    std::vector<std::pair<FunctionSymbol*, int32_t>> bool_consts;
+    // User-declared nullary BitVec constants mapped to SAT literals (LSB .. MSB).
+    std::vector<std::pair<FunctionSymbol*, std::vector<int32_t>>> bv_consts;
+    bool trivially_unsat = false;
+    bool timed_out = false;
+};
+
 // Standalone incremental bit-blasting BV + UF + Array theory solver (inspired by Bitwuzla).
 // Supports:
 //   - Pluggable external SAT backend ("cadical", optional "kissat"/"cms")
@@ -72,6 +88,14 @@ public:
     BvResult solve(std::span<Term* const> assertions,
                    std::span<Term* const> assumptions,
                    std::string_view backend);
+
+    // One-shot pure QF_BV bit-blasting export for multi-objective boxed BV optimization.
+    // Runs pure-BV preprocessing, eagerly blasts all BV operators (including wide mul/div/rem),
+    // and records an immutable IPASIR CNF stream plus objective and constant bit literals.
+    // Returns false if the input falls outside pure QF_BV (caller should fall back).
+    bool export_pure_bv_cnf(std::span<Term* const> assertions,
+                            std::span<Term* const> objectives,
+                            PureBvCnfExport& out);
 
     void reset();
 
@@ -129,6 +153,16 @@ private:
 
     void ensure_initialized(std::string_view backend, bool track_cores);
     int32_t get_level_act(uint32_t level);
+    BvResult run_level0_preproc(std::vector<Term*>& work,
+                                std::vector<bool>& skip_assert,
+                                std::vector<bool>& is_subst_def,
+                                bool can_elide,
+                                bool run_elim_lambda,
+                                std::string_view skeleton_backend);
+    void merge_top_bv_equalities(const std::vector<Term*>& work,
+                                 std::vector<bool>& skip_assert,
+                                 const std::vector<bool>& is_subst_def,
+                                 bool can_elide);
     void check_timeout() {
         if (term_req_ && (++work_steps_ & 4095u) == 0 && term_req_->is_termination_requested()) {
             throw BvTimeout{};

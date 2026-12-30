@@ -533,81 +533,38 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
         new_rewritten.push_back(allow_global_preproc ? ea : rewriter_.rewrite(ea, subst_map_, term_req_));
     }
 
-    // Bitwuzla flatten_and on fresh level-0 non-core solves:
-    // Expand top-level (and a b ...) before ripple-carry elimination, rewriting, substitution,
-    // embedded_constraints, skeleton_preproc, and BvSls!
     const size_t orig_batch_n = new_rewritten.size();
-    if (allow_global_preproc && !new_rewritten.empty()) {
-        std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_flat;
-        std::vector<Term*> st;
-        for (size_t k = 0; k < orig_batch_n; ++k) {
-            Term* t = new_rewritten[k];
-            while (t && t->is_annotated()) t = t->as_annot()->subterm();
-            if (!t) continue;
-            if (t->is_application() && t->as_app()->function()->name() == smtlib::AND &&
-                t->as_app()->num_params() >= 1) {
-                new_rewritten[k] = th_.true_term();
-                st.push_back(t);
-                while (!st.empty()) {
-                    Term* cur = st.back();
-                    st.pop_back();
-                    while (cur && cur->is_annotated()) cur = cur->as_annot()->subterm();
-                    if (!cur || cur == th_.true_term()) continue;
-                    if (cur->is_application() && cur->as_app()->function()->name() == smtlib::AND &&
-                        cur->as_app()->num_params() >= 1) {
-                        auto ps = cur->as_app()->parameters();
-                        for (size_t pi = ps.size(); pi > 0; --pi) st.push_back(ps[pi - 1]);
-                    } else if (seen_flat.insert(cur).second) {
-                        new_rewritten.push_back(cur);
-                    }
-                }
-            } else {
-                seen_flat.insert(t);
-            }
-        }
-    }
-
-    // Scoped variable substitution (disabled when track_cores is true or when a single new batch spans multiple levels!)
     std::vector<bool> skip_assert(new_rewritten.size(), false);
     std::vector<bool> is_subst_def(new_rewritten.size(), false);
-    if (allow_global_preproc && !new_rewritten.empty()) {
-        BvPreproc::apply_ripple_carry_elim(
-            th_, new_rewritten, skip_assert, &is_subst_def,
-            subst_map_, subst_undo_, declared_consts_, term_req_);
-        for (size_t k = 0; k < new_rewritten.size(); ++k) {
-            if (should_cancel()) return BvResult::UNKNOWN;
-            if (!skip_assert[k]) {
-                new_rewritten[k] = rewriter_.rewrite(new_rewritten[k], subst_map_, term_req_);
+    std::vector<Term*> preproc_implied;
+    const bool single_level_batch = assertion_marks.empty() || start_idx >= assertion_marks.back();
+
+    if (allow_global_preproc) {
+        const bool can_elide = bool_cache_.empty() && bv_cache_.empty() && opaque_id_.empty();
+        BvResult pr = run_level0_preproc(new_rewritten, skip_assert, is_subst_def,
+                                         can_elide, /*run_elim_lambda=*/true,
+                                         sat_ ? sat_->name() : backend);
+        if (pr == BvResult::UNSAT || pr == BvResult::UNKNOWN) return pr;
+
+        // Pull flattened conjuncts AND backbone unit literals out of `new_rewritten` so
+        // `synced_assertions_` stays strictly 1-to-1 aligned with user `assertions[0..n-1]`.
+        if (new_rewritten.size() > orig_batch_n) {
+            for (size_t k = orig_batch_n; k < new_rewritten.size(); ++k) {
+                if (k < skip_assert.size() && skip_assert[k]) continue;
+                Term* imp = new_rewritten[k];
+                bool already_def = (k < is_subst_def.size() && is_subst_def[k]);
+                if (!already_def) {
+                    imp = rewriter_.rewrite(imp, subst_map_, term_req_);
+                }
+                if (imp == th_.false_term()) return BvResult::UNSAT;
+                if (imp != th_.true_term()) preproc_implied.push_back(imp);
             }
+            new_rewritten.resize(orig_batch_n);
+            skip_assert.resize(orig_batch_n);
+            is_subst_def.resize(orig_batch_n);
         }
-    }
-    auto reflatten_and_at = [&](size_t k) {
-        if (!allow_global_preproc || skip_assert[k] || is_subst_def[k]) return;
-        Term* t = new_rewritten[k];
-        while (t && t->is_annotated()) t = t->as_annot()->subterm();
-        if (!t || !t->is_application() || t->as_app()->function()->name() != smtlib::AND ||
-            t->as_app()->num_params() < 1) return;
-        new_rewritten[k] = th_.true_term();
-        skip_assert[k] = true;
-        std::vector<Term*> st{t};
-        while (!st.empty()) {
-            Term* cur = st.back();
-            st.pop_back();
-            while (cur && cur->is_annotated()) cur = cur->as_annot()->subterm();
-            if (!cur || cur == th_.true_term()) continue;
-            if (cur->is_application() && cur->as_app()->function()->name() == smtlib::AND &&
-                cur->as_app()->num_params() >= 1) {
-                auto ps = cur->as_app()->parameters();
-                for (size_t pi = ps.size(); pi > 0; --pi) st.push_back(ps[pi - 1]);
-            } else {
-                new_rewritten.push_back(cur);
-                skip_assert.push_back(false);
-                is_subst_def.push_back(false);
-            }
-        }
-    };
-    bool single_level_batch = assertion_marks.empty() || start_idx >= assertion_marks.back();
-    if (!lrat_mode_ && !track_cores && single_level_batch && !new_rewritten.empty()) {
+    } else if (!lrat_mode_ && !track_cores && single_level_batch && !new_rewritten.empty()) {
+        // Incremental single-level variable substitution (never elides defining equalities).
         bool pass_changed = false;
         auto is_lit_term = [&](Term* t) noexcept {
             return t == th_.true_term() || t == th_.false_term() || t->is_constant() ||
@@ -624,23 +581,8 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
                     ? rewriter_.rewrite(new_rewritten[k], subst_map_, term_req_)
                     : new_rewritten[k];
                 new_rewritten[k] = rw;
-                reflatten_and_at(k);
-                if (skip_assert[k]) continue;
-                rw = new_rewritten[k];
                 Term *var = nullptr, *rhs = nullptr;
-                bool is_direct = rewriter_.extract_substitution_candidate(rw, subst_map_, var, rhs);
-                if (!is_direct && allow_global_preproc) {
-                    is_direct = rewriter_.extract_linear_bv_substitution(rw, subst_map_, var, rhs);
-                    if (is_direct) {
-                        rhs = rewriter_.rewrite(rhs, subst_map_, term_req_);
-                        if (rewriter_.occurs_in_with_subst(var, rhs, subst_map_)) {
-                            is_direct = false;
-                        }
-                    }
-                }
-                if (is_direct) {
-                    // Prefer keeping an already bit-blasted BV symbol as the representative (rhs)
-                    // so fresh aliases share its existing AIG wires instead of flipping direction.
+                if (rewriter_.extract_substitution_candidate(rw, subst_map_, var, rhs)) {
                     if (bv_cache_.count(var) && !bv_cache_.count(rhs) &&
                         rhs->sort()->is_bitvec_sort() && rhs->is_application() &&
                         rhs->as_app()->function()->num_params() == 0 &&
@@ -661,23 +603,10 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
             bool this_changed = false;
             for (size_t ci = 0; ci < cands.size(); ++ci) {
                 if (!keep[ci]) continue;
-                Term* var = cands[ci].var;
-                Term* rhs = cands[ci].rhs;
-                size_t k = cands[ci].idx;
-                // Only elide the equality assertion itself at pure level 0 on a fresh solve
-                // with no previously cached AIG/opaque literals; otherwise an earlier
-                // is_subst_def assertion in the same batch could encode `var` while this
-                // defining assertion was skipped.
-                bool can_elide = (cur_level_ == 0) && assertion_marks.empty() &&
-                                 start_idx == 0 &&
-                                 bool_cache_.empty() &&
-                                 bv_cache_.empty() &&
-                                 opaque_id_.empty();
-                subst_map_.emplace(var, rhs);
-                subst_undo_.push_back(var);
-                declared_consts_.insert(var);
-                if (can_elide) skip_assert[k] = true;
-                else is_subst_def[k] = true;
+                subst_map_.emplace(cands[ci].var, cands[ci].rhs);
+                subst_undo_.push_back(cands[ci].var);
+                declared_consts_.insert(cands[ci].var);
+                is_subst_def[cands[ci].idx] = true;
                 this_changed = true;
             }
             if (this_changed) {
@@ -688,7 +617,6 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
                 break;
             }
         }
-        // Final rewrite pass only if the last pass extracted new substitutions.
         if (pass_changed) {
             for (size_t k = 0; k < new_rewritten.size(); ++k) {
                 if (should_cancel()) return BvResult::UNKNOWN;
@@ -696,233 +624,6 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
                     new_rewritten[k] = rewriter_.rewrite(new_rewritten[k], subst_map_, term_req_);
                 }
             }
-        }
-    }
-
-    // Multi-pass global preprocessing fixpoint on fresh level-0 non-core solves:
-    //   elim_lambda -> (opt-in elim_udiv) -> [subst -> intro_pow2 -> normalize/diseq/mul/and ->
-    //   gauss_elim_mod2w -> concat_slice_subst -> ineq_tightening -> embedded_constraints ->
-    //   skeleton_preproc] repeated until fixpoint (bounded at 6 outer rounds).
-    std::vector<Term*> preproc_implied;
-    if (allow_global_preproc) {
-        auto sync_masks = [&]() {
-            if (skip_assert.size() < new_rewritten.size()) skip_assert.resize(new_rewritten.size(), false);
-            if (is_subst_def.size() < new_rewritten.size()) is_subst_def.resize(new_rewritten.size(), false);
-        };
-        auto is_lit_term = [&](Term* t) noexcept {
-            return t == th_.true_term() || t == th_.false_term() || t->is_constant() ||
-                   Theory::is_rm_const(t);
-        };
-        auto run_subst_loop = [&]() -> int {
-            // Returns: 0 = no change, 1 = changed, 2 = UNSAT
-            bool any_ch = false;
-            const bool can_elide = (cur_level_ == 0) && assertion_marks.empty() &&
-                                   start_idx == 0 && bool_cache_.empty() &&
-                                   bv_cache_.empty() && opaque_id_.empty();
-            for (int pass = 0; pass < 12; ++pass) {
-                std::vector<BatchSubstCand> cands;
-                std::unordered_map<Term*, size_t, TermPtrHash, TermPtrEq> cand_idx_of;
-                for (size_t k = 0; k < new_rewritten.size(); ++k) {
-                    if (should_cancel()) return -1;
-                    if (skip_assert[k] || is_subst_def[k]) continue;
-                    Term* rw = rewriter_.rewrite(new_rewritten[k], subst_map_, term_req_);
-                    new_rewritten[k] = rw;
-                    if (rw == th_.false_term()) return 2;
-                    reflatten_and_at(k);
-                    if (skip_assert[k]) continue;
-                    rw = new_rewritten[k];
-                    Term *var = nullptr, *rhs = nullptr;
-                    bool is_direct = rewriter_.extract_substitution_candidate(rw, subst_map_, var, rhs);
-                    if (!is_direct) {
-                        is_direct = rewriter_.extract_linear_bv_substitution(rw, subst_map_, var, rhs);
-                        if (is_direct) {
-                            rhs = rewriter_.rewrite(rhs, subst_map_, term_req_);
-                            if (rewriter_.occurs_in_with_subst(var, rhs, subst_map_)) {
-                                is_direct = false;
-                            }
-                        }
-                    }
-                    if (is_direct) {
-                        auto [it, ins] = cand_idx_of.emplace(var, cands.size());
-                        if (ins) {
-                            cands.push_back({var, rhs, k});
-                        } else if (is_lit_term(rhs) && !is_lit_term(cands[it->second].rhs)) {
-                            cands[it->second] = {var, rhs, k};
-                        }
-                    }
-                }
-                auto keep = filter_acyclic_substs(th_, cands, subst_map_);
-                bool this_ch = false;
-                for (size_t ci = 0; ci < cands.size(); ++ci) {
-                    if (!keep[ci]) continue;
-                    subst_map_.emplace(cands[ci].var, cands[ci].rhs);
-                    subst_undo_.push_back(cands[ci].var);
-                    declared_consts_.insert(cands[ci].var);
-                    if (can_elide) skip_assert[cands[ci].idx] = true;
-                    else is_subst_def[cands[ci].idx] = true;
-                    this_ch = true;
-                }
-                if (!this_ch) break;
-                rewriter_.clear_cache();
-                any_ch = true;
-            }
-            if (any_ch) {
-                for (size_t k = 0; k < new_rewritten.size(); ++k) {
-                    if (should_cancel()) return -1;
-                    if (!skip_assert[k] && !is_subst_def[k]) {
-                        new_rewritten[k] = rewriter_.rewrite(new_rewritten[k], subst_map_, term_req_);
-                        if (new_rewritten[k] == th_.false_term()) return 2;
-                        reflatten_and_at(k);
-                    }
-                }
-            }
-            return any_ch ? 1 : 0;
-        };
-        auto rewrite_all_active = [&]() -> bool {
-            rewriter_.clear_cache();
-            for (size_t k = 0; k < new_rewritten.size(); ++k) {
-                if (should_cancel()) throw BvTimeout{};
-                if (!skip_assert[k] && !is_subst_def[k]) {
-                    new_rewritten[k] = rewriter_.rewrite(new_rewritten[k], subst_map_, term_req_);
-                    if (new_rewritten[k] == th_.false_term()) return true;
-                    reflatten_and_at(k);
-                }
-            }
-            return false;
-        };
-
-        if (!new_rewritten.empty()) {
-            if (BvPreproc::apply_elim_lambda(th_, new_rewritten, skip_assert, &is_subst_def, term_req_)) {
-                if (rewrite_all_active()) return BvResult::UNSAT;
-            }
-            if (elim_bvudiv_ &&
-                BvPreproc::apply_elim_udiv(th_, new_rewritten, skip_assert, &is_subst_def, term_req_)) {
-                sync_masks();
-                if (rewrite_all_active()) return BvResult::UNSAT;
-            }
-        }
-
-        std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_backbone;
-        bool need_skeleton = true;
-        for (int outer = 0; outer < 6 && !new_rewritten.empty(); ++outer) {
-            bool outer_changed = false;
-            if (outer > 0) {
-                int sr = run_subst_loop();
-                if (sr < 0) return BvResult::UNKNOWN;
-                if (sr == 2) return BvResult::UNSAT;
-                if (sr == 1) {
-                    outer_changed = true;
-                    need_skeleton = true;
-                }
-            }
-            if (BvPreproc::apply_intro_pow2(th_, rewriter_, new_rewritten, skip_assert, &is_subst_def, term_req_)) {
-                outer_changed = true;
-                if (rewrite_all_active()) return BvResult::UNSAT;
-            }
-            if (BvNormalize::normalize_assertions(th_, rewriter_, new_rewritten, skip_assert, &is_subst_def, term_req_)) {
-                outer_changed = true;
-                need_skeleton = true;
-                if (rewrite_all_active()) return BvResult::UNSAT;
-            }
-            GaussResult gr = BvNormalize::gauss_elim_mod2w(
-                th_, rewriter_, new_rewritten, skip_assert, is_subst_def,
-                subst_map_, subst_undo_, declared_consts_, term_req_);
-            if (gr == GaussResult::UNSAT) return BvResult::UNSAT;
-            if (gr == GaussResult::CHANGED) {
-                outer_changed = true;
-                need_skeleton = true;
-                if (rewrite_all_active()) return BvResult::UNSAT;
-            }
-            PreprocResult cr = BvPreproc::apply_concat_slice_subst(
-                th_, rewriter_, new_rewritten, skip_assert, is_subst_def,
-                subst_map_, subst_undo_, declared_consts_, term_req_);
-            if (cr == PreprocResult::UNSAT) return BvResult::UNSAT;
-            if (cr == PreprocResult::CHANGED) {
-                outer_changed = true;
-                need_skeleton = true;
-                if (rewrite_all_active()) return BvResult::UNSAT;
-            }
-            // Leading-zero/one BV inequality domain tightening (keeps original inequalities asserted!).
-            for (int tpass = 0; tpass < 4; ++tpass) {
-                bool ch = false;
-                for (size_t k = 0; k < new_rewritten.size(); ++k) {
-                    if (should_cancel()) return BvResult::UNKNOWN;
-                    if (skip_assert[k] || is_subst_def[k]) continue;
-                    Term *var = nullptr, *rhs = nullptr;
-                    if (rewriter_.extract_bv_ineq_tightening(new_rewritten[k], subst_map_, var, rhs)) {
-                        subst_map_.emplace(var, rhs);
-                        subst_undo_.push_back(var);
-                        declared_consts_.insert(var);
-                        ch = true;
-                    }
-                }
-                if (!ch) break;
-                outer_changed = true;
-                need_skeleton = true;
-                if (rewrite_all_active()) return BvResult::UNSAT;
-            }
-            if (BvPreproc::apply_bv_order_prop(th_, new_rewritten, skip_assert, &is_subst_def, term_req_)) {
-                outer_changed = true;
-                need_skeleton = true;
-                if (rewrite_all_active()) return BvResult::UNSAT;
-            }
-            PreprocResult sir = BvPreproc::apply_shifted_interval_prop(
-                th_, new_rewritten, skip_assert, &is_subst_def, term_req_);
-            if (sir == PreprocResult::UNSAT) return BvResult::UNSAT;
-            if (sir == PreprocResult::CHANGED) {
-                outer_changed = true;
-                need_skeleton = true;
-                if (rewrite_all_active()) return BvResult::UNSAT;
-            }
-            if (BvPreproc::apply_cond_swap_elim(th_, new_rewritten, skip_assert, &is_subst_def, term_req_)) {
-                sync_masks();
-                outer_changed = true;
-                need_skeleton = true;
-                if (rewrite_all_active()) return BvResult::UNSAT;
-            }
-            if (new_rewritten.size() >= 2) {
-                if (BvPreproc::apply_embedded_constraints(th_, new_rewritten, skip_assert, &is_subst_def, term_req_)) {
-                    outer_changed = true;
-                    need_skeleton = true;
-                    if (rewrite_all_active()) return BvResult::UNSAT;
-                }
-                if (need_skeleton) {
-                    size_t before_sz = new_rewritten.size();
-                    if (BvPreproc::apply_skeleton_preproc(th_, new_rewritten, skip_assert,
-                                                          sat_ ? sat_->name() : backend,
-                                                          &is_subst_def, &seen_backbone, term_req_)) {
-                        return BvResult::UNSAT;
-                    }
-                    sync_masks();
-                    need_skeleton = false;
-                    if (new_rewritten.size() > before_sz) {
-                        outer_changed = true;
-                        for (size_t k = before_sz; k < new_rewritten.size(); ++k) {
-                            new_rewritten[k] = rewriter_.rewrite(new_rewritten[k], subst_map_, term_req_);
-                            if (new_rewritten[k] == th_.false_term()) return BvResult::UNSAT;
-                            reflatten_and_at(k);
-                        }
-                    }
-                }
-            }
-            if (!outer_changed) break;
-        }
-        // Pull flattened conjuncts AND backbone unit literals out of `new_rewritten` so
-        // `synced_assertions_` stays strictly 1-to-1 aligned with user `assertions[0..n-1]`.
-        if (new_rewritten.size() > orig_batch_n) {
-            for (size_t k = orig_batch_n; k < new_rewritten.size(); ++k) {
-                if (k < skip_assert.size() && skip_assert[k]) continue;
-                Term* imp = new_rewritten[k];
-                bool already_def = (k < is_subst_def.size() && is_subst_def[k]);
-                if (!already_def) {
-                    imp = rewriter_.rewrite(imp, subst_map_, term_req_);
-                }
-                if (imp == th_.false_term()) return BvResult::UNSAT;
-                if (imp != th_.true_term()) preproc_implied.push_back(imp);
-            }
-            new_rewritten.resize(orig_batch_n);
-            skip_assert.resize(orig_batch_n);
-            is_subst_def.resize(orig_batch_n);
         }
     }
 
@@ -976,63 +677,8 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
                                  (!th_.logic().is_uf() && !th_.logic().is_array() &&
                                   th_.logic().name() != "ALL"));
     if (allow_bv_merge) {
-        auto is_bv_sym = [](Term* t) noexcept {
-            if (!t || !t->is_application() || !t->sort()->is_bitvec_sort()) return false;
-            auto* fn = t->as_app()->function();
-            return fn->num_params() == 0 && fn->is_uninterpreted() && !fn->is_defined();
-        };
-        auto follow_subst = [&](Term* t) -> Term* {
-            int guard = 0;
-            while (guard++ < 64) {
-                auto it = subst_map_.find(t);
-                if (it == subst_map_.end()) break;
-                t = it->second;
-            }
-            return t;
-        };
-        for (size_t k = 0; k < new_rewritten.size(); ++k) {
-            if (skip_assert[k]) continue;
-            Term* rw = new_rewritten[k];
-            while (rw && rw->is_annotated()) rw = rw->as_annot()->subterm();
-            if (!rw || !rw->is_application()) continue;
-            auto* app = rw->as_app();
-            if (app->function()->name() != smtlib::EQUALS || app->num_params() != 2) continue;
-            Term* a = app->param(0);
-            Term* b = app->param(1);
-            if (!is_bv_sym(a) || !is_bv_sym(b) || a == b) continue;
-            Term* fa = follow_subst(a);
-            Term* fb = follow_subst(b);
-            if (!is_bv_sym(fa) || !is_bv_sym(fb)) continue;
-            // Only reuse an existing subst_map_ alias (e.g. y -> x where subst_map_ didn't elide
-            // the assertion) or merge fresh pairs; never create a cycle against subst_map_.
-            Term* ra = bv_merge_.find(fa);
-            Term* rb = bv_merge_.find(fb);
-            bool a_enc = bv_cache_.count(ra) > 0;
-            bool b_enc = bv_cache_.count(rb) > 0;
-            if (ra == rb) {
-                // Direct alias already resolved by subst_map_: share AIG wires directly!
-                Term* sub_target = (fa == fb) ? fa : nullptr;
-                Term* sub_src = (a != sub_target && b == sub_target) ? a :
-                                (b != sub_target && a == sub_target) ? b : nullptr;
-                if (sub_src && sub_target && bv_cache_.count(sub_src) == 0) {
-                    if (bv_merge_.merge(sub_target, sub_src, true)) {
-                        declared_consts_.insert(a);
-                        declared_consts_.insert(b);
-                    }
-                }
-                continue;
-            }
-            if (a_enc && b_enc) continue;
-            bool merged = b_enc ? bv_merge_.merge(rb, ra, true)
-                                : bv_merge_.merge(ra, rb, a_enc);
-            if (merged) {
-                declared_consts_.insert(a);
-                declared_consts_.insert(b);
-                if (cur_level_ == 0 && assertion_marks.empty() && !is_subst_def[k]) {
-                    skip_assert[k] = true;
-                }
-            }
-        }
+        merge_top_bv_equalities(new_rewritten, skip_assert, is_subst_def,
+                                cur_level_ == 0 && assertion_marks.empty());
     }
 
     // Expand & rewrite assumptions before encoding anything so a surviving non-eliminable
@@ -1612,6 +1258,509 @@ BvResult BvTheory::solve(std::span<Term* const> assertions,
     } catch (const BvTimeout&) {
         reset();
         return BvResult::UNKNOWN;
+    }
+}
+
+BvResult BvTheory::run_level0_preproc(std::vector<Term*>& work,
+                                      std::vector<bool>& skip_assert,
+                                      std::vector<bool>& is_subst_def,
+                                      bool can_elide,
+                                      bool run_elim_lambda,
+                                      std::string_view skeleton_backend) {
+    if (work.empty()) return BvResult::SAT;
+    auto should_cancel = [this]() -> bool {
+        return term_req_ && term_req_->is_termination_requested();
+    };
+    auto sync_masks = [&]() {
+        if (skip_assert.size() < work.size()) skip_assert.resize(work.size(), false);
+        if (is_subst_def.size() < work.size()) is_subst_def.resize(work.size(), false);
+    };
+
+    // Flatten top-level conjunctions before ripple-carry elimination, rewriting, and substitution.
+    {
+        const size_t orig_n = work.size();
+        std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_flat;
+        std::vector<Term*> st;
+        for (size_t k = 0; k < orig_n; ++k) {
+            Term* t = work[k];
+            while (t && t->is_annotated()) t = t->as_annot()->subterm();
+            if (!t) continue;
+            if (t->is_application() && t->as_app()->function()->name() == smtlib::AND &&
+                t->as_app()->num_params() >= 1) {
+                work[k] = th_.true_term();
+                st.push_back(t);
+                while (!st.empty()) {
+                    Term* cur = st.back();
+                    st.pop_back();
+                    while (cur && cur->is_annotated()) cur = cur->as_annot()->subterm();
+                    if (!cur || cur == th_.true_term()) continue;
+                    if (cur == th_.false_term()) return BvResult::UNSAT;
+                    if (cur->is_application() && cur->as_app()->function()->name() == smtlib::AND &&
+                        cur->as_app()->num_params() >= 1) {
+                        auto ps = cur->as_app()->parameters();
+                        for (size_t pi = ps.size(); pi > 0; --pi) st.push_back(ps[pi - 1]);
+                    } else if (seen_flat.insert(cur).second) {
+                        work.push_back(cur);
+                    }
+                }
+            } else {
+                seen_flat.insert(t);
+            }
+        }
+        sync_masks();
+    }
+
+    auto reflatten_and_at = [&](size_t k) {
+        if (skip_assert[k] || is_subst_def[k]) return;
+        Term* t = work[k];
+        while (t && t->is_annotated()) t = t->as_annot()->subterm();
+        if (!t || !t->is_application() || t->as_app()->function()->name() != smtlib::AND ||
+            t->as_app()->num_params() < 1) return;
+        work[k] = th_.true_term();
+        skip_assert[k] = true;
+        std::vector<Term*> st{t};
+        while (!st.empty()) {
+            Term* cur = st.back();
+            st.pop_back();
+            while (cur && cur->is_annotated()) cur = cur->as_annot()->subterm();
+            if (!cur || cur == th_.true_term()) continue;
+            if (cur->is_application() && cur->as_app()->function()->name() == smtlib::AND &&
+                cur->as_app()->num_params() >= 1) {
+                auto ps = cur->as_app()->parameters();
+                for (size_t pi = ps.size(); pi > 0; --pi) st.push_back(ps[pi - 1]);
+            } else {
+                work.push_back(cur);
+                skip_assert.push_back(false);
+                is_subst_def.push_back(false);
+            }
+        }
+    };
+
+    auto is_lit_term = [&](Term* t) noexcept {
+        return t == th_.true_term() || t == th_.false_term() || t->is_constant() ||
+               Theory::is_rm_const(t);
+    };
+
+    auto run_subst_loop = [&](bool skip_first_rewrite) -> int {
+        // Returns: -1 = cancelled/timeout, 0 = no change, 1 = changed, 2 = UNSAT
+        bool any_ch = false;
+        for (int pass = 0; pass < 12; ++pass) {
+            const bool need_rewrite = !(skip_first_rewrite && pass == 0);
+            std::vector<BatchSubstCand> cands;
+            std::unordered_map<Term*, size_t, TermPtrHash, TermPtrEq> cand_idx_of;
+            for (size_t k = 0; k < work.size(); ++k) {
+                if (should_cancel()) return -1;
+                if (skip_assert[k] || is_subst_def[k]) continue;
+                Term* rw = need_rewrite ? rewriter_.rewrite(work[k], subst_map_, term_req_) : work[k];
+                work[k] = rw;
+                if (rw == th_.false_term()) return 2;
+                reflatten_and_at(k);
+                if (skip_assert[k]) continue;
+                rw = work[k];
+                Term *var = nullptr, *rhs = nullptr;
+                bool is_direct = rewriter_.extract_substitution_candidate(rw, subst_map_, var, rhs);
+                if (!is_direct) {
+                    is_direct = rewriter_.extract_linear_bv_substitution(rw, subst_map_, var, rhs);
+                    if (is_direct) {
+                        rhs = rewriter_.rewrite(rhs, subst_map_, term_req_);
+                        if (rewriter_.occurs_in_with_subst(var, rhs, subst_map_)) {
+                            is_direct = false;
+                        }
+                    }
+                }
+                if (is_direct) {
+                    if (bv_cache_.count(var) && !bv_cache_.count(rhs) &&
+                        rhs->sort()->is_bitvec_sort() && rhs->is_application() &&
+                        rhs->as_app()->function()->num_params() == 0 &&
+                        rhs->as_app()->function()->is_uninterpreted() &&
+                        !rhs->as_app()->function()->is_defined() &&
+                        !subst_map_.count(rhs)) {
+                        std::swap(var, rhs);
+                    }
+                    auto [it, ins] = cand_idx_of.emplace(var, cands.size());
+                    if (ins) {
+                        cands.push_back({var, rhs, k});
+                    } else if (is_lit_term(rhs) && !is_lit_term(cands[it->second].rhs)) {
+                        cands[it->second] = {var, rhs, k};
+                    }
+                }
+            }
+            auto keep = filter_acyclic_substs(th_, cands, subst_map_);
+            bool this_ch = false;
+            for (size_t ci = 0; ci < cands.size(); ++ci) {
+                if (!keep[ci]) continue;
+                subst_map_.emplace(cands[ci].var, cands[ci].rhs);
+                subst_undo_.push_back(cands[ci].var);
+                declared_consts_.insert(cands[ci].var);
+                if (can_elide) skip_assert[cands[ci].idx] = true;
+                else is_subst_def[cands[ci].idx] = true;
+                this_ch = true;
+            }
+            if (!this_ch) break;
+            rewriter_.clear_cache();
+            any_ch = true;
+        }
+        if (any_ch) {
+            for (size_t k = 0; k < work.size(); ++k) {
+                if (should_cancel()) return -1;
+                if (!skip_assert[k] && !is_subst_def[k]) {
+                    work[k] = rewriter_.rewrite(work[k], subst_map_, term_req_);
+                    if (work[k] == th_.false_term()) return 2;
+                    reflatten_and_at(k);
+                }
+            }
+        }
+        return any_ch ? 1 : 0;
+    };
+
+    auto rewrite_all_active = [&]() -> bool {
+        rewriter_.clear_cache();
+        for (size_t k = 0; k < work.size(); ++k) {
+            if (should_cancel()) throw BvTimeout{};
+            if (!skip_assert[k] && !is_subst_def[k]) {
+                work[k] = rewriter_.rewrite(work[k], subst_map_, term_req_);
+                if (work[k] == th_.false_term()) return true;
+                reflatten_and_at(k);
+            }
+        }
+        return false;
+    };
+
+    BvPreproc::apply_ripple_carry_elim(
+        th_, work, skip_assert, &is_subst_def,
+        subst_map_, subst_undo_, declared_consts_, term_req_);
+    for (size_t k = 0; k < work.size(); ++k) {
+        if (should_cancel()) return BvResult::UNKNOWN;
+        if (!skip_assert[k]) {
+            work[k] = rewriter_.rewrite(work[k], subst_map_, term_req_);
+            if (work[k] == th_.false_term()) return BvResult::UNSAT;
+        }
+    }
+
+    int sr0 = run_subst_loop(/*skip_first_rewrite=*/true);
+    if (sr0 < 0) return BvResult::UNKNOWN;
+    if (sr0 == 2) return BvResult::UNSAT;
+
+    if (run_elim_lambda &&
+        BvPreproc::apply_elim_lambda(th_, work, skip_assert, &is_subst_def, term_req_)) {
+        if (rewrite_all_active()) return BvResult::UNSAT;
+    }
+    if (elim_bvudiv_ &&
+        BvPreproc::apply_elim_udiv(th_, work, skip_assert, &is_subst_def, term_req_)) {
+        sync_masks();
+        if (rewrite_all_active()) return BvResult::UNSAT;
+    }
+
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_backbone;
+    bool need_skeleton = true;
+    for (int outer = 0; outer < 6; ++outer) {
+        bool outer_changed = false;
+        if (outer > 0) {
+            int sr = run_subst_loop(/*skip_first_rewrite=*/false);
+            if (sr < 0) return BvResult::UNKNOWN;
+            if (sr == 2) return BvResult::UNSAT;
+            if (sr == 1) { outer_changed = true; need_skeleton = true; }
+        }
+        if (BvPreproc::apply_intro_pow2(th_, rewriter_, work, skip_assert, &is_subst_def, term_req_)) {
+            outer_changed = true;
+            if (rewrite_all_active()) return BvResult::UNSAT;
+        }
+        if (BvNormalize::normalize_assertions(th_, rewriter_, work, skip_assert, &is_subst_def, term_req_)) {
+            outer_changed = true;
+            need_skeleton = true;
+            if (rewrite_all_active()) return BvResult::UNSAT;
+        }
+        GaussResult gr = BvNormalize::gauss_elim_mod2w(
+            th_, rewriter_, work, skip_assert, is_subst_def,
+            subst_map_, subst_undo_, declared_consts_, term_req_);
+        if (gr == GaussResult::UNSAT) return BvResult::UNSAT;
+        if (gr == GaussResult::CHANGED) {
+            outer_changed = true;
+            need_skeleton = true;
+            if (rewrite_all_active()) return BvResult::UNSAT;
+        }
+        PreprocResult cr = BvPreproc::apply_concat_slice_subst(
+            th_, rewriter_, work, skip_assert, is_subst_def,
+            subst_map_, subst_undo_, declared_consts_, term_req_);
+        if (cr == PreprocResult::UNSAT) return BvResult::UNSAT;
+        if (cr == PreprocResult::CHANGED) {
+            outer_changed = true;
+            need_skeleton = true;
+            if (rewrite_all_active()) return BvResult::UNSAT;
+        }
+        for (int tpass = 0; tpass < 4; ++tpass) {
+            bool ch = false;
+            for (size_t k = 0; k < work.size(); ++k) {
+                if (should_cancel()) return BvResult::UNKNOWN;
+                if (skip_assert[k] || is_subst_def[k]) continue;
+                Term *var = nullptr, *rhs = nullptr;
+                if (rewriter_.extract_bv_ineq_tightening(work[k], subst_map_, var, rhs)) {
+                    subst_map_.emplace(var, rhs);
+                    subst_undo_.push_back(var);
+                    declared_consts_.insert(var);
+                    ch = true;
+                }
+            }
+            if (!ch) break;
+            outer_changed = true;
+            need_skeleton = true;
+            if (rewrite_all_active()) return BvResult::UNSAT;
+        }
+        if (BvPreproc::apply_bv_order_prop(th_, work, skip_assert, &is_subst_def, term_req_)) {
+            outer_changed = true;
+            need_skeleton = true;
+            if (rewrite_all_active()) return BvResult::UNSAT;
+        }
+        PreprocResult sir = BvPreproc::apply_shifted_interval_prop(
+            th_, work, skip_assert, &is_subst_def, term_req_);
+        if (sir == PreprocResult::UNSAT) return BvResult::UNSAT;
+        if (sir == PreprocResult::CHANGED) {
+            outer_changed = true;
+            need_skeleton = true;
+            if (rewrite_all_active()) return BvResult::UNSAT;
+        }
+        if (BvPreproc::apply_cond_swap_elim(th_, work, skip_assert, &is_subst_def, term_req_)) {
+            sync_masks();
+            outer_changed = true;
+            need_skeleton = true;
+            if (rewrite_all_active()) return BvResult::UNSAT;
+        }
+        if (work.size() >= 2) {
+            if (BvPreproc::apply_embedded_constraints(th_, work, skip_assert, &is_subst_def, term_req_)) {
+                outer_changed = true;
+                need_skeleton = true;
+                if (rewrite_all_active()) return BvResult::UNSAT;
+            }
+            if (need_skeleton) {
+                size_t before_sz = work.size();
+                if (BvPreproc::apply_skeleton_preproc(th_, work, skip_assert, skeleton_backend,
+                                                      &is_subst_def, &seen_backbone, term_req_)) {
+                    return BvResult::UNSAT;
+                }
+                sync_masks();
+                need_skeleton = false;
+                if (work.size() > before_sz) {
+                    outer_changed = true;
+                    for (size_t k = before_sz; k < work.size(); ++k) {
+                        work[k] = rewriter_.rewrite(work[k], subst_map_, term_req_);
+                        if (work[k] == th_.false_term()) return BvResult::UNSAT;
+                        reflatten_and_at(k);
+                    }
+                }
+            }
+        }
+        if (!outer_changed) break;
+    }
+    return BvResult::SAT;
+}
+
+void BvTheory::merge_top_bv_equalities(const std::vector<Term*>& work,
+                                       std::vector<bool>& skip_assert,
+                                       const std::vector<bool>& is_subst_def,
+                                       bool can_elide) {
+    auto is_bv_sym = [](Term* t) noexcept {
+        if (!t || !t->is_application() || !t->sort()->is_bitvec_sort()) return false;
+        auto* fn = t->as_app()->function();
+        return fn->num_params() == 0 && fn->is_uninterpreted() && !fn->is_defined();
+    };
+    auto follow_subst = [&](Term* t) -> Term* {
+        int guard = 0;
+        while (guard++ < 64) {
+            auto it = subst_map_.find(t);
+            if (it == subst_map_.end()) break;
+            t = it->second;
+        }
+        return t;
+    };
+    for (size_t k = 0; k < work.size(); ++k) {
+        if (skip_assert[k]) continue;
+        Term* rw = work[k];
+        while (rw && rw->is_annotated()) rw = rw->as_annot()->subterm();
+        if (!rw || !rw->is_application()) continue;
+        auto* app = rw->as_app();
+        if (app->function()->name() != smtlib::EQUALS || app->num_params() != 2) continue;
+        Term* a = app->param(0);
+        Term* b = app->param(1);
+        if (!is_bv_sym(a) || !is_bv_sym(b) || a == b) continue;
+        Term* fa = follow_subst(a);
+        Term* fb = follow_subst(b);
+        if (!is_bv_sym(fa) || !is_bv_sym(fb)) continue;
+        Term* ra = bv_merge_.find(fa);
+        Term* rb = bv_merge_.find(fb);
+        bool a_enc = bv_cache_.count(ra) > 0;
+        bool b_enc = bv_cache_.count(rb) > 0;
+        if (ra == rb) {
+            Term* sub_target = (fa == fb) ? fa : nullptr;
+            Term* sub_src = (a != sub_target && b == sub_target) ? a :
+                            (b != sub_target && a == sub_target) ? b : nullptr;
+            if (sub_src && sub_target && bv_cache_.count(sub_src) == 0) {
+                if (bv_merge_.merge(sub_target, sub_src, true)) {
+                    declared_consts_.insert(a);
+                    declared_consts_.insert(b);
+                }
+            }
+            continue;
+        }
+        if (a_enc && b_enc) continue;
+        bool merged = b_enc ? bv_merge_.merge(rb, ra, true)
+                            : bv_merge_.merge(ra, rb, a_enc);
+        if (merged) {
+            declared_consts_.insert(a);
+            declared_consts_.insert(b);
+            if (can_elide && !is_subst_def[k]) {
+                skip_assert[k] = true;
+            }
+        }
+    }
+}
+
+bool BvTheory::export_pure_bv_cnf(std::span<Term* const> assertions,
+                                  std::span<Term* const> objectives,
+                                  PureBvCnfExport& out) {
+    out = PureBvCnfExport{};
+    for (Term* obj : objectives) {
+        if (!obj || !obj->sort() || !obj->sort()->real_sort()->is_bitvec_sort() ||
+            obj->sort()->real_sort()->bitvec_width() == 0) {
+            return false;
+        }
+    }
+
+    class ClauseRecorderSatSolver final : public SatSolver {
+    public:
+        explicit ClauseRecorderSatSolver(std::vector<int32_t>& stream) : stream_(stream) {}
+        int32_t new_var() override { return ++num_vars_; }
+        void add(int32_t lit) override { stream_.push_back(lit); }
+        void assume(int32_t) override {}
+        int solve() override { return UNKNOWN; }
+        int32_t value(int32_t) const override { return 0; }
+        bool failed(int32_t) const override { return false; }
+        int32_t num_vars() const noexcept override { return num_vars_; }
+        std::string_view name() const noexcept override { return "recorder"; }
+    private:
+        std::vector<int32_t>& stream_;
+        int32_t num_vars_ = 0;
+    };
+
+    reset();
+    sat_ = std::make_unique<ClauseRecorderSatSolver>(out.cnf_stream);
+    backend_name_ = "recorder";
+    aig_ = std::make_unique<AigMgr>();
+    bb_ = std::make_unique<BitBlaster>(*aig_);
+    enc_ = std::make_unique<AigCnfEncoder>(*aig_, *sat_);
+    enc_->set_term_req(term_req_);
+    enc_->set_level_mode(AigCnfEncoder::LevelMode::PERMANENT);
+    work_steps_ = 0;
+
+    auto should_cancel = [this]() -> bool {
+        return term_req_ && term_req_->is_termination_requested();
+    };
+
+    try {
+        // 1) Expand define-fun definitions on assertions and run the shared level-0 BV pipeline.
+        std::vector<Term*> work;
+        work.reserve(assertions.size());
+        for (Term* a : assertions) {
+            if (should_cancel()) { reset(); out.timed_out = true; return true; }
+            Term* ea = a ? expand_definitions(th_, a, should_cancel) : th_.true_term();
+            if (!ea) { reset(); out.timed_out = true; return true; }
+            if (ea == th_.false_term()) { reset(); out.trivially_unsat = true; return true; }
+            if (ea != th_.true_term()) work.push_back(ea);
+        }
+
+        std::vector<bool> skip_assert(work.size(), false);
+        std::vector<bool> is_subst_def(work.size(), false);
+        BvResult pr = run_level0_preproc(work, skip_assert, is_subst_def,
+                                         /*can_elide=*/true, /*run_elim_lambda=*/false, "cadical");
+        if (pr == BvResult::UNSAT) { reset(); out.trivially_unsat = true; return true; }
+        if (pr == BvResult::UNKNOWN) { reset(); out.timed_out = true; return true; }
+        merge_top_bv_equalities(work, skip_assert, is_subst_def, /*can_elide=*/true);
+
+        // 2) Bit-blast active assertions into AIG and assert into the CNF recorder.
+        LetEnv empty;
+        for (size_t k = 0; k < work.size(); ++k) {
+            if (should_cancel()) { reset(); out.timed_out = true; return true; }
+            if (skip_assert[k]) continue;
+            Term* rw = work[k];
+            if (!rw || rw == th_.true_term()) continue;
+            if (rw == th_.false_term()) { reset(); out.trivially_unsat = true; return true; }
+            AigLit lit = encode_bool(rw, empty);
+            if (lit == AIG_FALSE) { reset(); out.trivially_unsat = true; return true; }
+            enc_->assert_aig(lit, 0);
+        }
+
+        // 3) Bit-blast all objectives under subst_map_ / bv_merge_.
+        std::vector<Bits> obj_aigs;
+        obj_aigs.reserve(objectives.size());
+        for (Term* obj : objectives) {
+            if (should_cancel()) { reset(); out.timed_out = true; return true; }
+            Term* eobj = expand_definitions(th_, obj, should_cancel);
+            if (!eobj) { reset(); out.timed_out = true; return true; }
+            Term* rw = rewriter_.rewrite(eobj, subst_map_, term_req_);
+            obj_aigs.push_back(encode_bv(rw, empty));
+        }
+
+        // 4) Bit-blast all user-declared nullary Bool/BitVec symbols for exact model recovery.
+        std::vector<std::pair<FunctionSymbol*, AigLit>> bool_aigs;
+        std::vector<std::pair<FunctionSymbol*, Bits>> bv_aigs;
+        for (FunctionSymbol* f : th_.all_declared_funs_order()) {
+            if (!f || f->num_params() != 0 || !f->is_uninterpreted() || f->is_defined() ||
+                f->is_intern() || f->is_constructor() || f->is_selector() || f->is_tester()) {
+                continue;
+            }
+            if (!f->name().empty() && f->name().rfind("@opt_", 0) == 0) continue;
+            Sort* rs = f->return_sort()->real_sort();
+            if (rs->is_bool_sort()) {
+                Term* rw = rewriter_.rewrite(th_.term(f), subst_map_, term_req_);
+                bool_aigs.emplace_back(f, encode_bool(rw, empty));
+            } else if (rs->is_bitvec_sort()) {
+                Term* rw = rewriter_.rewrite(th_.term(f), subst_map_, term_req_);
+                bv_aigs.emplace_back(f, encode_bv(rw, empty));
+            }
+        }
+
+        // 5) Eagerly blast all lazy wide BV operators so the exported CNF is exact without CEGAR.
+        for (size_t i = 0; i < lazy_bv_ops_.size(); ++i) {
+            if (should_cancel()) { reset(); out.timed_out = true; return true; }
+            if (lazy_bv_ops_[i].blasted) continue;
+            Bits exact = blast_lazy_bv_op(lazy_bv_ops_[i]);
+            enc_->assert_aig(bb_->bv_eq(lazy_bv_ops_[i].out_bits, exact), 0);
+            lazy_bv_ops_[i].blasted = true;
+        }
+
+        // Soundness guard: refuse export if any non-pure-BV construct leaked into AIG encoding.
+        if (!opaque_terms_.empty() || !array_solver_.selects().empty() ||
+            !array_solver_.stores().empty() || !array_solver_.consts().empty() ||
+            !array_solver_.lambdas().empty() || !fun_solver_.uf_apps().empty() ||
+            !deferred_fp_valid_lits_.empty()) {
+            reset();
+            return false;
+        }
+
+        // 6) Encode objective and declared-constant AIG wires to concrete non-zero SAT literals.
+        out.obj_lits.resize(obj_aigs.size());
+        for (size_t i = 0; i < obj_aigs.size(); ++i) {
+            out.obj_lits[i].reserve(obj_aigs[i].size());
+            for (AigLit bit : obj_aigs[i]) out.obj_lits[i].push_back(enc_->encode(bit));
+        }
+        out.bool_consts.reserve(bool_aigs.size());
+        for (const auto& [f, alit] : bool_aigs) {
+            out.bool_consts.emplace_back(f, enc_->encode(alit));
+        }
+        out.bv_consts.reserve(bv_aigs.size());
+        for (const auto& [f, bits] : bv_aigs) {
+            std::vector<int32_t> sls;
+            sls.reserve(bits.size());
+            for (AigLit bit : bits) sls.push_back(enc_->encode(bit));
+            out.bv_consts.emplace_back(f, std::move(sls));
+        }
+        out.num_vars = sat_->num_vars();
+
+        reset();
+        return true;
+    } catch (const BvTimeout&) {
+        reset();
+        out.timed_out = true;
+        return true;
     }
 }
 

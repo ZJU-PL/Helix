@@ -56,7 +56,7 @@ target_link_libraries(helix_ef PUBLIC helix_cdcl)
 add_library(helix_opt STATIC)
 add_library(Helix::opt ALIAS helix_opt)
 helix_configure_sublib(helix_opt)
-target_link_libraries(helix_opt PUBLIC helix_cdcl)
+target_link_libraries(helix_opt PUBLIC helix_cdcl Threads::Threads)
 
 add_library(helix_chc STATIC)
 add_library(Helix::chc ALIAS helix_chc)
