@@ -778,13 +778,24 @@ void HELIX_API Helix_optimize_set_params(Helix_context c, Helix_optimize o, Heli
     if (!o || !p) { to_ctx(c)->set_error(HELIX_INVALID_ARG, "null optimize handle or params"); return; }
     HELIX_API_TRY
         auto* ctx = to_ctx(c);
+        param_entries normalized;
+        normalized.reserve(to_params(p)->entries.size());
+        for (const auto& [raw_k, v] : to_params(p)->entries) {
+            std::string nk = to_lower_ascii(raw_k);
+            if (!nk.empty() && nk[0] == ':') nk.erase(nk.begin());
+            if (nk.rfind("opt.", 0) == 0) nk.erase(0, 4);
+            for (char& ch : nk) {
+                if (ch == '-') ch = '_';
+            }
+            normalized.emplace_back(std::move(nk), v);
+        }
         param_descrs_ref* d = mk_opt_param_descrs(ctx);
-        bool ok = validate_params(ctx, to_params(p)->entries, *d);
+        bool ok = validate_params(ctx, normalized, *d);
         if (ctx->user_ref_count()) { d->inc_ref(); d->dec_ref(); }
         if (!ok) return;
         auto& op = to_opt(o)->opt->params();
         auto next = op;
-        for (const auto& [k, v] : to_params(p)->entries) {
+        for (const auto& [k, v] : normalized) {
             if (k == "priority") {
                 std::string l = to_lower_ascii(param_val_as_string(ctx, v));
                 if (l != "lex" && l != "box" && l != "pareto") {

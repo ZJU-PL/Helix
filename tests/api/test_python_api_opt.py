@@ -1741,6 +1741,19 @@ class TestPythonOptimizeAPI(unittest.TestCase):
                 msg=pri,
             )
 
+        # 23. Optimize.set() accepts module-prefixed ('opt.*') and hyphenated parameter names (Z3 parity)
+        c_pr = helix.Context()
+        o_pr = helix.Optimize(ctx=c_pr)
+        o_pr.set("opt.priority", "box", "opt.maxsat-engine", "rc2", "opt.validate", True)
+        px, py = helix.Ints("px py", c_pr)
+        o_pr.add(px >= 0, py >= 0, px + py <= 6)
+        hpx = o_pr.maximize(px); hpy = o_pr.maximize(py)
+        self.assertEqual(o_pr.check(), helix.sat)
+        self.assertEqual(o_pr.upper(hpx).as_long(), 6)
+        self.assertEqual(o_pr.upper(hpy).as_long(), 6)
+        with self.assertRaises(helix.HelixException):
+            o_pr.set("opt.no_such_param", True)
+
 
 if __name__ == "__main__":
     unittest.main()
