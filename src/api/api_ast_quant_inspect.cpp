@@ -456,7 +456,8 @@ Helix_ast_kind HELIX_API Helix_get_ast_kind(Helix_context c, Helix_ast a) {
     if (r->kind == ast_kind_tag::FuncDecl) return HELIX_FUNC_DECL_AST;
     if (r->kind != ast_kind_tag::Term || !r->term) return HELIX_UNKNOWN_AST;
     switch (r->term->kind()) {
-        case TermKind::Constant: return HELIX_NUMERAL_AST;
+        case TermKind::Constant:
+            return r->term->as_const()->is_string() ? HELIX_UNKNOWN_AST : HELIX_NUMERAL_AST;
         case TermKind::Application: return HELIX_APP_AST;
         case TermKind::Variable: return HELIX_VAR_AST;
         case TermKind::Quantified: return HELIX_QUANTIFIER_AST;
@@ -531,7 +532,8 @@ Helix_func_decl HELIX_API Helix_get_app_decl(Helix_context c, Helix_app a) {
             Sort* s = t->sort();
             std::string_view nm = s->is_bitvec_sort() ? "bv"
                                 : (s->is_fp_sort() ? "fp"
-                                : (s->is_real_sort() ? "Real" : "Int"));
+                                : (s->is_finite_field_sort() ? "ff"
+                                : (s->is_real_sort() ? "Real" : "Int")));
             std::string wbuf;
             std::vector<std::string_view> idxs;
             if (s->is_bitvec_sort()) {

@@ -880,8 +880,7 @@ def is_app(a) -> bool:
     """Return True if `a` is a Helix function application or numeral constant."""
     if not isinstance(a, ExprRef):
         return False
-    k = _ast_kind(a.ctx, a)
-    return k in (HELIX_NUMERAL_AST, HELIX_APP_AST)
+    return bool(Helix_is_app(a.ctx_ref(), a.as_ast()))
 
 
 def is_const(a) -> bool:

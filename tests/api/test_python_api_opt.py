@@ -1687,6 +1687,37 @@ class TestPythonOptimizeAPI(unittest.TestCase):
         self.assertEqual(o_nm2.check(), helix.sat)
         self.assertEqual(o_nm2.upper(helix.OptimizeObjective(o_nm2, 0, True)).as_long(), 6)
 
+        # 21. String / Regex / DT-with-String / Array-of-String pretty-printing & translate() model str()
+        import gc
+        c_str = helix.Context()
+        o_str = helix.Optimize(ctx=c_str)
+        o_str.set(validate=True)
+        o_str.from_string(
+            "(declare-datatypes ((SPair 0)) (((mksp (fst Int) (snd String)))))\n"
+            "(declare-const sp SPair)\n"
+            "(declare-const s String)\n"
+            "(assert (>= (fst sp) 0)) (assert (<= (fst sp) 4))\n"
+            "(assert (str.contains s \"a\")) (assert (<= (str.len s) 3))\n"
+            "(assert (str.in_re (snd sp) (re.+ (str.to_re \"b\"))))\n"
+            "(maximize (fst sp))\n"
+        )
+        for a in o_str.assertions():
+            self.assertTrue(len(str(a)) > 0)
+        self.assertEqual(o_str.check(), helix.sat)
+        m_str = o_str.model()
+        self.assertIn("s =", str(m_str))
+        for d in m_str.decls():
+            if d.name() == "s":
+                self.assertFalse(helix.is_app(m_str[d]))
+                self.assertTrue(str(m_str[d]).startswith("\""))
+        c_str2 = helix.Context()
+        o_str2 = o_str.translate(c_str2)
+        del m_str, o_str, c_str
+        gc.collect()
+        self.assertIn("s =", str(o_str2.model()))
+        self.assertEqual(o_str2.check(), helix.sat)
+        self.assertEqual(o_str2.upper(helix.OptimizeObjective(o_str2, 0, True)).as_long(), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

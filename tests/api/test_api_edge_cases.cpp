@@ -286,6 +286,31 @@ void test_numerals_print_modes_and_debruijn() {
     check(!neg_app.is_numeral() && neg_app.is_app(), "unsimplified -5 is app");
     check(neg_app.simplify().is_numeral() && neg_app.simplify().get_numeral_int() == -5, "simplified -5 is numeral");
 
+    // String constants & annotated numerals: AST kind, is_numeral_ast, is_app, to_app must stay consistent!
+    {
+        Helix_ast_vector sv = Helix_parse_smtlib2_string(
+            c, "(declare-const s String)(assert (= s \"hello\"))");
+        check(sv != nullptr && Helix_ast_vector_size(c, sv) == 1, "parse string eq");
+        Helix_ast eq = Helix_ast_vector_get(c, sv, 0);
+        check(Helix_is_app(c, eq) && Helix_get_app_num_args(c, Helix_to_app(c, eq)) == 2, "eq is binary app");
+        Helix_ast lit = Helix_get_app_arg(c, Helix_to_app(c, eq), 1);
+        check(!Helix_is_numeral_ast(c, lit), "string literal is not a numeral");
+        check(!Helix_is_app(c, lit), "string literal is not an app");
+        check(Helix_get_ast_kind(c, lit) == HELIX_UNKNOWN_AST, "string literal ast kind != NUMERAL/APP");
+        check(std::string(Helix_ast_to_string(c, lit)) == "\"hello\"", "string literal sexpr");
+        Helix_ast_vector_dec_ref(c, sv);
+
+        Helix_ast_vector av = Helix_parse_smtlib2_string(
+            c, "(declare-const k Int)(assert (= k (! 5 :named five)))");
+        check(av != nullptr && Helix_ast_vector_size(c, av) == 1, "parse annotated numeral eq");
+        Helix_ast aeq = Helix_ast_vector_get(c, av, 0);
+        Helix_ast anum = Helix_get_app_arg(c, Helix_to_app(c, aeq), 1);
+        check(Helix_get_ast_kind(c, anum) == HELIX_ANNOTATED_AST, "annotated numeral kind is ANNOTATED");
+        check(!Helix_is_app(c, anum), "annotated numeral is not an app");
+        check(Helix_is_numeral_ast(c, anum), "annotated numeral is_numeral_ast unwraps annotation");
+        Helix_ast_vector_dec_ref(c, av);
+    }
+
     // 2. AST print modes: COMPLIANT vs CSE
     helix::expr x = c.int_const("x");
     helix::expr shared = (x + 1) * (x + 1);

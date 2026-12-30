@@ -1565,7 +1565,7 @@ bool HELIX_API Helix_is_app(Helix_context c, Helix_ast a) {
     HELIX_RESET_ERR_RET(c, false);
     if (!a || to_ast_ref(a)->kind != ast_kind_tag::Term) return false;
     Term* t = to_ast_ref(a)->term;
-    return t && (t->is_application() || is_numeral_term(t));
+    return t && (t->is_application() || (t->is_constant() && !t->as_const()->is_string()));
 }
 
 bool HELIX_API Helix_is_eq_ast(Helix_context c, Helix_ast t1, Helix_ast t2) {
