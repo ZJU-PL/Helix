@@ -724,4 +724,275 @@ void test_single_engine_uncapped_defaults() {
     ++g_passed;
 }
 
+void test_horn_quantifier_lifting_and_local_qe() {
+    std::string verr;
+
+    // 1. Existential quantifier inside transition constraint (`exists k. y = x + 2*k`):
+    //    prenex-lifted into clause variables in O(1), solvable by all CHC engines!
+    {
+        const std::string smt_sat = R"(
+            (set-logic HORN)
+            (declare-fun P (Int) Bool)
+            (assert (P 0))
+            (assert (forall ((x Int) (y Int))
+                (=> (and (P x) (exists ((k Int)) (and (>= k 0) (= y (+ x (* 2 k))))))
+                    (P y))))
+            (assert (forall ((x Int))
+                (=> (and (P x) (< x 0)) false)))
+        )";
+        for (const char* eng : {"auto", "spacer", "cegar", "kind", "tpa", "ice"}) {
+            Theory th;
+            th.set_logic(Logics::all_logic());
+            bool ok = false;
+            std::string err;
+            ChcProblem prob = parse_horn_script(th, smt_sat, ok, err);
+            CHECK_MSG(ok, std::string("parse exists-in-body [") + eng + "]: " + err);
+            CHECK_MSG(!prob.has_quantifiers_in_constraints(),
+                      "exists in transition constraint must be prenex-lifted to QF");
+            ChcSolver solver(th);
+            solver.params().engine = eng;
+            solver.params().timeout_ms = 5000;
+            ChcSolveResult r = solver.solve_problem(prob);
+            CHECK_MSG(r.status == LBool::SAT,
+                      std::string("exists-in-body SAT [") + eng + "] got " +
+                          std::string(lbool_to_string(r.status)) + " [" + r.reason_unknown + "]");
+            CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
+        }
+
+        // Unsafe variant with exists in body must produce a verified CEX
+        Theory th_u;
+        th_u.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem uprob = parse_horn_script(th_u, R"(
+            (set-logic HORN)
+            (declare-fun P (Int) Bool)
+            (assert (P 0))
+            (assert (forall ((x Int) (y Int))
+                (=> (and (P x) (exists ((k Int)) (and (>= k 1) (= y (+ x (* 2 k))))))
+                    (P y))))
+            (assert (forall ((x Int))
+                (=> (and (P x) (= x 6)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        CHECK(!uprob.has_quantifiers_in_constraints());
+        ChcSolver solver(th_u);
+        solver.params().engine = "auto";
+        ChcSolveResult ur = solver.solve_problem(uprob);
+        CHECK_MSG(ur.status == LBool::UNSAT, "exists-in-body UNSAT expected");
+        CHECK_MSG(ChcVerifier::verify_counterexample(uprob, ur.cex, verr), verr);
+    }
+
+    // 2. Negated `forall` inside query constraint: lifted to positive existential witness
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun P (Int) Bool)
+            (assert (P 0))
+            (assert (forall ((x Int)) (=> (P x) (P (+ x 1)))))
+            (assert (forall ((x Int))
+                (=> (and (P x) (not (forall ((k Int)) (=> (>= k 0) (>= (+ x k) 0)))))
+                    false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        CHECK_MSG(!prob.has_quantifiers_in_constraints(),
+                  "not (forall ...) in query constraint must lift to QF");
+        ChcSolver solver(th);
+        ChcSolveResult r = solver.solve_problem(prob);
+        CHECK_MSG(r.status == LBool::SAT, "negated forall query should be SAT");
+        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
+    }
+
+    // 3. DER (one-point equality) on `forall` + Bool case-split `forall`
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun P (Int) Bool)
+            (assert (P 0))
+            (assert (forall ((x Int) (y Int))
+                (=> (and (P x)
+                         (forall ((z Int)) (=> (= z (+ x 1)) (= y z)))
+                         (forall ((b Bool)) (=> b (>= y x))))
+                    (P y))))
+            (assert (forall ((x Int)) (=> (and (P x) (< x 0)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        CHECK_MSG(!prob.has_quantifiers_in_constraints(),
+                  "DER + Bool forall in transition must eliminate cleanly to QF");
+        ChcSolver solver(th);
+        ChcSolveResult r = solver.solve_problem(prob);
+        CHECK_MSG(r.status == LBool::SAT, "DER + Bool forall should be SAT");
+        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
+    }
+
+    // 4. Finite constant-bounded Int `forall` with chained comparison `(<= 0 i 3)` over Arrays
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun A ((Array Int Int) Int) Bool)
+            (assert (forall ((a (Array Int Int)))
+                (=> (and (forall ((i Int)) (=> (<= 0 i 3) (= (select a i) 0)))
+                         (forall ((j Int)) (=> (and (<= 5 j) (<= j 2)) false)))
+                    (A a 0))))
+            (assert (forall ((a (Array Int Int)) (k Int))
+                (=> (and (A a k) (>= k 0))
+                    (A (store a (+ k 4) 1) (+ k 1)))))
+            (assert (forall ((a (Array Int Int)) (k Int))
+                (=> (and (A a k) (distinct (select a 2) 0)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        CHECK_MSG(!prob.has_quantifiers_in_constraints(),
+                  "finite range (<= 0 i 3) and empty range (5 <= j <= 2) must eliminate to QF");
+        ChcSolver solver(th);
+        ChcSolveResult r = solver.solve_problem(prob);
+        CHECK_MSG(r.status == LBool::SAT, "finite-range array forall CHC should be SAT");
+        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
+    }
+
+    // 5. Exact LRA `forall` in transition constraint + `B -> A -> B` mixed `ite` pipeline
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun R (Real) Bool)
+            (assert (R 0.0))
+            (assert (forall ((x Real) (y Real) (z Real))
+                (=> (and (R x)
+                         (ite (forall ((eps Real)) (=> (and (> eps 0.0) (< eps 1.0)) (< x (+ y eps))))
+                              (exists ((d Real)) (and (>= d 0.0) (= z (+ y d))))
+                              false))
+                    (R z))))
+            (assert (forall ((x Real)) (=> (and (R x) (< x 0.0)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        CHECK_MSG(!prob.has_quantifiers_in_constraints(),
+                  "LRA forall inside ite condition + exists in branch must eliminate to QF");
+        ChcSolver solver(th);
+        ChcSolveResult r = solver.solve_problem(prob);
+        CHECK_MSG(r.status == LBool::SAT, "LRA forall + ite + exists should be SAT");
+        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
+    }
+
+    // 6. Exact Unit-FM LIA `forall`: both SAT (guarded `x <= y`) and UNSAT (vacuous when `x > y`)!
+    {
+        // 6a. With `x <= y`: `forall k. (x <= k <= y => k >= 0)` /\ `x <= y` <=> `0 <= x <= y` -> SAT!
+        Theory th_s;
+        th_s.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem sprob = parse_horn_script(th_s, R"(
+            (set-logic HORN)
+            (declare-fun L (Int) Bool)
+            (assert (L 0))
+            (assert (forall ((x Int) (y Int))
+                (=> (and (L x) (<= x y)
+                         (forall ((k Int)) (=> (and (<= x k) (<= k y)) (>= k 0))))
+                    (L y))))
+            (assert (forall ((x Int)) (=> (and (L x) (< x 0)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        CHECK_MSG(!sprob.has_quantifiers_in_constraints(), "unit-FM LIA forall must eliminate to QF");
+        ChcSolver solver_s(th_s);
+        ChcSolveResult sr = solver_s.solve_problem(sprob);
+        CHECK_MSG(sr.status == LBool::SAT, "unit-FM guarded LIA forall should be SAT");
+        CHECK_MSG(ChcVerifier::verify_solution(sprob, sr.solution, verr), verr);
+
+        // 6b. Without `x <= y`: when x=1, y=-1 the forall is vacuously true, so L(-1) is reachable -> UNSAT!
+        Theory th_u;
+        th_u.set_logic(Logics::all_logic());
+        ChcProblem uprob = parse_horn_script(th_u, R"(
+            (set-logic HORN)
+            (declare-fun L (Int) Bool)
+            (assert (L 1))
+            (assert (forall ((x Int) (y Int))
+                (=> (and (L x)
+                         (forall ((k Int)) (=> (and (<= x k) (<= k y)) (>= k 0))))
+                    (L y))))
+            (assert (forall ((x Int)) (=> (and (L x) (< x 0)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        CHECK(!uprob.has_quantifiers_in_constraints());
+        ChcSolver solver_u(th_u);
+        ChcSolveResult ur = solver_u.solve_problem(uprob);
+        CHECK_MSG(ur.status == LBool::UNSAT, "unit-FM unguarded vacuous LIA forall must be UNSAT");
+        CHECK_MSG(ChcVerifier::verify_counterexample(uprob, ur.cex, verr), verr);
+    }
+
+    // 7. Soundness guards: non-eliminable quantifiers & quantified background axioms MUST stay intact!
+    {
+        // 7a. Symbolic-bound Array `forall` stays quantified
+        Theory th1;
+        th1.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem p1 = parse_horn_script(th1, R"(
+            (set-logic HORN)
+            (declare-fun P ((Array Int Int) Int) Bool)
+            (assert (forall ((a (Array Int Int)) (n Int))
+                (=> (forall ((i Int)) (=> (and (<= 0 i) (< i n)) (= (select a i) 0)))
+                    (P a n))))
+            (assert (forall ((a (Array Int Int)) (n Int))
+                (=> (and (P a n) (> n 0) (distinct (select a 0) 0)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        CHECK_MSG(p1.has_quantifiers_in_constraints(),
+                  "unbounded symbolic array forall must NOT be dropped");
+
+        // 7b. Non-unit LIA `forall` (coeff 2) stays quantified (never unsoundly apply real FM!)
+        Theory th2;
+        th2.set_logic(Logics::all_logic());
+        ChcProblem p2 = parse_horn_script(th2, R"(
+            (set-logic HORN)
+            (declare-fun P (Int) Bool)
+            (assert (P 1))
+            (assert (forall ((x Int))
+                (=> (and (P x) (forall ((k Int)) (distinct (* 2 k) x)))
+                    (P (+ x 2)))))
+            (assert (forall ((x Int)) (=> (and (P x) (= x 0)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        CHECK_MSG(p2.has_quantifiers_in_constraints(),
+                  "non-unit LIA forall must NOT be unsoundly eliminated");
+
+        // 7c. Quantified background axiom on uninterpreted function `f` stays quantified
+        //     (never wrongly converted into an UNSAT 0-body query!)
+        Theory th3;
+        th3.set_logic(Logics::all_logic());
+        ChcProblem p3 = parse_horn_script(th3, R"(
+            (set-logic HORN)
+            (declare-fun f (Int) Int)
+            (declare-fun P (Int) Bool)
+            (assert (forall ((x Int)) (>= (f x) 0)))
+            (assert (P 0))
+            (assert (forall ((x Int)) (=> (P x) (P (+ x (f x))))))
+            (assert (forall ((x Int)) (=> (and (P x) (< x 0)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+        CHECK_MSG(p3.has_quantifiers_in_constraints(),
+                  "quantified background axiom on uninterpreted f must stay intact");
+        ChcSolver solver3(th3);
+        ChcSolveResult r3 = solver3.solve_problem(p3);
+        CHECK_MSG(r3.status == LBool::UNKNOWN && r3.reason_unknown == "quantified-constraint",
+                  "ChcSolver must safely report quantified-constraint on quantified bg axiom");
+    }
+
+    std::cout << "[PASS] test_horn_quantifier_lifting_and_local_qe\n";
+    ++g_passed;
+}
+
 } // namespace helix_chc_test
