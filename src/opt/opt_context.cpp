@@ -52,8 +52,10 @@ void OptContext::clear_iterators() {
 void OptContext::reset_objective_bounds() {
     for (auto& obj : objectives_) {
         if (obj.kind == ObjKind::MaxSmt) {
+            Rational total = Rational::zero();
+            for (const auto& sc : obj.softs) total = total.add(sc.weight);
             obj.lower = OptValue::zero();
-            obj.upper = OptValue::zero();
+            obj.upper = OptValue::from_rational(total);
         } else {
             obj.lower = OptValue::neg_inf();
             obj.upper = OptValue::pos_inf();
@@ -559,6 +561,7 @@ OptSmtConfig OptContext::make_optsmt_cfg(WorkerState& ws, bool enable_hooks) {
     OptSmtConfig cfg;
     cfg.bisect_rounds = params_.bisect_rounds;
     cfg.timeout_ms = params_.timeout_ms;
+    cfg.rlimit = params_.rlimit;
     cfg.engine = params_.optsmt_engine;
     if (enable_hooks && (on_model_cb_ || params_.dump_models || !params_.solution_prefix.empty())) {
         cfg.on_model = [this, &ws](const OptModelSnapshot& wsnap) {

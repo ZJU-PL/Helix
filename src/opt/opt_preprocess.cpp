@@ -587,7 +587,7 @@ bool try_solve_minmax_of_sums(HelixSolver& w,
     local_cfg.drain_extra_hard = nullptr;
 
     MaxSmtResult mr;
-    if (local_cfg.enable_sat && is_pure_propositional_problem(rew_hard, softs)) {
+    if (local_cfg.enable_sat && local_cfg.rlimit == 0 && is_pure_propositional_problem(rew_hard, softs)) {
         bool fallback = false;
         std::vector<Term*> extra;
         mr = solve_sat_maxsmt(th, rew_hard, softs, maxsat_engine, local_cfg, fallback, extra);

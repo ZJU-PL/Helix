@@ -29,6 +29,7 @@ struct OptSmtResult {
 struct OptSmtConfig {
     uint32_t bisect_rounds = 64;
     int64_t timeout_ms = 0; // Cumulative wall-clock budget for this optimization call (0 = unlimited)
+    int64_t rlimit = 0;     // Reproducible resource limit mirrored from OptParams (0 = unlimited)
     std::string engine = "basic"; // "basic" | "symba"
     OptOnModelCallback on_model;
     OptDrainExtraHardCallback drain_extra_hard;

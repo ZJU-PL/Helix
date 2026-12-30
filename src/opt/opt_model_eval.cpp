@@ -725,6 +725,20 @@ void OptContext::validate_result(LBool status, const std::vector<Term*>& assumpt
     if (status == LBool::UNKNOWN) {
         if (model_.available) {
             check_constraints(model_, "unknown incumbent model");
+            if (params_.priority != "box" && objectives_.size() == 1 &&
+                !objectives_[0].lower.has_eps() && !objectives_[0].upper.has_eps()) {
+                check_obj_in_snap(model_, 0, "unknown incumbent model");
+            }
+        }
+        if (params_.priority == "box") {
+            for (size_t i = 0; i < objectives_.size() && i < box_models_.size(); ++i) {
+                if (!box_models_[i].available) continue;
+                std::string lbl = "unknown box model[" + std::to_string(i) + "]";
+                check_constraints(box_models_[i], lbl);
+                if (!objectives_[i].lower.has_eps() && !objectives_[i].upper.has_eps()) {
+                    check_obj_in_snap(box_models_[i], i, lbl);
+                }
+            }
         }
         return;
     }

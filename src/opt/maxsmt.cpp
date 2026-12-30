@@ -26,7 +26,9 @@ MaxSmtResult solve_linear(HelixSolver& s,
                           bool use_pb_cost) {
     MaxSmtResult res;
     Theory& th = s.theory();
-    Rational best = Rational::zero();
+    Rational total_w = Rational::zero();
+    for (const auto& sc : softs) total_w = total_w.add(sc.weight);
+    Rational best = total_w;
     bool have_model = false;
     uint64_t aux_ctr = 0;
     std::vector<Term*> persisted_extra;
@@ -78,14 +80,9 @@ MaxSmtResult solve_linear(HelixSolver& s,
         while (true) {
             LBool r = s.check_sat();
             if (r == LBool::UNKNOWN) {
-                if (!have_model) {
-                    res.status = LBool::UNKNOWN;
-                    res.reason_unknown = opt_reason_to_string(s.reason_unknown());
-                    return res;
-                }
                 res.status = LBool::UNKNOWN;
                 res.lower = OptValue::zero();
-                res.upper = OptValue::from_rational(best);
+                res.upper = OptValue::from_rational(have_model ? best : total_w);
                 res.reason_unknown = opt_reason_to_string(s.reason_unknown());
                 return res;
             }
@@ -614,11 +611,6 @@ MaxSmtResult solve_core_guided(HelixSolver& s,
 
                 LBool r = s.check_sat_assuming(assumps);
                 if (r == LBool::UNKNOWN) {
-                    if (!have_model) {
-                        res.status = LBool::UNKNOWN;
-                        res.reason_unknown = opt_reason_to_string(s.reason_unknown());
-                        return res;
-                    }
                     res.status = LBool::UNKNOWN;
                     res.lower = OptValue::from_rational(best_lb());
                     res.upper = OptValue::from_rational(upper);
@@ -1204,7 +1196,7 @@ MaxSmtResult solve_maxsmt(HelixSolver& base_solver,
     bool use_pb_cost = pure_prop;
 
     // Fast path: route pure propositional / PB MaxSAT directly to external SAT backend (CaDiCaL/Kissat/CMS)!
-    if (cfg.enable_sat && pure_prop && !raw_softs.empty()) {
+    if (cfg.enable_sat && cfg.rlimit == 0 && pure_prop && !raw_softs.empty()) {
         std::vector<Term*> eff_hard = hard_asserts;
         if (max_cost_bound && max_cost_bound->is_finite()) {
             eff_hard.push_back(build_pb_cost_bound(base_solver.theory(), raw_softs, max_cost_bound->finite, false));

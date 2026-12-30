@@ -4020,6 +4020,117 @@ static void test_opt_z3_audit_regressions() {
             CHECK(opt.optimize({p}) == LBool::UNSAT);
             CHECK(opt.get_unsat_core().size() == 2);
         }
+
+        // (d) Interrupt-and-recover regressions:
+        //     - box UNKNOWN must NOT leave box_active_=true (re-solve cleanly on budget restore!)
+        //     - OBV under rlimit>0 must snapshot improved incumbent model so validate=true never sees stale b=0 < lower
+        //     - MaxSMT UNKNOWN before first model must report sound [lower, total_weight] (not [0, 0]) and respect rlimit
+        //     - SMT-LIB2 hook_opt_optimize must expose incumbent model on UNKNOWN when available
+        {
+            // (d1) Mixed MaxSMT + Int + BV16 box with rlimit=1..15 -> UNKNOWN -> restore rlimit=0 -> exact SAT
+            Theory th;
+            th.set_logic(Logics::all_logic());
+            OptContext opt(th);
+            opt.params().priority = "box";
+            opt.params().optsmt_engine = "basic";
+            opt.params().maxsat_engine = "rc2bin";
+            opt.params().enable_sat = true;
+            opt.params().validate = true;
+            Term* x = mk_int_const(th, "ir_x");
+            Term* y = mk_int_const(th, "ir_y");
+            Term* b = mk_bv_const(th, "ir_b", 16);
+            std::vector<Term*> ps;
+            for (int i = 0; i < 6; ++i) ps.push_back(mk_bool_const(th, "ir_p" + std::to_string(i)));
+            opt.add_hard(mk_bin(th, smtlib::GEQ, x, th.numeral(BigInt(0), th.int_sort())));
+            opt.add_hard(mk_bin(th, smtlib::LEQ, x, th.numeral(BigInt(15), th.int_sort())));
+            opt.add_hard(mk_bin(th, smtlib::GEQ, y, th.numeral(BigInt(0), th.int_sort())));
+            opt.add_hard(mk_bin(th, smtlib::LEQ, y, th.numeral(BigInt(15), th.int_sort())));
+            opt.add_hard(mk_bin(th, smtlib::LEQ, mk_bin(th, smtlib::PLUS, x, y), th.numeral(BigInt(20), th.int_sort())));
+            opt.add_hard(mk_bin(th, smtlib::BVULE, b, th.bitvec_const(BigInt(50000), 16)));
+            for (int i = 0; i < 6; ++i) {
+                opt.add_hard(th.mk_implies(ps[i], mk_bin(th, smtlib::LEQ, mk_bin(th, smtlib::PLUS, x, y),
+                                                         th.numeral(BigInt(10 + i), th.int_sort()))));
+                opt.add_soft(ps[i], Rational::value_of(i + 1, 1), "mg");
+            }
+            unsigned hx = opt.add_objective(x, true);
+            unsigned hb = opt.add_objective(b, true);
+
+            for (int64_t rl : {1, 5, 15, 40}) {
+                opt.clear_iterators();
+                opt.params().rlimit = rl;
+                opt.params().timeout_ms = 0;
+                LBool ri = opt.optimize();
+                CHECK(ri == LBool::SAT || ri == LBool::UNKNOWN);
+                // If UNKNOWN, box_active_ must be false so restoring rlimit=0 immediately re-solves cleanly!
+                if (ri == LBool::UNKNOWN) {
+                    opt.params().rlimit = 0;
+                    opt.params().timeout_ms = 4000;
+                    CHECK(opt.optimize() == LBool::SAT);
+                    CHECK(opt.get_upper_value(0) == OptValue::zero());
+                    CHECK(opt.get_upper_value(hx) == OptValue::from_rational(Rational::value_of(15, 1)));
+                    CHECK(opt.get_upper_value(hb) == OptValue::from_rational(Rational::value_of(50000, 1)));
+                }
+            }
+        }
+        {
+            // (d2) Symba LIRA box interrupted by rlimit=1 -> restore rlimit=0 (WITHOUT push/pop!) -> exact SAT
+            Theory th;
+            th.set_logic(Logics::all_logic());
+            OptContext opt(th);
+            opt.params().priority = "box";
+            opt.params().optsmt_engine = "symba";
+            opt.params().validate = true;
+            Term* x0 = mk_int_const(th, "sb_x0");
+            Term* x1 = mk_int_const(th, "sb_x1");
+            Term* r = mk_real_const(th, "sb_r");
+            opt.add_hard(mk_bin(th, smtlib::GEQ, x0, th.numeral(BigInt(0), th.int_sort())));
+            opt.add_hard(mk_bin(th, smtlib::LEQ, x0, th.numeral(BigInt(12), th.int_sort())));
+            opt.add_hard(mk_bin(th, smtlib::GEQ, x1, th.numeral(BigInt(0), th.int_sort())));
+            opt.add_hard(mk_bin(th, smtlib::LEQ, x1, th.numeral(BigInt(12), th.int_sort())));
+            opt.add_hard(mk_bin(th, smtlib::LEQ, mk_bin(th, smtlib::PLUS, x0, x1), th.numeral(BigInt(18), th.int_sort())));
+            opt.add_hard(mk_bin(th, smtlib::GEQ, r, th.decimal("0.0")));
+            opt.add_hard(mk_bin(th, smtlib::LEQ, r, th.decimal("7.0")));
+            unsigned h0 = opt.add_objective(x0, true);
+            unsigned h1 = opt.add_objective(x1, true);
+            unsigned h2 = opt.add_objective(r, true);
+
+            opt.params().rlimit = 1;
+            LBool ri = opt.optimize();
+            CHECK(ri == LBool::UNKNOWN || ri == LBool::SAT);
+            opt.params().rlimit = 0;
+            opt.params().timeout_ms = 4000;
+            if (ri == LBool::SAT) opt.clear_iterators();
+            CHECK(opt.optimize() == LBool::SAT);
+            CHECK(opt.get_upper_value(h0) == OptValue::from_rational(Rational::value_of(12, 1)));
+            CHECK(opt.get_upper_value(h1) == OptValue::from_rational(Rational::value_of(12, 1)));
+            CHECK(opt.get_upper_value(h2) == OptValue::from_rational(Rational::value_of(7, 1)));
+        }
+        {
+            // (d3) MaxSMT rlimit=1 before first model must respect rlimit and report upper == total_weight (not 0)
+            Theory th;
+            th.set_logic(Logics::all_logic());
+            OptContext opt(th);
+            opt.params().enable_sat = true;
+            opt.params().maxsat_engine = "maxres";
+            opt.params().validate = true;
+            Term* p0 = mk_bool_const(th, "rl_p0");
+            Term* p1 = mk_bool_const(th, "rl_p1");
+            opt.add_hard(th.mk_or(th.mk_not(p0), th.mk_not(p1)));
+            unsigned hs = opt.add_soft(p0, Rational::value_of(5, 1), "g");
+            opt.add_soft(p1, Rational::value_of(3, 1), "g");
+            opt.params().rlimit = 1;
+            LBool ri = opt.optimize();
+            CHECK(ri == LBool::UNKNOWN || ri == LBool::SAT);
+            if (ri == LBool::UNKNOWN) {
+                CHECK(!(opt.get_upper_value(hs) < opt.get_lower_value(hs)));
+                // Without a model, upper must not falsely claim 0 < optimal cost 3!
+                CHECK(opt.get_upper_value(hs) >= OptValue::from_rational(Rational::value_of(3, 1)));
+            }
+            opt.params().rlimit = 0;
+            CHECK(opt.optimize() == LBool::SAT);
+            CHECK(opt.get_lower_value(hs) == OptValue::from_rational(Rational::value_of(3, 1)));
+            CHECK(opt.get_upper_value(hs) == OptValue::from_rational(Rational::value_of(3, 1)));
+        }
     }
 
     std::cout << "[PASS] test_opt_z3_audit_regressions\n";

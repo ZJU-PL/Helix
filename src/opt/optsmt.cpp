@@ -271,7 +271,7 @@ OptSmtResult optimize_bv_max(HelixSolver& s, Term* obj, const OptSmtConfig& cfg,
         bool model_dirty = false;
         auto flush_pending = [&]() {
             if (pending_asserts.empty()) return;
-            if (!has_callback && cfg.timeout_ms > 0 && model_live && model_dirty) {
+            if (!has_callback && (cfg.timeout_ms > 0 || cfg.rlimit > 0) && model_live && model_dirty) {
                 save_model(s, res);
                 model_dirty = false;
             }
@@ -321,6 +321,10 @@ OptSmtResult optimize_bv_max(HelixSolver& s, Term* obj, const OptSmtConfig& cfg,
                 s.assert_term(mk_bv_bit_eq(th, obj, bit, false));
                 model_live = false;
             } else {
+                if (!has_callback && model_live && model_dirty) {
+                    save_model(s, res);
+                    model_dirty = false;
+                }
                 res.status = LBool::UNKNOWN;
                 res.lower = OptValue::from_rational(Rational::value_of(cur));
                 res.upper = OptValue::from_rational(Rational::value_of(hi));

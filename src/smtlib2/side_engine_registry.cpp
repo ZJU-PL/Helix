@@ -334,6 +334,7 @@ OptSolveResult hook_opt_optimize(ErasedEngineSlot& slot,
     if (out.status == LBool::SAT) {
         out.model_available = ctx->get_model().available;
     } else if (out.status == LBool::UNKNOWN) {
+        out.model_available = ctx->get_model().available;
         out.reason_unknown = ctx->reason_unknown();
     }
     return out;

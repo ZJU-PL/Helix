@@ -1586,6 +1586,64 @@ class TestPythonOptimizeAPI(unittest.TestCase):
         self.assertEqual(o_cm.check(cm_a), helix.unsat)
         self.assertEqual({str(x) for x in o_cm.unsat_core()}, {"a", "t"})
 
+        # 18. Interrupt-and-recover (without push/pop), mid-push translate()+pop(), and edge weights/objectives.
+        c_ir = helix.Context()
+        o_ir = helix.Optimize(ctx=c_ir)
+        o_ir.set(priority="box", optsmt_engine="symba", maxsat_engine="rc2bin", validate=True)
+        ir_x, ir_y = helix.Ints("x y", c_ir)
+        ir_b = helix.BitVec("b", 16, c_ir)
+        ir_p = helix.Bool("p", c_ir)
+        o_ir.add(ir_x >= 0, ir_x <= 15, ir_y >= 0, ir_y <= 15, ir_x + ir_y <= 20, helix.ULE(ir_b, 50000))
+        o_ir.add(helix.Implies(ir_p, ir_x <= 5))
+        hs_ir = o_ir.add_soft(ir_p, 4, id="g")
+        hx_ir = o_ir.maximize(ir_x)
+        hb_ir = o_ir.maximize(ir_b)
+        for rl in (1, 5, 20):
+            o_ir.add(helix.BoolVal(True, c_ir))
+            o_ir.set(rlimit=rl, timeout=0)
+            ri = o_ir.check()
+            self.assertIn(ri, (helix.sat, helix.unknown))
+            o_ir.set(rlimit=0, timeout=4000)
+            if ri == helix.sat:
+                o_ir.add(helix.BoolVal(True, c_ir))
+            self.assertEqual(o_ir.check(), helix.sat)
+            self.assertEqual(o_ir.upper(hs_ir).as_long(), 0)
+            self.assertEqual(o_ir.upper(hx_ir).as_long(), 15)
+            self.assertEqual(o_ir.upper(hb_ir).as_long(), 50000)
+
+        # translate() while inside push() -> pop() -> re-solve + weight-0 & huge rational weights
+        c_tr = helix.Context()
+        o_tr = helix.Optimize(ctx=c_tr)
+        o_tr.set(priority="box", bv_box_engine="bit_level", bv_box_threads=4, validate=True)
+        tb0, tb1 = helix.BitVecs("b0 b1", 16, c_tr)
+        o_tr.add(helix.ULE(tb0, 200), helix.ULE(tb1, 150))
+        o_tr.push()
+        o_tr.add(helix.ULE(tb0, 80))
+        o_tr.maximize(tb0); o_tr.minimize(tb1)
+        self.assertEqual(o_tr.check(), helix.sat)
+        c_tr2 = helix.Context()
+        o_tr2 = o_tr.translate(c_tr2)
+        o_tr2.set(validate=True)
+        o_tr2.pop()
+        tx2 = helix.Int("x2", c_tr2)
+        o_tr2.add(tx2 >= 0, tx2 <= 9)
+        htx2 = o_tr2.maximize(tx2)
+        self.assertEqual(o_tr2.check(), helix.sat)
+        self.assertEqual(o_tr2.upper(htx2).as_long(), 9)
+
+        c_ew = helix.Context()
+        o_ew = helix.Optimize(ctx=c_ew)
+        o_ew.set(validate=True)
+        o_ew.from_string(
+            "(declare-const p Bool)(declare-const q Bool)(assert (not (and p q)))"
+            "(assert-soft p :weight 0 :id g0)"
+            "(assert-soft p :weight (/ 1 3) :id g1)"
+            "(assert-soft q :weight (/ 1 7) :id g1)"
+        )
+        self.assertEqual(o_ew.check(), helix.sat)
+        self.assertEqual(_val_tuple_from_helix(o_ew.upper_values(helix.OptimizeObjective(o_ew, 0, True))), (0, Fraction(0), 0))
+        self.assertEqual(_val_tuple_from_helix(o_ew.upper_values(helix.OptimizeObjective(o_ew, 1, True))), (0, Fraction(1, 7), 0))
+
 
 if __name__ == "__main__":
     unittest.main()

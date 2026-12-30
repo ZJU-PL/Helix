@@ -42,7 +42,8 @@ void OptContext::build_eff_hard_assumps(const std::vector<Term*>& assumptions,
 bool OptContext::try_solve_direct_sat_fast_path(const std::vector<Term*>& assumptions,
                                                 bool need_assumps,
                                                 LBool& out_res) {
-    if (!params_.enable_sat || params_.incremental || params_.priority == "pareto") {
+    if (!params_.enable_sat || params_.incremental || params_.priority == "pareto" ||
+        params_.rlimit != 0) {
         return false;
     }
     if (objectives_.size() > 1) return false;
@@ -288,7 +289,7 @@ bool OptContext::try_solve_bv_box_bit_level(WorkerState* ws,
                 if (bm.available) { model_ = bm; break; }
             }
         }
-        box_active_ = (objectives_.size() > 1);
+        box_active_ = (overall == LBool::SAT && objectives_.size() > 1);
         box_index_ = box_active_ ? 1 : 0;
         box_assumps_ = assumptions;
         if (model_.available) emit_model_hooks(model_);
@@ -804,7 +805,7 @@ LBool OptContext::execute_box(WorkerState& ws, const std::vector<Term*>& assumpt
                     if (bm.available) { model_ = bm; break; }
                 }
             }
-            box_active_ = (n_obj > 1);
+            box_active_ = (overall == LBool::SAT && n_obj > 1);
             box_index_ = box_active_ ? 1 : 0;
         }
     };
