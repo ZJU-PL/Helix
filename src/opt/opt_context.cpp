@@ -2947,6 +2947,12 @@ LBool OptContext::execute_box(WorkerState& ws, const std::vector<Term*>& assumpt
             spec_to_obj.push_back(i);
         }
         if (specs.size() >= 2) {
+            if (!clamp_box_budget()) {
+                overall = LBool::UNKNOWN;
+                reason_unknown_ = "timeout";
+                finalize_box_state();
+                return overall;
+            }
             ++stats_.solver_checks;
             auto sr = optimize_box_symba(w, specs, cfg);
             OptModelSnapshot fallback_snap;
@@ -3017,7 +3023,9 @@ LBool OptContext::execute_box(WorkerState& ws, const std::vector<Term*>& assumpt
 
     const LBool pre_overall = overall;
     const std::string pre_reason = reason_unknown_;
-    while (true) {
+    constexpr uint32_t kMaxBoxRestarts = 64;
+    bool exhausted_restarts = true;
+    for (uint32_t box_round = 0; box_round < kMaxBoxRestarts; ++box_round) {
         overall = pre_overall;
         reason_unknown_ = pre_reason;
         bool need_restart = false;
@@ -3139,7 +3147,14 @@ LBool OptContext::execute_box(WorkerState& ws, const std::vector<Term*>& assumpt
                 }
             }
         }
-        if (!need_restart) break;
+        if (!need_restart) {
+            exhausted_restarts = false;
+            break;
+        }
+    }
+    if (exhausted_restarts) {
+        overall = LBool::UNKNOWN;
+        reason_unknown_ = "box callback restart limit reached";
     }
 
     finalize_box_state();
@@ -3479,10 +3494,50 @@ std::string OptContext::to_string() const {
     if (!params_.logic.empty()) {
         os << "(set-logic " << params_.logic << ")\n";
     }
+    std::vector<SortSymbol*> dt_sorts;
     for (const auto& e : th_.declared_sorts()) {
-        if (!e.value->is_internal() && !e.value->is_datatype()) {
+        if (e.value->is_internal()) continue;
+        if (e.value->is_datatype()) {
+            dt_sorts.push_back(e.value);
+        } else {
             os << "(declare-sort " << print_term::quote_identifier(e.key) << " " << e.value->num_params() << ")\n";
         }
+    }
+    if (!dt_sorts.empty()) {
+        os << "(declare-datatypes (";
+        for (size_t i = 0; i < dt_sorts.size(); ++i) {
+            if (i > 0) os << " ";
+            os << "(" << print_term::quote_identifier(dt_sorts[i]->name()) << " "
+               << dt_sorts[i]->num_params() << ")";
+        }
+        os << ") (";
+        for (size_t i = 0; i < dt_sorts.size(); ++i) {
+            if (i > 0) os << " ";
+            SortSymbol* ds = dt_sorts[i];
+            const bool has_par = !ds->dt_params().empty();
+            if (has_par) {
+                os << "(par (";
+                for (size_t pi = 0; pi < ds->dt_params().size(); ++pi) {
+                    if (pi > 0) os << " ";
+                    os << print_term::quote_identifier(ds->dt_params()[pi]->name());
+                }
+                os << ") ";
+            }
+            os << "(";
+            for (size_t ci = 0; ci < ds->dt_constructors().size(); ++ci) {
+                if (ci > 0) os << " ";
+                const auto& dc = ds->dt_constructors()[ci];
+                os << "(" << print_term::quote_identifier(dc.name);
+                for (size_t si = 0; si < dc.selectors.size(); ++si) {
+                    os << " (" << print_term::quote_identifier(dc.selectors[si]) << " "
+                       << dc.selector_sorts[si]->to_string() << ")";
+                }
+                os << ")";
+            }
+            os << ")";
+            if (has_par) os << ")";
+        }
+        os << "))\n";
     }
     for (FunctionSymbol* f : th_.all_declared_funs_order()) {
         if (f->is_intern() || f->is_constructor() || f->is_selector() || f->is_tester()) continue;

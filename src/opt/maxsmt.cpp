@@ -1952,9 +1952,28 @@ bool try_solve_maxlex(HelixSolver& s,
             return true;
         }
         if (br.status == LBool::UNKNOWN) {
-            out = br;
-            out.lower = OptValue::from_rational(total_cost.add(br.lower.finite));
-            out.upper = OptValue::pos_inf();
+            Rational lo_add = br.lower.is_finite() ? br.lower.finite : Rational::zero();
+            Rational rem_sum = Rational::zero();
+            if (br.upper.is_finite()) {
+                rem_sum = br.upper.finite;
+            } else {
+                for (const auto& sc_item : blocks[b]) rem_sum = rem_sum.add(sc_item.weight);
+            }
+            for (size_t nb = b + 1; nb < blocks.size(); ++nb) {
+                for (const auto& sc_item : blocks[nb]) rem_sum = rem_sum.add(sc_item.weight);
+            }
+            out.status = LBool::UNKNOWN;
+            out.reason_unknown = std::move(br.reason_unknown);
+            out.lower = OptValue::from_rational(total_cost.add(lo_add));
+            out.upper = OptValue::from_rational(total_cost.add(rem_sum));
+            if (!br.const_model.empty() || !br.model_string.empty()) {
+                out.const_model = std::move(br.const_model);
+                out.model_string = std::move(br.model_string);
+                out.func_interps = std::move(br.func_interps);
+                out.sort_universes = std::move(br.sort_universes);
+                out.div_zero_interps = std::move(br.div_zero_interps);
+                out.fp_partial_interps = std::move(br.fp_partial_interps);
+            }
             return true;
         }
         if (!is_last) {

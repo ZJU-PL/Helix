@@ -244,6 +244,9 @@ public:
     // Exact Phase II Simplex maximization of `obj_var` over the current feasible tableau.
     // Preserves all active bounds and tableau feasibility invariant (lower <= value <= upper).
     OptResult optimize_var_max(LinVar* obj_var);
+    // Return pairs of shared numeric terms belonging to the same active CClosure equivalence
+    // class so OMT can enforce Nelson-Oppen shared equalities before certifying rays/suprema.
+    std::vector<std::pair<Term*, Term*>> active_shared_equalities() const;
     // Attempts to shift a single non-basic variable so that `target` takes exact value `desired_val`,
     // while strictly preserving all Simplex bounds, integrality, active disequalities, Nelson-Oppen
     // shared terms, and all variables in `protected_vars` (except `target` itself).

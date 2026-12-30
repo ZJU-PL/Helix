@@ -3628,6 +3628,128 @@ static void test_opt_z3_audit_regressions() {
         CHECK(opt.get_lower_value(obj_idx) == OptValue::from_rational(Rational::value_of(3, 1)));
     }
 
+    // 17. Combined-theory linear optimization (QF_UFLRA / QF_UFLIA / QF_AUFLRA / QF_AUFLIA):
+    //     exact closed/open/unbounded optima without false +oo on lazy CClosure/Array equalities
+    //     and without false (r - eps) on decoy upper bounds.
+    {
+        auto run_smt = [](const std::string& smt) {
+            HelixSolver s;
+            s.set_option(":print-success", false);
+            std::ostringstream out;
+            SMTLIB2Parser p(s, s.options(), out);
+            CHECK(p.parse_string(smt, "<test-opt-combined>") == 0);
+            return out.str();
+        };
+
+        // QF_UFLRA closed, unbounded, punctured, and punctured-with-gap.
+        CHECK(run_smt(R"(
+(declare-fun f (Real) Real) (declare-const x Real)
+(assert (>= x 0.0)) (assert (<= x 3.0)) (assert (= (f x) 1.0))
+(maximize x) (check-sat) (get-objectives)
+)").find("(x 3)") != std::string::npos);
+
+        CHECK(run_smt(R"(
+(declare-fun f (Real) Real) (declare-const x Real)
+(assert (>= x 0.0)) (assert (= (f x) 1.0))
+(maximize x) (check-sat) (get-objectives)
+)").find("(x oo)") != std::string::npos);
+
+        CHECK(run_smt(R"(
+(declare-fun f (Real) Real) (declare-const x Real)
+(assert (>= x 0.0)) (assert (<= x 3.0)) (assert (= (f x) 1.0)) (assert (= (f 3.0) 2.0))
+(maximize x) (check-sat) (get-objectives)
+)").find("(+ 3 (* (- 1) epsilon))") != std::string::npos);
+
+        CHECK(run_smt(R"(
+(declare-fun f (Real) Real) (declare-const x Real)
+(assert (>= x 0.0)) (assert (<= x 3.0)) (assert (= (f x) 1.0)) (assert (= (f 3.0) 2.0))
+(assert (=> (< x 3.0) (<= x 1.0)))
+(maximize x) (check-sat) (get-objectives)
+)").find("(x 1)") != std::string::npos);
+
+        // QF_UFLIA huge bound via Bool-domain UF (must NOT falsely report +oo!).
+        CHECK(run_smt(R"(
+(declare-fun g (Bool) Int) (declare-const b Bool) (declare-const x Int)
+(assert (<= (g true) 1000000000000000000000000000000))
+(assert (<= (g false) 3))
+(assert (= x (g b)))
+(maximize x) (check-sat) (get-objectives)
+)").find("(x 1000000000000000000000000000000)") != std::string::npos);
+
+        // QF_AUFLRA array ROW bound with and without decoy upper bounds (<= 10 and < 10).
+        for (const char* decoy : {"", "(assert (<= x 10.0))", "(assert (< x 10.0))"}) {
+            std::string smt = std::string(R"(
+(declare-const a (Array Int Real)) (declare-const x Real)
+(assert (>= x 0.0))
+)") + decoy + R"(
+(assert (<= (select (store a 0 x) 0) 3.5))
+(maximize x) (check-sat) (get-objectives)
+)";
+            CHECK(run_smt(smt).find("(x (/ 7 2))") != std::string::npos);
+        }
+    }
+
+    // 18. QF_NRA attainable rational optima & QF_LRA constant-expression coefficients.
+    {
+        auto run_smt = [](const std::string& smt) {
+            HelixSolver s;
+            s.set_option(":print-success", false);
+            std::ostringstream out;
+            SMTLIB2Parser p(s, s.options(), out);
+            CHECK(p.parse_string(smt, "<test-opt-nra-const>") == 0);
+            return out.str();
+        };
+
+        CHECK(run_smt(R"(
+(declare-const x Real)
+(assert (<= (* x x) 4.0))
+(maximize x) (check-sat) (get-objectives)
+)").find("(x 2)") != std::string::npos);
+
+        CHECK(run_smt(R"(
+(set-logic QF_LRA)
+(declare-const x Real)
+(assert (>= x 0.0))
+(assert (<= (* (/ 1.0 2.0) x) 3.0))
+(maximize x) (check-sat) (get-objectives)
+)").find("(x 6)") != std::string::npos);
+
+        CHECK(run_smt(R"(
+(define-fun k () Real (/ 1.0 2.0))
+(declare-const x Real)
+(assert (>= x 0.0))
+(assert (<= (* k x) 3.0))
+(maximize x) (check-sat) (get-objectives)
+)").find("(x 6)") != std::string::npos);
+    }
+
+    // 19. OptContext::to_string() emits (declare-datatypes ...) and round-trips cleanly.
+    {
+        HelixSolver s;
+        s.set_option(":print-success", false);
+        std::ostringstream out;
+        SMTLIB2Parser p(s, s.options(), out);
+        const std::string src = R"(
+(declare-datatypes ((Pair 0)) (((mk (fst Int) (snd Int)))))
+(declare-const p Pair)
+(assert (>= (fst p) 3))
+(assert (<= (fst p) 9))
+(minimize (fst p))
+)";
+        CHECK(p.parse_string(src, "<test-opt-dt-src>") == 0);
+        CHECK(s.opt_context() != nullptr);
+        std::string exported = s.opt_context()->to_string();
+        CHECK(exported.find("(declare-datatypes") != std::string::npos);
+
+        HelixSolver rt;
+        rt.set_option(":print-success", false);
+        std::ostringstream rt_out;
+        SMTLIB2Parser rtp(rt, rt.options(), rt_out);
+        CHECK(rtp.parse_string(exported + "(get-objectives)\n", "<test-opt-dt-rt>") == 0);
+        CHECK(rt_out.str().find("error") == std::string::npos);
+        CHECK(rt_out.str().find("((fst p) 3)") != std::string::npos);
+    }
+
     std::cout << "[PASS] test_opt_z3_audit_regressions\n";
     ++g_passed;
 }

@@ -1390,6 +1390,69 @@ class TestPythonOptimizeAPI(unittest.TestCase):
             self.assertEqual(oopb.check(), helix.sat)
             self.assertEqual(oopb.lower(helix.OptimizeObjective(oopb, 0, False)).as_long(), exp)
 
+        # 13. Combined UF/Array/DT linear OMT + NRA attainable rational + LRA constant-expr coeffs
+        combined_cases = [
+            (
+                "(declare-fun f (Real) Real)(declare-const x Real)"
+                "(assert (>= x 0.0))(assert (<= x 3.0))(assert (= (f x) 1.0))(maximize x)",
+                (0, Fraction(3), 0),
+            ),
+            (
+                "(declare-fun f (Real) Real)(declare-const x Real)"
+                "(assert (>= x 0.0))(assert (= (f x) 1.0))(maximize x)",
+                (1, Fraction(0), 0),
+            ),
+            (
+                "(declare-fun f (Real) Real)(declare-const x Real)"
+                "(assert (>= x 0.0))(assert (<= x 3.0))(assert (= (f x) 1.0))(assert (= (f 3.0) 2.0))(maximize x)",
+                (0, Fraction(3), -1),
+            ),
+            (
+                "(declare-const a (Array Int Real))(declare-const x Real)"
+                "(assert (>= x 0.0))(assert (<= x 10.0))(assert (<= (select (store a 0 x) 0) 3.5))(maximize x)",
+                (0, Fraction(7, 2), 0),
+            ),
+            (
+                "(declare-fun g (Bool) Int)(declare-const b Bool)(declare-const x Int)"
+                "(assert (<= (g true) 1000000000000000000000000000000))(assert (<= (g false) 3))"
+                "(assert (= x (g b)))(maximize x)",
+                (0, Fraction(10**30), 0),
+            ),
+            (
+                "(declare-const x Real)(assert (<= (* x x) 4.0))(maximize x)",
+                (0, Fraction(2), 0),
+            ),
+            (
+                "(set-logic QF_LRA)(declare-const x Real)"
+                "(assert (>= x 0.0))(assert (<= (* (/ 1.0 2.0) x) 3.0))(maximize x)",
+                (0, Fraction(6), 0),
+            ),
+        ]
+        for smt_txt, expected in combined_cases:
+            c_comb = helix.Context()
+            o_comb = helix.Optimize(ctx=c_comb)
+            o_comb.from_string(smt_txt)
+            self.assertEqual(o_comb.check(), helix.sat, msg=smt_txt)
+            h_comb = helix.OptimizeObjective(o_comb, 0, True)
+            self.assertEqual(_val_tuple_from_helix(o_comb.upper_values(h_comb)), expected, msg=smt_txt)
+
+        # 14. Datatype sexpr() -> from_string() round-trip
+        c_dt1 = helix.Context()
+        o_dt1 = helix.Optimize(ctx=c_dt1)
+        o_dt1.from_string(
+            "(declare-datatypes ((Pair 0)) (((mk (fst Int) (snd Int)))))\n"
+            "(declare-const p Pair)\n"
+            "(assert (>= (fst p) 4))\n"
+            "(minimize (fst p))\n"
+        )
+        dt_sx = o_dt1.sexpr()
+        self.assertIn("(declare-datatypes", dt_sx)
+        c_dt2 = helix.Context()
+        o_dt2 = helix.Optimize(ctx=c_dt2)
+        o_dt2.from_string(dt_sx)
+        self.assertEqual(o_dt2.check(), helix.sat)
+        self.assertEqual(o_dt2.lower(helix.OptimizeObjective(o_dt2, 0, False)).as_long(), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

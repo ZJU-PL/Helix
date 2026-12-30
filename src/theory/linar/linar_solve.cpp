@@ -1621,4 +1621,24 @@ LinArSolve::OptResult LinArSolve::optimize_var_max(LinVar* obj_var) {
     return res;
 }
 
+std::vector<std::pair<Term*, Term*>> LinArSolve::active_shared_equalities() const {
+    std::vector<std::pair<Term*, Term*>> out;
+    if (!cc_ || shared_entries_.size() < 2) return out;
+    std::unordered_map<CCTerm*, Term*> first_by_rep;
+    first_by_rep.reserve(shared_entries_.size() * 2 + 1);
+    for (const SharedEntry& se : shared_entries_) {
+        if (!se.cc_term) continue;
+        Term* ft = se.cc_term->flat_term();
+        if (!ft || !ft->sort() || !ft->sort()->real_sort()->is_numeric_sort()) continue;
+        CCTerm* rep = se.cc_term->rep();
+        if (!rep) continue;
+        auto [it, ins] = first_by_rep.emplace(rep, ft);
+        if (!ins && it->second != ft &&
+            it->second->sort()->real_sort()->equals_sort(ft->sort()->real_sort())) {
+            out.emplace_back(it->second, ft);
+        }
+    }
+    return out;
+}
+
 } // namespace helix

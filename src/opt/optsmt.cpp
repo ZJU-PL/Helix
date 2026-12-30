@@ -182,26 +182,87 @@ void save_model(HelixSolver& s, OptSmtResult& res,
     }
 }
 
-// Forward declaration (defined in helix::opt below).
-} // namespace
+bool is_const_arith_expr(const Term* root, Rational* out_val = nullptr, int depth = 0) {
+    if (!root || depth > 32) return false;
+    const Term* sp = root;
+    while (sp->is_annotated()) sp = sp->as_annot()->subterm();
+    if (sp->is_constant() && sp->sort()->is_numeric_sort()) {
+        if (out_val) *out_val = sp->as_const()->rational();
+        return true;
+    }
+    if (!sp->is_application()) return false;
+    const auto* app = sp->as_app();
+    FunctionSymbol* fn = app->function();
+    if (fn->is_defined() && fn->definition() && app->num_params() == 0) {
+        return is_const_arith_expr(fn->definition(), out_val, depth + 1);
+    }
+    std::string_view nm = fn->name();
+    auto ps = app->parameters();
+    if (nm == smtlib::MINUS && ps.size() == 1) {
+        Rational v;
+        if (!is_const_arith_expr(ps[0], &v, depth + 1)) return false;
+        if (out_val) *out_val = v.negate();
+        return true;
+    }
+    if (nm == smtlib::TO_REAL && ps.size() == 1) {
+        return is_const_arith_expr(ps[0], out_val, depth + 1);
+    }
+    if (nm == smtlib::ABS && ps.size() == 1) {
+        Rational v;
+        if (!is_const_arith_expr(ps[0], &v, depth + 1)) return false;
+        if (out_val) *out_val = v.abs();
+        return true;
+    }
+    if (nm == smtlib::PLUS && !ps.empty()) {
+        Rational acc = Rational::zero();
+        for (Term* p : ps) {
+            Rational v;
+            if (!is_const_arith_expr(p, &v, depth + 1)) return false;
+            acc = acc.add(v);
+        }
+        if (out_val) *out_val = acc;
+        return true;
+    }
+    if (nm == smtlib::MINUS && ps.size() >= 2) {
+        Rational acc;
+        if (!is_const_arith_expr(ps[0], &acc, depth + 1)) return false;
+        for (size_t i = 1; i < ps.size(); ++i) {
+            Rational v;
+            if (!is_const_arith_expr(ps[i], &v, depth + 1)) return false;
+            acc = acc.sub(v);
+        }
+        if (out_val) *out_val = acc;
+        return true;
+    }
+    if (nm == smtlib::MUL && !ps.empty()) {
+        Rational acc = Rational::one();
+        for (Term* p : ps) {
+            Rational v;
+            if (!is_const_arith_expr(p, &v, depth + 1)) return false;
+            acc = acc.mul(v);
+        }
+        if (out_val) *out_val = acc;
+        return true;
+    }
+    if (nm == smtlib::DIVIDE && ps.size() >= 2) {
+        Rational acc;
+        if (!is_const_arith_expr(ps[0], &acc, depth + 1)) return false;
+        for (size_t i = 1; i < ps.size(); ++i) {
+            Rational v;
+            if (!is_const_arith_expr(ps[i], &v, depth + 1) || v.is_zero()) return false;
+            acc = acc.div(v);
+        }
+        if (out_val) *out_val = acc;
+        return true;
+    }
+    return false;
+}
 
-bool is_pure_linear_term(const Term* root) {
+bool check_linear_term_impl(const Term* root, bool allow_uf_array_dt) {
     if (!root) return true;
     std::unordered_set<const Term*> vis;
     std::vector<const Term*> stk{root};
     uint32_t def_expansions = 0;
-    auto is_const_num = [](const Term* sp) -> bool {
-        while (sp->is_annotated()) sp = sp->as_annot()->subterm();
-        if (sp->is_constant() && sp->sort()->is_numeric_sort()) return true;
-        if (sp->is_application() &&
-            sp->as_app()->function()->name() == smtlib::MINUS &&
-            sp->as_app()->num_params() == 1) {
-            const Term* a = sp->as_app()->param(0);
-            while (a->is_annotated()) a = a->as_annot()->subterm();
-            return a->is_constant() && a->sort()->is_numeric_sort();
-        }
-        return false;
-    };
     while (!stk.empty()) {
         const Term* t = stk.back();
         stk.pop_back();
@@ -212,13 +273,18 @@ bool is_pure_linear_term(const Term* root) {
             !rs->is_internal() && !rs->is_array_sort() && !rs->is_bitvec_sort() &&
             !rs->is_fp_sort() && !rs->is_rm_sort() &&
             !rs->is_datatype_sort() && !rs->is_finite_field_sort() && rs->num_args() == 0;
-        if (!rs->is_bool_sort() && !rs->is_int_sort() && !rs->is_real_sort() &&
-            !rs->is_bitvec_sort() && !is_uninterp_atom_sort) {
+        const bool sort_ok =
+            rs->is_bool_sort() || rs->is_int_sort() || rs->is_real_sort() ||
+            rs->is_bitvec_sort() || is_uninterp_atom_sort ||
+            (allow_uf_array_dt && (rs->is_array_sort() || rs->is_datatype_sort() ||
+                                   (!rs->is_internal() && !rs->is_fp_sort() && !rs->is_rm_sort() &&
+                                    !rs->is_finite_field_sort())));
+        if (!sort_ok) {
             return false;
         }
         if (t->is_quantified() || t->is_lambda() || t->is_match()) return false;
         if (t->is_variable() || t->is_constant()) continue;
-        if (is_uninterp_atom_sort) {
+        if (is_uninterp_atom_sort && !allow_uf_array_dt) {
             if (!t->is_application() || !t->as_app()->function()->is_uninterpreted() ||
                 t->as_app()->num_params() != 0) {
                 return false;
@@ -240,11 +306,21 @@ bool is_pure_linear_term(const Term* root) {
                 continue;
             }
             if (fn->is_uninterpreted()) {
-                if (app->num_params() > 0) return false;
+                if (!allow_uf_array_dt && app->num_params() > 0) return false;
+                for (Term* p : app->parameters()) stk.push_back(p);
+                continue;
+            }
+            if (allow_uf_array_dt && (fn->is_constructor() || fn->is_selector() || fn->is_tester())) {
+                for (Term* p : app->parameters()) stk.push_back(p);
                 continue;
             }
             std::string_view nm = fn->name();
             if (nm == "true" || nm == "false") continue;
+            if (allow_uf_array_dt &&
+                (nm == smtlib::SELECT || nm == smtlib::STORE || nm == smtlib::CONST_SYM)) {
+                for (Term* p : app->parameters()) stk.push_back(p);
+                continue;
+            }
             // Pure BitVec sub-expressions (without int<->bv conversions) only act as
             // Boolean propositions relative to the linear arithmetic solver.
             if (rs->is_bitvec_sort()) {
@@ -273,7 +349,7 @@ bool is_pure_linear_term(const Term* root) {
             if (nm == smtlib::MUL) {
                 int non_const = 0;
                 for (Term* p : app->parameters()) {
-                    if (!is_const_num(p)) ++non_const;
+                    if (!is_const_arith_expr(p)) ++non_const;
                 }
                 if (non_const >= 2) return false;
                 for (Term* p : app->parameters()) stk.push_back(p);
@@ -282,29 +358,34 @@ bool is_pure_linear_term(const Term* root) {
             if (nm == smtlib::DIVIDE) {
                 if (app->num_params() < 2) return false;
                 for (size_t i = 1; i < app->num_params(); ++i) {
-                    const Term* sp = app->param(i);
-                    while (sp->is_annotated()) sp = sp->as_annot()->subterm();
-                    bool is_nonzero_const = false;
-                    if (sp->is_constant() && sp->sort()->is_numeric_sort()) {
-                        is_nonzero_const = !sp->as_const()->rational().is_zero();
-                    } else if (sp->is_application() &&
-                               sp->as_app()->function()->name() == smtlib::MINUS &&
-                               sp->as_app()->num_params() == 1 &&
-                               sp->as_app()->param(0)->is_constant() &&
-                               sp->as_app()->param(0)->sort()->is_numeric_sort()) {
-                        is_nonzero_const = !sp->as_app()->param(0)->as_const()->rational().is_zero();
-                    }
-                    if (!is_nonzero_const) return false;
+                    Rational dv;
+                    if (!is_const_arith_expr(app->param(i), &dv) || dv.is_zero()) return false;
                 }
                 for (Term* p : app->parameters()) stk.push_back(p);
                 continue;
             }
             // Any other theory operator (e.g. div, mod, to_int, is_int, divisible,
-            // ubv_to_int, sbv_to_int, bv2nat, int2bv, select, store, power, ...) is NOT pure linear.
+            // ubv_to_int, sbv_to_int, bv2nat, int2bv, str.*, fp.*, ff.*, power, ...)
+            // is NOT linear.
             return false;
         }
     }
     return true;
+}
+
+bool is_simplex_linear_problem(const std::vector<Term*>& assertions, Term* obj) {
+    if (!obj || !obj->sort()->real_sort()->is_numeric_sort()) return false;
+    if (!check_linear_term_impl(obj, true)) return false;
+    for (Term* a : assertions) {
+        if (!check_linear_term_impl(a, true)) return false;
+    }
+    return true;
+}
+
+} // namespace
+
+bool is_pure_linear_term(const Term* root) {
+    return check_linear_term_impl(root, false);
 }
 
 namespace {
@@ -370,8 +451,13 @@ OptSmtResult optimize_bv_max(HelixSolver& s, Term* obj, const OptSmtConfig& cfg,
         std::vector<Term*> pending_asserts;
         pending_asserts.reserve(w);
         bool model_live = true;
+        bool model_dirty = false;
         auto flush_pending = [&]() {
             if (pending_asserts.empty()) return;
+            if (!has_callback && cfg.timeout_ms > 0 && model_live && model_dirty) {
+                save_model(s, res);
+                model_dirty = false;
+            }
             for (Term* pa : pending_asserts) s.assert_term(pa);
             pending_asserts.clear();
             model_live = false;
@@ -406,8 +492,10 @@ OptSmtResult optimize_bv_max(HelixSolver& s, Term* obj, const OptSmtConfig& cfg,
                     cur = cur | BigInt::pow2(bit);
                 }
                 model_live = true;
+                model_dirty = true;
                 if (has_callback) {
                     save_model(s, res, &cfg, &out_extra);
+                    model_dirty = false;
                     if (!out_extra.empty()) return res;
                 }
                 pending_asserts.push_back(bit_eq_1);
@@ -459,9 +547,67 @@ OptSmtResult optimize_int_max_search(HelixSolver& s, Term* obj, const OptSmtConf
     bool have_model = false;
     ScopedOptBudget budget(s, cfg.timeout_ms);
 
+    const bool simplex_ok = pure_linear_safe || is_simplex_linear_problem(s.get_assertions(), obj);
+    const bool needs_vertex_check = !pure_linear_safe;
+
+    auto verify_combined_unbounded_int = [&](BigInt& cur_best) -> bool {
+        if (!needs_vertex_check) return true;
+        auto check_ray_with_cc_eqs = [&]() -> bool {
+            if (!s.has_simplex_model()) return false;
+            auto eqs = s.linar()->active_shared_equalities();
+            if (!eqs.empty()) {
+                ScopedPop eq_sc(s);
+                for (const auto& [a, b] : eqs) s.assert_term(th.mk_eq(a, b));
+                if (s.check_sat() != LBool::SAT || !s.has_simplex_model()) return false;
+                LinVar* lv2 = s.linar()->find_base_var(obj_var);
+                if (!lv2) return false;
+                auto r2 = s.linar()->optimize_var_max(lv2);
+                s.invalidate_model();
+                return r2.status == LinArSolve::OptResult::UNBOUNDED;
+            }
+            LinVar* lv2 = s.linar()->find_base_var(obj_var);
+            if (!lv2) return false;
+            auto r2 = s.linar()->optimize_var_max(lv2);
+            s.invalidate_model();
+            return r2.status == LinArSolve::OptResult::UNBOUNDED;
+        };
+        if (!check_ray_with_cc_eqs()) return false;
+        const BigInt probes[3] = {
+            cur_best + BigInt(1),
+            std::max(cur_best + BigInt(1000000), cur_best * BigInt(2) + BigInt(1024)),
+            std::max(cur_best + BigInt("1000000000000000"), cur_best * BigInt(2) + BigInt("1000000000000")),
+        };
+        for (const BigInt& target : probes) {
+            if (budget.expired_or_clamp()) return false;
+            ScopedPop psc(s);
+            s.assert_term(mk_cmp(th, smtlib::GEQ, obj, th.numeral(target, int_s)));
+            LBool pr = s.check_sat();
+            if (pr == LBool::UNSAT) {
+                if (!has_upper || target - BigInt(1) < upper) {
+                    has_upper = true;
+                    upper = target - BigInt(1);
+                }
+                return false;
+            }
+            if (pr != LBool::SAT) return false;
+            BigInt mv = target;
+            if (term_to_bigint(eval_term(s, obj), mv) && mv > cur_best) {
+                cur_best = mv;
+                save_model(s, res, &cfg, &out_extra);
+                if (!out_extra.empty()) return false;
+            } else if (target > cur_best) {
+                cur_best = target;
+                save_model(s, res, &cfg, &out_extra);
+                if (!out_extra.empty()) return false;
+            }
+            if (!check_ray_with_cc_eqs()) return false;
+        }
+        return true;
+    };
+
     {
         ScopedPop sc(s);
-        if (pure_linear_safe) {
+        if (simplex_ok) {
             s.assert_term(th.mk_eq(obj_var, obj));
         }
 
@@ -489,8 +635,9 @@ OptSmtResult optimize_int_max_search(HelixSolver& s, Term* obj, const OptSmtConf
         save_model(s, res, &cfg, &out_extra);
         if (!out_extra.empty()) return res;
 
-        // If pure linear, ask Simplex for an exact LP relaxation upper bound / unboundedness proof!
-        if (pure_linear_safe && s.has_simplex_model()) {
+        // If linear (pure or Nelson-Oppen UF/Array/DT), ask Simplex for an exact LP upper bound
+        // or unboundedness proof on the current branch!
+        if (simplex_ok && s.has_simplex_model()) {
             LinVar* lv = s.linar()->find_base_var(obj_var);
             if (lv) {
                 uint32_t pushed = 0;
@@ -514,11 +661,16 @@ OptSmtResult optimize_int_max_search(HelixSolver& s, Term* obj, const OptSmtConf
                     if (!cur_lv) break;
                     auto opt_r = s.linar()->optimize_var_max(cur_lv);
                     if (opt_r.status == LinArSolve::OptResult::UNBOUNDED) {
-                        pop_all();
-                        res.status = LBool::SAT;
-                        res.lower = OptValue::pos_inf();
-                        res.upper = OptValue::pos_inf();
-                        return res;
+                        s.invalidate_model();
+                        if (!needs_vertex_check || verify_combined_unbounded_int(best)) {
+                            pop_all();
+                            res.status = LBool::SAT;
+                            res.lower = OptValue::pos_inf();
+                            res.upper = OptValue::pos_inf();
+                            return res;
+                        }
+                        if (!out_extra.empty()) { pop_all(); return res; }
+                        break;
                     }
                     if (opt_r.status == LinArSolve::OptResult::OPTIMAL) {
                         s.invalidate_model();
@@ -585,14 +737,18 @@ OptSmtResult optimize_int_max_search(HelixSolver& s, Term* obj, const OptSmtConf
                 else best = target;
                 save_model(s, res, &cfg, &out_extra);
                 if (!out_extra.empty()) return res;
-                if (pure_linear_safe && s.has_simplex_model()) {
+                if (simplex_ok && s.has_simplex_model()) {
                     if (LinVar* lv = s.linar()->find_base_var(obj_var)) {
                         auto opt_r = s.linar()->optimize_var_max(lv);
                         if (opt_r.status == LinArSolve::OptResult::UNBOUNDED) {
-                            res.status = LBool::SAT;
-                            res.lower = OptValue::pos_inf();
-                            res.upper = OptValue::pos_inf();
-                            return res;
+                            s.invalidate_model();
+                            if (!needs_vertex_check || verify_combined_unbounded_int(best)) {
+                                res.status = LBool::SAT;
+                                res.lower = OptValue::pos_inf();
+                                res.upper = OptValue::pos_inf();
+                                return res;
+                            }
+                            if (!out_extra.empty()) return res;
                         }
                         if (opt_r.status == LinArSolve::OptResult::OPTIMAL) {
                             s.invalidate_model();
@@ -703,10 +859,13 @@ OptSmtResult optimize_real_max(HelixSolver& s, Term* obj, const OptSmtConfig& cf
         return vals;
     };
 
+    const bool simplex_ok = pure_linear_safe || is_simplex_linear_problem(s.get_assertions(), obj);
+    const bool needs_vertex_check = !pure_linear_safe;
+
     enum class SliceStatus : uint8_t { FAILED = 0, OPTIMAL = 1, UNBOUNDED = 2, INTERRUPTED = 3 };
     auto optimize_on_fixed_int_slice = [&](const std::vector<std::pair<Term*, BigInt>>& int_vals,
                                            OptValue& best_bound) -> SliceStatus {
-        if (int_vals.empty() || !pure_linear_safe) return SliceStatus::FAILED;
+        if (int_vals.empty() || !simplex_ok) return SliceStatus::FAILED;
         ScopedPop slice_sc(s);
         for (const auto& [t, iv] : int_vals) {
             s.assert_term(th.mk_eq(t, th.numeral(iv, int_s)));
@@ -726,7 +885,7 @@ OptSmtResult optimize_real_max(HelixSolver& s, Term* obj, const OptSmtConfig& cf
         int8_t eps = opt_r.value.eps().is_negative() ? -1 : 0;
         OptValue cand = OptValue::from_rational(rval, eps);
         bool violated_diseq = s.linar()->has_violated_active_diseq();
-        if (eps == 0 && !violated_diseq) {
+        if (eps == 0 && !violated_diseq && !needs_vertex_check) {
             if (cand > best_bound) {
                 best_bound = cand;
                 save_model(s, res, &cfg, &out_extra);
@@ -737,14 +896,15 @@ OptSmtResult optimize_real_max(HelixSolver& s, Term* obj, const OptSmtConfig& cf
         if (eps < 0) {
             if (cand > best_bound) {
                 best_bound = cand;
-                if (!violated_diseq) {
+                if (!violated_diseq && !needs_vertex_check) {
                     save_model(s, res, &cfg, &out_extra);
                     if (!out_extra.empty()) return SliceStatus::INTERRUPTED;
                 }
             }
             return SliceStatus::OPTIMAL;
         }
-        // eps == 0 with a violated real disequality on this fixed-Int slice: verify attainability.
+        // eps == 0 with a violated real disequality or combined UF/Array/DT theory:
+        // verify attainability via the full solver.
         s.push(1);
         s.assert_term(th.mk_eq(obj_var, th.constant(rval, real_s)));
         LBool eqr = s.check_sat();
@@ -759,6 +919,9 @@ OptSmtResult optimize_real_max(HelixSolver& s, Term* obj, const OptSmtConfig& cf
         }
         s.pop(1);
         if (eqr == LBool::UNSAT) {
+            if (needs_vertex_check) {
+                return SliceStatus::FAILED;
+            }
             OptValue open_c = OptValue::from_rational(rval, -1);
             if (open_c > best_bound) {
                 best_bound = open_c;
@@ -772,7 +935,7 @@ OptSmtResult optimize_real_max(HelixSolver& s, Term* obj, const OptSmtConfig& cf
 
     {
         ScopedPop sc(s);
-        if (pure_linear_safe) {
+        if (simplex_ok) {
             s.assert_term(th.mk_eq(obj_var, obj));
         }
 
@@ -806,13 +969,72 @@ OptSmtResult optimize_real_max(HelixSolver& s, Term* obj, const OptSmtConfig& cf
         bool saw_mixed_lira = false;
 
         // Fast exact path: Simplex-in-the-loop across Boolean branches (handles strict bounds,
-        // disequalities, and unbounded rays with zero bisection error!).
-        if (pure_linear_safe && s.has_simplex_model()) {
+        // disequalities, UF/Array/DT vertex verification, and unbounded rays with zero bisection error!).
+        auto verify_combined_unbounded_real = [&]() -> bool {
+            if (!needs_vertex_check) return true;
+            auto check_ray_with_cc_eqs = [&]() -> bool {
+                if (!s.has_simplex_model()) return false;
+                auto eqs = s.linar()->active_shared_equalities();
+                if (!eqs.empty()) {
+                    ScopedPop eq_sc(s);
+                    for (const auto& [a, b] : eqs) s.assert_term(th.mk_eq(a, b));
+                    if (s.check_sat() != LBool::SAT || !s.has_simplex_model()) return false;
+                    LinVar* lv2 = s.linar()->find_base_var(obj_var);
+                    if (!lv2) return false;
+                    auto r2 = s.linar()->optimize_var_max(lv2);
+                    s.invalidate_model();
+                    return r2.status == LinArSolve::OptResult::UNBOUNDED;
+                }
+                LinVar* lv2 = s.linar()->find_base_var(obj_var);
+                if (!lv2) return false;
+                auto r2 = s.linar()->optimize_var_max(lv2);
+                s.invalidate_model();
+                return r2.status == LinArSolve::OptResult::UNBOUNDED;
+            };
+            if (!check_ray_with_cc_eqs()) return false;
+            Rational base = best_bound.finite;
+            const Rational probes[3] = {
+                base.add(Rational::one()),
+                std::max(base.add(Rational::value_of(1000000, 1)),
+                         base.mul(Rational::two()).add(Rational::value_of(1024, 1))),
+                std::max(base.add(Rational::value_of(BigInt("1000000000000000"))),
+                         base.mul(Rational::two()).add(Rational::value_of(BigInt("1000000000000")))),
+            };
+            for (const Rational& target : probes) {
+                if (budget.expired_or_clamp()) return false;
+                ScopedPop psc(s);
+                s.assert_term(mk_cmp(th, smtlib::GEQ, obj_var, th.constant(target, real_s)));
+                LBool pr = s.check_sat();
+                if (pr == LBool::UNSAT) {
+                    if (!has_proven_upper || target < proven_upper) {
+                        has_proven_upper = true;
+                        proven_upper = target;
+                    }
+                    return false;
+                }
+                if (pr != LBool::SAT) return false;
+                Rational mv = target;
+                if (term_to_rational(eval_term(s, obj), mv)) {
+                    OptValue mc = OptValue::from_rational(mv, 0);
+                    if (mc > best_bound) {
+                        best_bound = mc;
+                        save_model(s, res, &cfg, &out_extra);
+                        if (!out_extra.empty()) return false;
+                    }
+                }
+                if (!check_ray_with_cc_eqs()) return false;
+            }
+            return true;
+        };
+
+        if (simplex_ok && s.has_simplex_model()) {
             LinVar* lv = s.linar()->find_base_var(obj_var);
             if (lv) {
                 ScopedPushes lp_scopes(s);
                 bool solved_exact = false;
                 auto cur_int_vals = capture_cur_int_vals();
+                std::optional<Rational> prev_rejected_rval;
+                uint32_t combined_unb_retries = 0;
                 while (true) {
                     if (budget.expired_or_clamp()) {
                         res.status = LBool::UNKNOWN;
@@ -825,10 +1047,37 @@ OptSmtResult optimize_real_max(HelixSolver& s, Term* obj, const OptSmtConfig& cf
                     if (!cur_lv) break;
                     auto opt_r = s.linar()->optimize_var_max(cur_lv);
                     if (opt_r.status == LinArSolve::OptResult::UNBOUNDED) {
-                        res.status = LBool::SAT;
-                        res.lower = OptValue::pos_inf();
-                        res.upper = OptValue::pos_inf();
-                        return res;
+                        s.invalidate_model();
+                        if (!needs_vertex_check || verify_combined_unbounded_real()) {
+                            res.status = LBool::SAT;
+                            res.lower = OptValue::pos_inf();
+                            res.upper = OptValue::pos_inf();
+                            return res;
+                        }
+                        if (!out_extra.empty()) return res;
+                        // Unboundedness was spurious (a missing UF/Array shared equality was
+                        // just learned); re-check strictly above best_bound so Simplex sees it!
+                        if (++combined_unb_retries > 8) break;
+                        lp_scopes.push();
+                        s.assert_term(mk_cmp(th, smtlib::GT, obj_var, th.constant(best_bound.finite, real_s)));
+                        LBool nr = s.check_sat();
+                        if (nr == LBool::UNSAT) {
+                            lp_scopes.reset();
+                            solved_exact = true;
+                            break;
+                        }
+                        if (nr != LBool::SAT) break;
+                        Rational mv = best_bound.finite;
+                        if (term_to_rational(eval_term(s, obj), mv)) {
+                            OptValue mc = OptValue::from_rational(mv, 0);
+                            if (mc > best_bound) {
+                                best_bound = mc;
+                                save_model(s, res, &cfg, &out_extra);
+                                if (!out_extra.empty()) return res;
+                            }
+                        }
+                        cur_int_vals = capture_cur_int_vals();
+                        continue;
                     }
                     if (opt_r.status != LinArSolve::OptResult::OPTIMAL) {
                         break;
@@ -844,12 +1093,13 @@ OptSmtResult optimize_real_max(HelixSolver& s, Term* obj, const OptSmtConfig& cf
                         saw_mixed_lira = true;
                         SliceStatus sst = optimize_on_fixed_int_slice(cur_int_vals, best_bound);
                         if (sst == SliceStatus::INTERRUPTED) return res;
-                        if (sst == SliceStatus::UNBOUNDED) {
+                        if (sst == SliceStatus::UNBOUNDED && (!needs_vertex_check || verify_combined_unbounded_real())) {
                             res.status = LBool::SAT;
                             res.lower = OptValue::pos_inf();
                             res.upper = OptValue::pos_inf();
                             return res;
                         }
+                        if (!out_extra.empty()) return res;
                         // Check whether any other Boolean branch beats this branch's LP bound.
                         lp_scopes.push();
                         s.assert_term(mk_cmp(th,
@@ -878,16 +1128,70 @@ OptSmtResult optimize_real_max(HelixSolver& s, Term* obj, const OptSmtConfig& cf
                         break;
                     }
 
-                    if (eps == 0 && !violated_diseq) {
+                    if (eps == 0 && !violated_diseq && !needs_vertex_check) {
                         if (cand > best_bound) {
                             best_bound = cand;
                             save_model(s, res, &cfg, &out_extra);
                             if (!out_extra.empty()) return res;
                         }
                     } else if (eps < 0) {
-                        if (cand > best_bound) {
+                        bool open_confirmed = !needs_vertex_check;
+                        if (needs_vertex_check) {
+                            // Verify rval - eps is genuinely approached (not blocked by a
+                            // missing UF/Array shared equality below rval).
+                            if (best_bound.finite < rval) {
+                                Rational mid = best_bound.finite.add(rval).mul(Rational::value_of(1, 2));
+                                s.push(1);
+                                s.assert_term(mk_cmp(th, smtlib::GT, obj_var, th.constant(mid, real_s)));
+                                LBool mr = s.check_sat();
+                                if (mr == LBool::SAT) {
+                                    Rational mv = mid;
+                                    if (term_to_rational(eval_term(s, obj), mv)) {
+                                        OptValue mc = OptValue::from_rational(mv, 0);
+                                        if (mc > best_bound) {
+                                            best_bound = mc;
+                                            save_model(s, res, &cfg, &out_extra);
+                                            if (!out_extra.empty()) { s.pop(1); return res; }
+                                        }
+                                    }
+                                    open_confirmed = true;
+                                    s.pop(1);
+                                } else {
+                                    s.pop(1);
+                                    if (mr == LBool::UNSAT) {
+                                        has_proven_upper = true;
+                                        proven_upper = mid;
+                                        lp_scopes.push();
+                                        s.assert_term(mk_cmp(th, smtlib::GT, obj_var,
+                                                             th.constant(best_bound.finite, real_s)));
+                                        LBool nr = s.check_sat();
+                                        if (nr == LBool::UNSAT) {
+                                            lp_scopes.reset();
+                                            solved_exact = true;
+                                            break;
+                                        }
+                                        if (nr != LBool::SAT) break;
+                                        Rational mv = best_bound.finite;
+                                        if (term_to_rational(eval_term(s, obj), mv)) {
+                                            OptValue mc = OptValue::from_rational(mv, 0);
+                                            if (mc > best_bound) {
+                                                best_bound = mc;
+                                                save_model(s, res, &cfg, &out_extra);
+                                                if (!out_extra.empty()) return res;
+                                            }
+                                        }
+                                        cur_int_vals = capture_cur_int_vals();
+                                        continue;
+                                    }
+                                    break;
+                                }
+                            } else {
+                                open_confirmed = true;
+                            }
+                        }
+                        if (open_confirmed && cand > best_bound) {
                             best_bound = cand;
-                            if (!violated_diseq) {
+                            if (!violated_diseq && !needs_vertex_check) {
                                 save_model(s, res, &cfg, &out_extra);
                                 if (!out_extra.empty()) return res;
                             }
@@ -897,6 +1201,7 @@ OptSmtResult optimize_real_max(HelixSolver& s, Term* obj, const OptSmtConfig& cf
                         s.assert_term(th.mk_eq(obj_var, th.constant(rval, real_s)));
                         LBool eqr = s.check_sat();
                         if (eqr == LBool::SAT) {
+                            prev_rejected_rval.reset();
                             if (cand > best_bound) {
                                 best_bound = cand;
                                 save_model(s, res, &cfg, &out_extra);
@@ -905,6 +1210,57 @@ OptSmtResult optimize_real_max(HelixSolver& s, Term* obj, const OptSmtConfig& cf
                             s.pop(1);
                         } else if (eqr == LBool::UNSAT) {
                             s.pop(1);
+                            if (needs_vertex_check) {
+                                // `obj == rval` was UNSAT in combined theory: could be either a
+                                // punctured point (`rval - eps`) OR a newly learned tighter UF/Array
+                                // bound strictly below `rval`. Require confirmation on a second hit
+                                // plus a SAT midpoint strictly closer to `rval` before accepting `rval - eps`.
+                                bool confirmed_open = false;
+                                if (prev_rejected_rval && *prev_rejected_rval == rval &&
+                                    best_bound.finite < rval) {
+                                    Rational mid = best_bound.finite.add(rval).mul(Rational::value_of(1, 2));
+                                    s.push(1);
+                                    s.assert_term(mk_cmp(th, smtlib::GT, obj_var, th.constant(mid, real_s)));
+                                    LBool mr = s.check_sat();
+                                    if (mr == LBool::SAT) {
+                                        Rational mv = mid;
+                                        if (term_to_rational(eval_term(s, obj), mv)) {
+                                            OptValue mc = OptValue::from_rational(mv, 0);
+                                            if (mc > best_bound) {
+                                                best_bound = mc;
+                                                save_model(s, res, &cfg, &out_extra);
+                                                if (!out_extra.empty()) { s.pop(1); return res; }
+                                            }
+                                        }
+                                        confirmed_open = true;
+                                    }
+                                    s.pop(1);
+                                }
+                                if (!confirmed_open) {
+                                    prev_rejected_rval = rval;
+                                    lp_scopes.push();
+                                    s.assert_term(mk_cmp(th, smtlib::GT, obj_var,
+                                                         th.constant(best_bound.finite, real_s)));
+                                    LBool nr = s.check_sat();
+                                    if (nr == LBool::UNSAT) {
+                                        lp_scopes.reset();
+                                        solved_exact = true;
+                                        break;
+                                    }
+                                    if (nr != LBool::SAT) break;
+                                    Rational mv = best_bound.finite;
+                                    if (term_to_rational(eval_term(s, obj), mv)) {
+                                        OptValue mc = OptValue::from_rational(mv, 0);
+                                        if (mc > best_bound) {
+                                            best_bound = mc;
+                                            save_model(s, res, &cfg, &out_extra);
+                                            if (!out_extra.empty()) return res;
+                                        }
+                                    }
+                                    cur_int_vals = capture_cur_int_vals();
+                                    continue;
+                                }
+                            }
                             OptValue open_c = OptValue::from_rational(rval, -1);
                             if (open_c > best_bound) {
                                 best_bound = open_c;
@@ -956,7 +1312,7 @@ OptSmtResult optimize_real_max(HelixSolver& s, Term* obj, const OptSmtConfig& cf
         }
 
         // Exact mixed-LIRA refinement (fixed-Int slice jumps + LP-bounded binary search).
-        if (saw_mixed_lira && pure_linear_safe) {
+        if (saw_mixed_lira && simplex_ok) {
             auto probe_strictly_better = [&]() -> LBool {
                 s.push(1);
                 s.assert_term(mk_cmp(th,
@@ -1191,8 +1547,27 @@ OptSmtResult optimize_real_max(HelixSolver& s, Term* obj, const OptSmtConfig& cf
             return res;
         }
 
-        // Bisection refinement.
+        // Bisection refinement with exact attainability probes (`obj > lo`).
         ScopedPushes bs_scopes(s);
+        auto probe_above_lo = [&]() -> LBool {
+            bs_scopes.push();
+            s.assert_term(mk_cmp(th, smtlib::GT, obj, th.constant(lo, real_s)));
+            LBool gr = s.check_sat();
+            if (gr == LBool::SAT) {
+                Rational mv = lo;
+                if (term_to_rational(eval_term(s, obj), mv) && mv > lo) lo = mv;
+                save_model(s, res, &cfg, &out_extra);
+                if (!out_extra.empty()) return LBool::SAT;
+                return LBool::SAT;
+            }
+            bs_scopes.pop();
+            if (gr == LBool::UNSAT) {
+                hi = lo;
+            }
+            return gr;
+        };
+
+        uint32_t unsat_streak = 0;
         for (uint32_t i = 0; i < cfg.bisect_rounds && lo < hi; ++i) {
             if (budget.expired_or_clamp()) {
                 res.status = LBool::UNKNOWN;
@@ -1200,6 +1575,15 @@ OptSmtResult optimize_real_max(HelixSolver& s, Term* obj, const OptSmtConfig& cf
                 res.upper = OptValue::from_rational(hi);
                 res.reason_unknown = "timeout";
                 return res;
+            }
+            if (unsat_streak >= 2) {
+                LBool gr = probe_above_lo();
+                if (!out_extra.empty()) return res;
+                if (gr == LBool::UNSAT) break;
+                unsat_streak = 0;
+                if (gr == LBool::UNKNOWN) break;
+                if (!(lo < hi)) break;
+                continue;
             }
             Rational mid = lo.add(hi).mul(Rational::value_of(1, 2));
             bs_scopes.push();
@@ -1211,14 +1595,21 @@ OptSmtResult optimize_real_max(HelixSolver& s, Term* obj, const OptSmtConfig& cf
                 else lo = mid;
                 save_model(s, res, &cfg, &out_extra);
                 if (!out_extra.empty()) return res;
+                unsat_streak = 0;
             } else if (mr == LBool::UNSAT) {
                 bs_scopes.pop();
                 hi = mid;
+                ++unsat_streak;
                 s.assert_term(mk_cmp(th, smtlib::LT, obj, th.constant(hi, real_s)));
             } else {
                 bs_scopes.pop();
                 break;
             }
+        }
+        if (lo < hi && !budget.expired_or_clamp()) {
+            LBool gr = probe_above_lo();
+            if (!out_extra.empty()) return res;
+            (void)gr;
         }
 
         // Verify whether lo == hi or strict bound.
