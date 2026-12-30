@@ -108,8 +108,26 @@ std::string OptContext::to_string() const {
         os << "(assert " << print_term::format_term(hard_[i], false) << ")\n";
     }
     for (const auto& [tf, tl] : tracked_) {
-        os << "(assert (=> " << print_term::format_term(tl, false) << " "
-           << print_term::format_term(tf, false) << "))\n";
+        const bool synthetic_named =
+            tl && tl->is_application() && tl->as_app()->num_params() == 0 &&
+            !th_.lookup_declared_fun(tl->as_app()->function()->name());
+        if (synthetic_named) {
+            bool has_named = false;
+            if (tf && tf->is_annotated()) {
+                for (const auto& ann : tf->as_annot()->annotations()) {
+                    if (ann.key == smtlib::NAMED) { has_named = true; break; }
+                }
+            }
+            if (has_named) {
+                os << "(assert " << print_term::format_term(tf, false) << ")\n";
+            } else {
+                os << "(assert (! " << print_term::format_term(tf, false) << " :named "
+                   << print_term::quote_identifier(tl->as_app()->function()->name()) << "))\n";
+            }
+        } else {
+            os << "(assert (=> " << print_term::format_term(tl, false) << " "
+               << print_term::format_term(tf, false) << "))\n";
+        }
     }
     for (const auto& o : objectives_) {
         if (o.kind == ObjKind::MaxSmt) {

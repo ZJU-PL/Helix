@@ -4251,6 +4251,34 @@ static void test_opt_z3_audit_regressions() {
             CHECK(opt.get_lower_value(hg) == OptValue::from_rational(Rational::value_of(1, 2)));
             CHECK(opt.get_upper_value(hg) == OptValue::from_rational(Rational::value_of(1, 2)));
         }
+        {
+            // (e5) OptContext::to_string() round-trip with synthetic SMT-LIB2 `:named` labels
+            //      (must emit `(! phi :named |lbl|)` rather than referencing an undeclared `|lbl|` symbol!)
+            Theory th;
+            th.set_logic(Logics::all_logic());
+            OptContext opt(th);
+            opt.params().validate = true;
+            Term* x = mk_int_const(th, "nm_x");
+            Term* c1 = mk_bin(th, smtlib::GEQ, x, th.numeral(BigInt(0), th.int_sort()));
+            Term* c2 = mk_bin(th, smtlib::LEQ, x, th.numeral(BigInt(5), th.int_sort()));
+            Term* synth_lbl = th.term(th.get_or_create_instantiated_fun("c:le5", {}, {}, th.bool_sort(), 0));
+            opt.add_hard(c1);
+            opt.add_hard_tracked(c2, synth_lbl);
+            unsigned hx = opt.add_objective(x, true);
+            CHECK(opt.optimize() == LBool::SAT);
+            CHECK(opt.get_upper_value(hx) == OptValue::from_rational(Rational::value_of(5, 1)));
+            const std::string dumped = opt.to_string();
+            CHECK(dumped.find(":named |c:le5|") != std::string::npos);
+            HelixSolver hs;
+            hs.set_option(":print-success", false);
+            hs.set_option(":opt.validate", true);
+            std::ostringstream out;
+            SMTLIB2Parser p(hs, hs.options(), out);
+            CHECK(p.parse_string(dumped + "(get-objectives)\n", "<test-opt-e5-rt>") == 0);
+            const std::string rt_out = out.str();
+            CHECK(rt_out.find("(error") == std::string::npos);
+            CHECK(rt_out.find("(nm_x 5)") != std::string::npos);
+        }
     }
 
     std::cout << "[PASS] test_opt_z3_audit_regressions\n";

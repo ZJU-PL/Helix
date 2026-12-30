@@ -1666,6 +1666,27 @@ class TestPythonOptimizeAPI(unittest.TestCase):
             self.assertEqual(o_om.lower(h_om).as_long(), 4, msg=eng)
             o_om.set_on_model(None)
 
+        # 20. from_string with quoted :named assertions + :produce-unsat-cores -> sexpr() roundtrip
+        c_nm = helix.Context()
+        o_nm = helix.Optimize(ctx=c_nm)
+        o_nm.set(validate=True)
+        o_nm.from_string(
+            "(set-option :produce-unsat-cores true)\n"
+            "(declare-const |var 1| Int)\n"
+            "(assert (! (>= |var 1| 0) :named |c:ge0|))\n"
+            "(assert (! (<= |var 1| 6) :named |c:le6|))\n"
+            "(maximize |var 1|)\n"
+        )
+        self.assertEqual(o_nm.check(), helix.sat)
+        self.assertEqual(o_nm.upper(helix.OptimizeObjective(o_nm, 0, True)).as_long(), 6)
+        sx_nm = o_nm.sexpr()
+        c_nm2 = helix.Context()
+        o_nm2 = helix.Optimize(ctx=c_nm2)
+        o_nm2.set(validate=True)
+        o_nm2.from_string(sx_nm)
+        self.assertEqual(o_nm2.check(), helix.sat)
+        self.assertEqual(o_nm2.upper(helix.OptimizeObjective(o_nm2, 0, True)).as_long(), 6)
+
 
 if __name__ == "__main__":
     unittest.main()
