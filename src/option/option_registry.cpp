@@ -88,6 +88,8 @@ const std::vector<OptionDescriptor>& descriptor_table() {
          "enable Craig interpolant computation (get-interpolants)", {"interpolants"}},
         {"", "produce_unsat_cores", smtlib::PRODUCE_UNSAT_CORES, K::Bool, "false",
          "enable unsat core extraction (get-unsat-core)", {"unsat-core"}},
+        {"", "core_minimize", smtlib::CORE_MINIMIZE, K::Bool, "false",
+         "minimize extracted UNSAT cores to subset-minimal cores", {"core-minimize", "opt.core_minimize"}},
         {"", "produce_unsat_assumptions", smtlib::PRODUCE_UNSAT_ASSUMPTIONS, K::Bool, "false",
          "enable unsat assumption extraction (get-unsat-assumptions)", {"unsat-assumptions"}},
         {"", "models_partial", smtlib::MODELS_PARTIAL, K::Bool, "false",

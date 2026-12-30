@@ -10,6 +10,7 @@
 #include "opt/opt_value.hpp"
 #include "opt/sat_maxsat.hpp"
 #include "option/option_map.hpp"
+#include "option/option_registry.hpp"
 #include "smtlib2/helix_solver.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
 
@@ -4307,6 +4308,12 @@ static void test_opt_z3_audit_regressions() {
             // Unsigned max of b <= 14 is 14 (0b1110), whose signed value is -2!
             CHECK(o.find("(x 14)") != std::string::npos);
             CHECK(o.find("(y (- 2))") != std::string::npos);
+        }
+        {
+            // (e7) OptionRegistry exposes core_minimize & opt.core_minimize for CLI `-o`
+            CHECK(OptionRegistry::resolve_key("core_minimize") == smtlib::CORE_MINIMIZE);
+            CHECK(OptionRegistry::resolve_key("opt.core_minimize") == smtlib::CORE_MINIMIZE);
+            CHECK(OptionRegistry::resolve_key("core-minimize") == smtlib::CORE_MINIMIZE);
         }
     }
 
