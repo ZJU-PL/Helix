@@ -510,7 +510,7 @@ Optimization (MaxSMT & OMT)
    * - ``:opt.incremental``
      - bool
      - ``false``
-     - Enable incremental optimization worker reuse
+     - Disable destructive preprocessing/hardening for incremental callbacks (``push``/``pop`` worker reuse is always active)
 
 Constrained Horn Clauses (CHC / Horn)
 -------------------------------------

@@ -89,8 +89,9 @@ SymbaBoxResult optimize_box_symba(HelixSolver& s,
                                   const std::vector<BoxObjectiveSpec>& specs,
                                   const OptSmtConfig& cfg = {});
 
-// Helper: checks whether a batch of assertions + objective is pure linear arithmetic
+// Helpers: check whether a term or batch of assertions + objective is pure linear arithmetic
 // (safe to trust Simplex unboundedness rays and exact strict infinitesimal bounds).
+bool is_pure_linear_term(const Term* root);
 bool is_pure_linear_problem(const std::vector<Term*>& assertions, Term* obj);
 
 } // namespace helix::opt

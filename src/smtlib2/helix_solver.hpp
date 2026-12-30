@@ -466,6 +466,7 @@ private:
     std::vector<Term*> last_assumptions_;
     std::unordered_map<Literal, Term*, LiteralHash> assump_lit_to_term_;
     std::vector<std::pair<Term*, Term*>> initial_values_;
+    std::vector<size_t> initial_value_marks_;
     std::vector<RecFunDef> rec_fun_defs_;
     std::vector<size_t> rec_fun_def_marks_;
     std::vector<Term*> rec_fun_axioms_;

@@ -2896,6 +2896,286 @@ static void test_bv_box_parallel() {
     ++g_passed;
 }
 
+static void test_opt_incremental_z3_parity() {
+    // 1. Pareto + changing per-call assumptions must clear previous Pareto blocking clauses.
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        OptContext opt(th);
+        opt.params().priority = "pareto";
+        Sort* I = th.int_sort();
+        Term* x = mk_int_const(th, "pa_x");
+        Term* y = mk_int_const(th, "pa_y");
+        Term* a_hi = mk_bool_const(th, "a_hi");
+        Term* a_lo = mk_bool_const(th, "a_lo");
+        opt.add_hard(mk_bin(th, smtlib::GEQ, x, th.numeral(BigInt(0), I)));
+        opt.add_hard(mk_bin(th, smtlib::GEQ, y, th.numeral(BigInt(0), I)));
+        opt.add_hard(th.mk_implies(a_hi, mk_bin(th, smtlib::LEQ, x, th.numeral(BigInt(10), I))));
+        opt.add_hard(th.mk_implies(a_hi, mk_bin(th, smtlib::LEQ, y, th.numeral(BigInt(10), I))));
+        opt.add_hard(th.mk_implies(a_lo, mk_bin(th, smtlib::LEQ, x, th.numeral(BigInt(3), I))));
+        opt.add_hard(th.mk_implies(a_lo, mk_bin(th, smtlib::LEQ, y, th.numeral(BigInt(3), I))));
+        unsigned hx = opt.add_objective(x, true);
+        unsigned hy = opt.add_objective(y, true);
+
+        CHECK(opt.optimize({a_hi}) == LBool::SAT);
+        CHECK(opt.get_upper_value(hx) == OptValue::from_rational(Rational::value_of(10, 1)));
+        CHECK(opt.get_upper_value(hy) == OptValue::from_rational(Rational::value_of(10, 1)));
+
+        // Switching to a_lo (feasible region dominated by (10,10)) must NOT return false UNSAT.
+        CHECK(opt.optimize({a_lo}) == LBool::SAT);
+        CHECK(opt.get_upper_value(hx) == OptValue::from_rational(Rational::value_of(3, 1)));
+        CHECK(opt.get_upper_value(hy) == OptValue::from_rational(Rational::value_of(3, 1)));
+        CHECK(opt.optimize({a_lo}) == LBool::UNSAT);
+    }
+
+    // 2. Single-objective Pareto matches Z3: wide-range Int solved in call 1, UNSAT in call 2.
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        OptContext opt(th);
+        opt.params().priority = "pareto";
+        Sort* I = th.int_sort();
+        Term* x = mk_int_const(th, "p1_x");
+        opt.add_hard(mk_bin(th, smtlib::GEQ, x, th.numeral(BigInt(0), I)));
+        opt.add_hard(mk_bin(th, smtlib::LEQ, x, th.numeral(BigInt(1000000), I)));
+        unsigned hx = opt.add_objective(x, true);
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_upper_value(hx) == OptValue::from_rational(Rational::value_of(1000000, 1)));
+        CHECK(opt.optimize() == LBool::UNSAT);
+    }
+
+    // 3. Multi-objective wide-range Int and BV Pareto jump straight to frontier via cone step.
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        OptContext opt(th);
+        opt.params().priority = "pareto";
+        Sort* I = th.int_sort();
+        Term* x = mk_int_const(th, "pw_x");
+        Term* y = mk_int_const(th, "pw_y");
+        opt.add_hard(mk_bin(th, smtlib::GEQ, x, th.numeral(BigInt(0), I)));
+        opt.add_hard(mk_bin(th, smtlib::GEQ, y, th.numeral(BigInt(0), I)));
+        opt.add_hard(mk_bin(th, smtlib::LEQ, mk_bin(th, smtlib::PLUS, x, y), th.numeral(BigInt(500000), I)));
+        unsigned hx = opt.add_objective(x, true);
+        unsigned hy = opt.add_objective(y, true);
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_upper_value(hx).finite.add(opt.get_upper_value(hy).finite) ==
+              Rational::value_of(500000, 1));
+    }
+    {
+        Theory th;
+        th.set_logic(Logics::value_of("QF_BV"));
+        OptContext opt(th);
+        opt.params().priority = "pareto";
+        Term* a = mk_bv_const(th, "pbv_a", 16);
+        Term* b = mk_bv_const(th, "pbv_b", 16);
+        opt.add_hard(mk_bin(th, smtlib::BVULE, a, th.bitvec_const(BigInt(40000), 16)));
+        opt.add_hard(mk_bin(th, smtlib::BVULE, b, th.bitvec_const(BigInt(50000), 16)));
+        unsigned ha = opt.add_objective(a, true);
+        unsigned hb = opt.add_objective(b, true);
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_upper_value(ha).finite.numerator() == BigInt(40000));
+        CHECK(opt.get_upper_value(hb).finite.numerator() == BigInt(50000));
+        CHECK(opt.optimize() == LBool::UNSAT);
+    }
+
+    // 4. Pareto + on_model dynamic cut invalidating candidate & persisting across unwind/pop.
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        OptContext opt(th);
+        opt.params().priority = "pareto";
+        Sort* I = th.int_sort();
+        Term* x = mk_int_const(th, "pc_x");
+        Term* y = mk_int_const(th, "pc_y");
+        opt.add_hard(mk_bin(th, smtlib::GEQ, x, th.numeral(BigInt(0), I)));
+        opt.add_hard(mk_bin(th, smtlib::LEQ, x, th.numeral(BigInt(5), I)));
+        opt.add_hard(mk_bin(th, smtlib::GEQ, y, th.numeral(BigInt(0), I)));
+        opt.add_hard(mk_bin(th, smtlib::LEQ, y, th.numeral(BigInt(5), I)));
+        unsigned hx = opt.add_objective(x, true);
+        unsigned hy = opt.add_objective(y, true);
+        bool cut_fired = false;
+        opt.set_on_model([&](const OptModelSnapshot&) {
+            if (!cut_fired) {
+                cut_fired = true;
+                opt.add_hard(mk_bin(th, smtlib::LEQ, x, th.numeral(BigInt(2), I)));
+            }
+        });
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(cut_fired);
+        CHECK(opt.get_upper_value(hx) == OptValue::from_rational(Rational::value_of(2, 1)));
+        CHECK(opt.get_upper_value(hy) == OptValue::from_rational(Rational::value_of(5, 1)));
+        // Next call after Pareto unwind must still obey the base hard constraint x <= 2.
+        opt.set_on_model(nullptr);
+        opt.params().priority = "lex";
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_upper_value(hx) == OptValue::from_rational(Rational::value_of(2, 1)));
+    }
+
+    // 5. Scope-aware OptTranslator & WorkerState reuse across push -> declare-const -> check -> pop
+    //    (including same-name different-sort redeclaration and first-check-inside-push).
+    {
+        const std::string smt = R"(
+(set-option :print-success false)
+(set-option :produce-models true)
+(set-logic QF_LIRA)
+(declare-const base Int)
+(assert (>= base 0))
+(assert (<= base 10))
+(maximize base)
+(push 1)
+(declare-const tmp Int)
+(assert (= tmp 7))
+(assert (<= base tmp))
+(check-sat)
+(get-objectives)
+(pop 1)
+(push 1)
+(declare-const tmp Real)
+(assert (= tmp 4.0))
+(assert (<= (to_real base) tmp))
+(check-sat)
+(get-objectives)
+(pop 1)
+(check-sat)
+(get-objectives)
+)";
+        HelixSolver s;
+        std::ostringstream out;
+        SMTLIB2Parser p(s, s.options(), out);
+        CHECK(p.parse_string(smt, "<test-opt-scoped-decl-reuse>") == 0);
+        const std::string r = out.str();
+        CHECK(r.find("(base 7)") != std::string::npos);
+        CHECK(r.find("(base 4)") != std::string::npos);
+        CHECK(r.find("(base 10)") != std::string::npos);
+        CHECK(s.opt_context() != nullptr);
+        CHECK(s.opt_context()->stats().worker_builds == 1);
+        CHECK(s.opt_context()->stats().worker_reuses >= 2);
+    }
+
+    // 6. execute_lex + on_model injecting cut during objective 1 that invalidates objective 0's
+    //    committed optimum must restart from objective 0 instead of returning false UNSAT.
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        OptContext opt(th);
+        opt.params().priority = "lex";
+        Sort* I = th.int_sort();
+        Term* x = mk_int_const(th, "lx_cut");
+        Term* y = mk_int_const(th, "ly_cut");
+        opt.add_hard(mk_bin(th, smtlib::GEQ, x, th.numeral(BigInt(0), I)));
+        opt.add_hard(mk_bin(th, smtlib::LEQ, x, th.numeral(BigInt(10), I)));
+        opt.add_hard(mk_bin(th, smtlib::GEQ, y, th.numeral(BigInt(0), I)));
+        opt.add_hard(mk_bin(th, smtlib::LEQ, y, th.numeral(BigInt(10), I)));
+        unsigned hx = opt.add_objective(x, true);
+        unsigned hy = opt.add_objective(y, true);
+        bool cut = false;
+        opt.set_on_model([&](const OptModelSnapshot& snap) {
+            if (cut) return;
+            for (const auto& [fn, val] : snap.const_interps) {
+                if (fn == y->as_app()->function() && val->is_constant() &&
+                    val->as_const()->rational() >= Rational::value_of(5, 1)) {
+                    cut = true;
+                    opt.add_hard(mk_bin(th, smtlib::LEQ, x, th.numeral(BigInt(3), I)));
+                    break;
+                }
+            }
+        });
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(cut);
+        CHECK(opt.get_upper_value(hx) == OptValue::from_rational(Rational::value_of(3, 1)));
+        CHECK(opt.get_upper_value(hy) == OptValue::from_rational(Rational::value_of(10, 1)));
+    }
+
+    // 7. Real objective live on_model callback + dynamic hard cut.
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        OptContext opt(th);
+        Sort* R = th.real_sort();
+        Term* r = mk_real_const(th, "cb_r");
+        opt.add_hard(mk_bin(th, smtlib::GEQ, r, th.constant(Rational::zero(), R)));
+        opt.add_hard(mk_bin(th, smtlib::LEQ, r, th.constant(Rational::value_of(10, 1), R)));
+        unsigned hr = opt.add_objective(r, true);
+        int hits = 0;
+        bool cut = false;
+        opt.set_on_model([&](const OptModelSnapshot&) {
+            ++hits;
+            if (!cut) {
+                cut = true;
+                opt.add_hard(mk_bin(th, smtlib::LEQ, r, th.constant(Rational::value_of(9, 2), R)));
+            }
+        });
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(hits >= 2);
+        CHECK(opt.get_upper_value(hr) == OptValue::from_rational(Rational::value_of(9, 2)));
+    }
+
+    // 8. Lexicographic multi-group MaxSMT with clause preservation (Z3 scoped_lex=false) +
+    //    nonlinear Int monotonic-bound binary search across push/pop.
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        OptContext opt(th);
+        opt.params().priority = "lex";
+        opt.params().maxsat_engine = "maxres";
+        opt.params().enable_sat = false; // exercise SMT-level solve_core_guided preserve_clauses
+        Term* p = mk_bool_const(th, "ml_p");
+        Term* q = mk_bool_const(th, "ml_q");
+        Term* r = mk_bool_const(th, "ml_r");
+        opt.add_hard(th.mk_or(th.mk_not(p), th.mk_not(q)));
+        opt.add_hard(th.mk_or(th.mk_not(q), th.mk_not(r)));
+        unsigned h1 = opt.add_soft(p, Rational::value_of(5, 1), "g1");
+        opt.add_soft(q, Rational::value_of(3, 1), "g1");
+        unsigned h2 = opt.add_soft(q, Rational::value_of(4, 1), "g2");
+        opt.add_soft(r, Rational::value_of(2, 1), "g2");
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_upper_value(h1) == OptValue::from_rational(Rational::value_of(3, 1)));
+        CHECK(opt.get_upper_value(h2) == OptValue::from_rational(Rational::value_of(4, 1)));
+
+        opt.push();
+        opt.add_hard(th.mk_not(p));
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_upper_value(h1) == OptValue::from_rational(Rational::value_of(5, 1)));
+        CHECK(opt.get_upper_value(h2) == OptValue::from_rational(Rational::value_of(2, 1)));
+        opt.pop(1);
+
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_upper_value(h1) == OptValue::from_rational(Rational::value_of(3, 1)));
+        CHECK(opt.get_upper_value(h2) == OptValue::from_rational(Rational::value_of(4, 1)));
+        CHECK(opt.stats().worker_builds == 1);
+    }
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        OptContext opt(th);
+        Sort* I = th.int_sort();
+        Term* x = mk_int_const(th, "nl_x");
+        opt.add_hard(mk_bin(th, smtlib::GEQ, x, th.numeral(BigInt(0), I)));
+        opt.add_hard(mk_bin(th, smtlib::LEQ, mk_bin(th, smtlib::MUL, x, x), th.numeral(BigInt(500), I)));
+        unsigned hx = opt.add_objective(x, true);
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_upper_value(hx) == OptValue::from_rational(Rational::value_of(22, 1)));
+    }
+
+    // 9. Shared Theory containing unused declarations of another sort (Real in QF_LIA) must not crash.
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        (void)mk_real_const(th, "unused_r");
+        Term* x = mk_int_const(th, "lia_x");
+        OptContext opt(th);
+        opt.params().logic = "QF_LIA";
+        opt.add_hard(mk_bin(th, smtlib::LEQ, x, th.numeral(BigInt(8), th.int_sort())));
+        unsigned hx = opt.add_objective(x, true);
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_upper_value(hx) == OptValue::from_rational(Rational::value_of(8, 1)));
+    }
+
+    std::cout << "[PASS] test_opt_incremental_z3_parity\n";
+    ++g_passed;
+}
+
 int run_opt_tests() {
     std::cout << std::unitbuf;
     g_passed = 0;
@@ -2913,6 +3193,7 @@ int run_opt_tests() {
     test_fuzz_regressions();
     test_opt_gap_closure_suite();
     test_bv_box_parallel();
+    test_opt_incremental_z3_parity();
     std::cout << "All " << g_passed << " opt tests passed.\n";
     return 0;
 }

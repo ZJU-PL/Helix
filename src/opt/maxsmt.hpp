@@ -60,6 +60,7 @@ struct MaxSmtConfig {
     uint32_t lns_conflicts = 1000;
     bool enable_sls = false;
     bool incremental = false;
+    bool preserve_clauses = false; // Keep conservative aux definitions/clauses in base_solver (Z3 scoped_lex=false)
     std::string sat_solver = "auto";
     std::string sat_profile = "default";
     int64_t timeout_ms = 0;

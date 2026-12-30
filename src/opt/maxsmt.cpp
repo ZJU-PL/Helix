@@ -276,7 +276,9 @@ Term* build_pb_cost_bound(Theory& th,
 struct ScopedPop {
     HelixSolver& s;
     bool active = true;
-    explicit ScopedPop(HelixSolver& solver) : s(solver) { s.push(1); }
+    explicit ScopedPop(HelixSolver& solver, bool do_push = true) : s(solver), active(do_push) {
+        if (active) s.push(1);
+    }
     ~ScopedPop() {
         if (active) s.pop(1);
     }
@@ -1016,8 +1018,15 @@ MaxSmtResult solve_core_guided(HelixSolver& s,
     std::vector<Term*> persisted_extra;
     std::mt19937_64 rng(cfg.random_seed == 0 ? 0x501c0deULL : static_cast<uint64_t>(cfg.random_seed));
 
+    // Match Z3's `scoped_lex() == false`: when preserving clauses across lexicographic
+    // `maxres` objectives, avoid popping conservative auxiliary definitions/learned clauses
+    // (the caller's outer lex scope still protects the base solver).
+    const bool keep_clauses =
+        cfg.preserve_clauses && commit_optimal && engine == "maxres" &&
+        !cfg.on_model && !cfg.incremental;
+
     {
-        ScopedPop scope(s);
+        ScopedPop scope(s, !keep_clauses);
 
         for (const auto& sc : softs) {
             Term* r = mk_fresh_bool(th, "@maxcore_r_", aux_ctr);

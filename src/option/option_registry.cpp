@@ -266,7 +266,7 @@ const std::vector<OptionDescriptor>& descriptor_table() {
         {"opt", "solution_prefix", ":opt.solution_prefix", K::String, "",
          "filename prefix for dumping improving model files (empty = disabled)", {}},
         {"opt", "incremental", ":opt.incremental", K::Bool, "false",
-         "enable incremental-safe mode (preserves worker state across push/pop)", {}},
+         "disable destructive preprocessing/hardening for incremental callbacks (push/pop worker reuse is always active)", {}},
 
         // ---- chc ----
         {"chc", "engine", ":chc.engine", K::Enum, "auto",

@@ -680,6 +680,7 @@ void HelixSolver::ensure_opt_ctx() {
     hooks.opt_create(opt_ctx_, theory_);
     const bool track_opt_cores = options_.produce_unsat_cores();
     size_t pos = 0;
+    size_t iv_pos = 0;
     for (size_t lvl = 0; lvl <= stack_level_; ++lvl) {
         size_t end = (lvl < assertion_marks_.size()) ? assertion_marks_[lvl] : assertions_.size();
         while (pos < end) {
@@ -694,10 +695,12 @@ void HelixSolver::ensure_opt_ctx() {
             }
             ++pos;
         }
+        size_t iv_end = (lvl < initial_value_marks_.size()) ? initial_value_marks_[lvl] : initial_values_.size();
+        while (iv_pos < iv_end) {
+            hooks.opt_set_initial_value(opt_ctx_, initial_values_[iv_pos].first, initial_values_[iv_pos].second);
+            ++iv_pos;
+        }
         if (lvl < stack_level_) hooks.opt_push(opt_ctx_);
-    }
-    for (const auto& [v, val] : initial_values_) {
-        hooks.opt_set_initial_value(opt_ctx_, v, val);
     }
 }
 

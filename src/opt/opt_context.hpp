@@ -1,5 +1,6 @@
 #pragma once
 
+#include "logic/formula_features.hpp"
 #include "logic/rational.hpp"
 #include "logic/term.hpp"
 #include "logic/theory.hpp"
@@ -156,8 +157,17 @@ public:
 
 private:
     struct WorkerState;
+    struct HardFeatureCache {
+        size_t scanned_hard = 0;
+        size_t scanned_tracked = 0;
+        FormulaFeatures features{};
+        bool has_quant = false;
+        bool all_linear = true;
+    };
 
-    WorkerState& ensure_worker(bool pure_linear_mode, bool has_maxsmt);
+    void refresh_hard_feature_cache() const;
+    WorkerState& ensure_worker(bool pure_linear_mode, bool has_maxsmt,
+                               const std::vector<Term*>& assumptions);
     void unwind_worker_pareto();
     void reset_worker();
     OptModelSnapshot translate_model_from(HelixSolver& worker,
@@ -220,8 +230,14 @@ private:
 
     // Pareto GIA state (blocked dominated region across successive check() calls)
     bool pareto_active_ = false;
+    bool pareto1_done_ = false;
     std::vector<std::vector<OptValue>> pareto_points_;
+    std::vector<Term*> pareto_assumps_;
     uint64_t pareto_epoch_ = 0;
+
+    // Incremental scoped feature cache over `hard_` and `tracked_`.
+    mutable HardFeatureCache hard_cache_;
+    std::vector<HardFeatureCache> hard_cache_marks_;
 
     // Model callback & dumping state
     OptOnModelCallback on_model_cb_;

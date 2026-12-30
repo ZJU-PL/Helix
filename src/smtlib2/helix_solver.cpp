@@ -720,6 +720,7 @@ void HelixSolver::push(uint32_t levels) {
         feature_marks_.emplace_back(feature_scan_idx_, cached_assertion_features_);
         named_assertion_marks_.push_back(named_assertions_.size());
         named_term_marks_.push_back(named_term_order_.size());
+        initial_value_marks_.push_back(initial_values_.size());
         rec_fun_def_marks_.push_back(rec_fun_defs_.size());
         rec_fun_axiom_marks_.push_back(rec_fun_axioms_.size());
         fp_rel_marks_.push_back(fp_rels_order_.size());
@@ -774,6 +775,10 @@ void HelixSolver::pop(uint32_t levels) {
                 named_terms_.erase(named_term_order_.back());
             }
             named_term_order_.pop_back();
+        }
+        if (!initial_value_marks_.empty()) {
+            initial_values_.resize(initial_value_marks_.back());
+            initial_value_marks_.pop_back();
         }
         size_t rdm = rec_fun_def_marks_.back();
         rec_fun_def_marks_.pop_back();
@@ -881,9 +886,10 @@ void HelixSolver::set_initial_value(Term* var, Term* value) {
         throw SMTLIBException("initial value sort does not match variable sort");
     }
     const auto& hooks = side_engine_hooks();
-    for (auto& [v, x] : initial_values_) {
-        if (v == var) {
-            x = value;
+    const size_t scope_start = initial_value_marks_.empty() ? 0 : initial_value_marks_.back();
+    for (size_t i = scope_start; i < initial_values_.size(); ++i) {
+        if (initial_values_[i].first == var) {
+            initial_values_[i].second = value;
             if (opt_ctx_ && hooks.opt_set_initial_value) hooks.opt_set_initial_value(opt_ctx_, var, value);
             return;
         }
@@ -1158,6 +1164,7 @@ std::vector<Term*> HelixSolver::get_assertions() const {
 
 void HelixSolver::reset() {
     initial_values_.clear();
+    initial_value_marks_.clear();
     assertions_.clear();
     assertion_names_.clear();
     assertion_marks_.clear();
@@ -1208,6 +1215,8 @@ void HelixSolver::reset() {
 }
 
 void HelixSolver::reset_assertions() {
+    initial_values_.clear();
+    initial_value_marks_.clear();
     assertions_.clear();
     assertion_names_.clear();
     assertion_marks_.clear();
