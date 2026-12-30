@@ -4315,6 +4315,75 @@ static void test_opt_z3_audit_regressions() {
             CHECK(OptionRegistry::resolve_key("opt.core_minimize") == smtlib::CORE_MINIMIZE);
             CHECK(OptionRegistry::resolve_key("core-minimize") == smtlib::CORE_MINIMIZE);
         }
+        {
+            // (e8) Recession-cone lex_after_unbounded over deeply shared let-DAG (QF_LRA)
+            //      must memoize DAG nodes and prove exact (+oo, +oo) instead of falling back
+            //      to an unconverged SAT interval with stale model.
+            std::ostringstream ss;
+            ss << "(set-option :print-success false)\n"
+               << "(set-option :opt.validate true)\n"
+               << "(set-logic QF_LRA)\n"
+               << "(declare-const u Real) (declare-const v Real)\n"
+               << "(assert (let ((b0 (and (>= u 0.0) (< (- u v) 4.0))))\n";
+            for (int k = 1; k <= 14; ++k) {
+                ss << "  (let ((b" << k << " (and b" << (k - 1) << " b" << (k - 1) << ")))\n";
+            }
+            ss << "  b14";
+            for (int k = 0; k <= 14; ++k) ss << ")";
+            ss << ")\n(maximize u)\n(minimize v)\n(check-sat)\n(get-objectives)\n";
+            HelixSolver hs;
+            std::ostringstream out;
+            SMTLIB2Parser p(hs, hs.options(), out);
+            CHECK(p.parse_string(ss.str(), "<test-opt-e8-letdag-recession>") == 0);
+            const std::string o = out.str();
+            CHECK(o.find("(error") == std::string::npos);
+            CHECK(o.find("sat") != std::string::npos);
+            CHECK(o.find("(u oo)") != std::string::npos);
+            CHECK(o.find("(v oo)") != std::string::npos);
+        }
+        {
+            // (e9) opt.validate=true on define-fun wrapping Array equality softs (QF_ABV)
+            //      and RegLan-sorted equalities (QF_SLIA) must not falsely fail validation.
+            const std::string smt_abv = R"(
+(set-option :print-success false)
+(set-option :opt.validate true)
+(set-logic QF_ABV)
+(declare-const a (Array (_ BitVec 8) (_ BitVec 8)))
+(declare-const b (Array (_ BitVec 8) (_ BitVec 8)))
+(declare-const k (_ BitVec 8))
+(define-fun eq_arr () Bool (= (store a k (_ bv1 8)) (store b k (_ bv1 8))))
+(assert-soft eq_arr :weight 7 :id g)
+(check-sat)
+(get-objectives)
+)";
+            HelixSolver hs1;
+            std::ostringstream out1;
+            SMTLIB2Parser p1(hs1, hs1.options(), out1);
+            CHECK(p1.parse_string(smt_abv, "<test-opt-e9-def-arr>") == 0);
+            const std::string o1 = out1.str();
+            CHECK(o1.find("(error") == std::string::npos);
+            CHECK(o1.find("(g 0)") != std::string::npos);
+
+            const std::string smt_slia = R"(
+(set-option :print-success false)
+(set-option :opt.validate true)
+(set-logic QF_SLIA)
+(declare-const r RegLan)
+(declare-const s String)
+(assert (= r (re.++ (str.to_re "a") (re.* (str.to_re "b")))))
+(assert (str.in_re s r))
+(assert-soft (<= (str.len s) 3) :weight 4 :id g)
+(check-sat)
+(get-objectives)
+)";
+            HelixSolver hs2;
+            std::ostringstream out2;
+            SMTLIB2Parser p2(hs2, hs2.options(), out2);
+            CHECK(p2.parse_string(smt_slia, "<test-opt-e9-reglan>") == 0);
+            const std::string o2 = out2.str();
+            CHECK(o2.find("(error") == std::string::npos);
+            CHECK(o2.find("(g 0)") != std::string::npos);
+        }
     }
 
     std::cout << "[PASS] test_opt_z3_audit_regressions\n";

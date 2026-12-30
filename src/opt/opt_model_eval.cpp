@@ -170,6 +170,8 @@ Term* OptContext::evaluate_in_snapshot(const OptModelSnapshot& snap, Term* root)
     for (const auto& fi : snap.func_interps) fmap[fi.fun] = &fi;
 
     std::unordered_map<TermVariable*, Term*> env;
+    std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> closed_memo;
+    std::function<Term*(Term*)> eval_impl;
     std::function<Term*(Term*)> eval = [&](Term* t) -> Term* {
         if (!t) return t;
         while (t->is_annotated()) t = t->as_annot()->subterm();
@@ -178,6 +180,16 @@ Term* OptContext::evaluate_in_snapshot(const OptModelSnapshot& snap, Term* root)
             auto it = env.find(t->as_var());
             return it != env.end() ? it->second : t;
         }
+        const bool can_memo = env.empty();
+        if (can_memo) {
+            auto mit = closed_memo.find(t);
+            if (mit != closed_memo.end()) return mit->second;
+        }
+        Term* res = eval_impl(t);
+        if (can_memo) closed_memo.emplace(t, res);
+        return res;
+    };
+    eval_impl = [&](Term* t) -> Term* {
         if (t->is_let()) {
             auto* lt = t->as_let();
             std::vector<Term*> vals;
@@ -615,13 +627,20 @@ void OptContext::validate_result(LBool status, const std::vector<Term*>& assumpt
             stk.pop_back();
             if (!t || !vis.insert(t).second) continue;
             if (t->is_quantified() || t->is_lambda() || t->is_match()) return true;
-            if (t->sort() && t->sort()->real_sort()->is_array_sort()) return true;
+            if (t->sort()) {
+                const Sort* rs = t->sort()->real_sort();
+                if (rs->is_array_sort() || rs->is_reglan_sort()) return true;
+            }
             if (t->is_annotated()) stk.push_back(t->as_annot()->subterm());
             else if (t->is_let()) {
                 for (Term* v : t->as_let()->values()) stk.push_back(v);
                 stk.push_back(t->as_let()->subterm());
             } else if (t->is_application()) {
-                for (Term* p : t->as_app()->parameters()) stk.push_back(p);
+                const auto* app = t->as_app();
+                if (app->function()->is_defined() && app->function()->definition()) {
+                    stk.push_back(app->function()->definition());
+                }
+                for (Term* p : app->parameters()) stk.push_back(p);
             }
         }
         return false;

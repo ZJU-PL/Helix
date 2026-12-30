@@ -167,7 +167,10 @@ OptSmtResult optimize_lex_after_unbounded(HelixSolver& s,
         const uint64_t tag = ray_tag_ctr.fetch_add(1, std::memory_order_relaxed);
         uint64_t d_idx = 0;
         std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> d_vars;
-        uint32_t node_budget = 2048;
+        std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> homog_memo;
+        std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> ray_memo_pos;
+        std::unordered_map<Term*, Term*, TermPtrHash, TermPtrEq> ray_memo_neg;
+        uint32_t node_budget = 32768;
 
         auto mentions_numeric = [&](const Term* root) -> bool {
             if (!root) return false;
@@ -234,11 +237,19 @@ OptSmtResult optimize_lex_after_unbounded(HelixSolver& s,
             return false;
         };
 
+        std::function<Term*(Term*)> homog_impl;
         std::function<Term*(Term*)> homog = [&](Term* t) -> Term* {
-            if (!t || node_budget == 0) return nullptr;
-            --node_budget;
+            if (!t) return nullptr;
             while (t->is_annotated()) t = t->as_annot()->subterm();
             if (t->is_let()) t = formula_unlet(t);
+            if (auto it = homog_memo.find(t); it != homog_memo.end()) return it->second;
+            if (node_budget == 0) return nullptr;
+            --node_budget;
+            Term* r = homog_impl(t);
+            homog_memo.emplace(t, r);
+            return r;
+        };
+        homog_impl = [&](Term* t) -> Term* {
             Rational cv;
             if (extract_const(t, cv)) return d_zero;
             if (!t->is_application()) return nullptr;
@@ -369,11 +380,20 @@ OptSmtResult optimize_lex_after_unbounded(HelixSolver& s,
             return th.mk_and(orig, mk_cmp(th, hop, ha, hb));
         };
 
+        std::function<Term*(Term*, bool)> build_ray_impl;
         std::function<Term*(Term*, bool)> build_ray = [&](Term* f, bool neg) -> Term* {
-            if (!f || node_budget == 0) return nullptr;
-            --node_budget;
+            if (!f) return nullptr;
             while (f->is_annotated()) f = f->as_annot()->subterm();
             if (f->is_let()) f = formula_unlet(f);
+            auto& memo = neg ? ray_memo_neg : ray_memo_pos;
+            if (auto it = memo.find(f); it != memo.end()) return it->second;
+            if (node_budget == 0) return nullptr;
+            --node_budget;
+            Term* r = build_ray_impl(f, neg);
+            memo.emplace(f, r);
+            return r;
+        };
+        build_ray_impl = [&](Term* f, bool neg) -> Term* {
             if (!f->is_application()) return nullptr;
             auto* app = f->as_app();
             FunctionSymbol* fn = app->function();
@@ -819,6 +839,13 @@ OptSmtResult optimize_lex_after_unbounded(HelixSolver& s,
             }
             hi = OptValue::from_rational(t);
             step = lo.is_finite() ? Rational::one() : step.mul(Rational::two());
+        }
+    }
+
+    if (result == LBool::SAT && !decided) {
+        result = LBool::UNKNOWN;
+        if (res.reason_unknown.empty()) {
+            res.reason_unknown = "limit after unbounded objective did not converge";
         }
     }
 
