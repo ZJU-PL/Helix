@@ -1644,6 +1644,28 @@ class TestPythonOptimizeAPI(unittest.TestCase):
         self.assertEqual(_val_tuple_from_helix(o_ew.upper_values(helix.OptimizeObjective(o_ew, 0, True))), (0, Fraction(0), 0))
         self.assertEqual(_val_tuple_from_helix(o_ew.upper_values(helix.OptimizeObjective(o_ew, 1, True))), (0, Fraction(1, 7), 0))
 
+        # 19. incremental=True + enable_sat=True + on_model injecting multiple non-propositional Int cuts
+        for eng in ("maxres", "rc2", "linear", "maxresw", "pd-maxres", "maxres-bin", "rc2bin"):
+            c_om = helix.Context()
+            o_om = helix.Optimize(ctx=c_om)
+            o_om.set(priority="lex", enable_sat=True, incremental=True, maxsat_engine=eng, validate=True)
+            oa, ob, oc = helix.Bools("a b c", c_om)
+            ox = helix.Int("x", c_om)
+            o_om.add(helix.Or(oa, ob), helix.Or(ob, oc))
+            h_om = o_om.add_soft(oa, 4, id="g")
+            o_om.add_soft(ob, 3, id="g")
+            o_om.add_soft(oc, 2, id="g")
+            inj = [False]
+            def cb_om(m, o_om=o_om, oa=oa, ox=ox, inj=inj):
+                if not inj[0]:
+                    inj[0] = True
+                    o_om.add(helix.Implies(oa, ox >= 5), ox <= 2)
+            o_om.set_on_model(cb_om)
+            self.assertEqual(o_om.check(), helix.sat, msg=eng)
+            self.assertFalse(helix.is_true(o_om.model().eval(oa, True)), msg=eng)
+            self.assertEqual(o_om.lower(h_om).as_long(), 4, msg=eng)
+            o_om.set_on_model(None)
+
 
 if __name__ == "__main__":
     unittest.main()

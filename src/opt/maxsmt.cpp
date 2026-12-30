@@ -1033,9 +1033,16 @@ MaxSmtResult solve_core_guided(HelixSolver& s,
                         break;
                     }
                     res.status = fr;
-                    if (fr == LBool::UNKNOWN) res.reason_unknown = opt_reason_to_string(s.reason_unknown());
+                    if (fr == LBool::UNKNOWN) {
+                        res.lower = OptValue::from_rational(best_lb());
+                        res.upper = OptValue::from_rational(upper);
+                        res.reason_unknown = opt_reason_to_string(s.reason_unknown());
+                    }
                     break;
                 }
+            } else if (res.status == LBool::UNKNOWN) {
+                res.lower = OptValue::from_rational(best_lb());
+                res.upper = OptValue::from_rational(upper);
             }
         }
     }

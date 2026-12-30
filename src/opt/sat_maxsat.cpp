@@ -168,16 +168,21 @@ MaxSmtResult solve_sat_maxsmt(Theory& th,
             if (cfg.drain_extra_hard) {
                 auto extra = cfg.drain_extra_hard();
                 bool added_new = false;
+                bool non_prop = false;
                 for (Term* ef : extra) {
                     if (!seen_hard.insert(ef).second) continue;
                     added_new = true;
                     out_extra_hard.push_back(ef);
                     if (!is_pure_prop_term(ef)) {
-                        out_fallback_to_smt = true;
-                        extra_hard_added = true;
-                        return true;
+                        non_prop = true;
+                    } else if (!non_prop) {
+                        enc.assert_formula(ef);
                     }
-                    enc.assert_formula(ef);
+                }
+                if (non_prop) {
+                    out_fallback_to_smt = true;
+                    extra_hard_added = true;
+                    return true;
                 }
                 if (added_new) {
                     extra_hard_added = true;
@@ -235,9 +240,11 @@ MaxSmtResult solve_sat_maxsmt(Theory& th,
                 if (extra_hard_added) continue;
                 return finalize_sat(c);
             }
-            res.status = (r == SatSolver::UNSAT) ? LBool::UNSAT : LBool::UNKNOWN;
-            if (res.status == LBool::UNKNOWN) res.reason_unknown = dl.timed_out ? "timeout" : "incomplete";
-            return res;
+            if (r == SatSolver::UNSAT) {
+                res.status = LBool::UNSAT;
+                return res;
+            }
+            return finalize_unknown();
         }
         return finalize_unknown();
     }

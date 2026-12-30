@@ -159,10 +159,6 @@ OptSmtResult optimize_lex_after_unbounded(HelixSolver& s,
     auto try_exact_linear_recession = [&](OptSmtResult& out) -> bool {
         if (th.has_logic() && th.logic().is_difference_logic()) return false;
         auto base_asserts = s.get_assertions();
-        if (!is_pure_linear_problem(base_asserts, obj)) return false;
-        for (const auto& [ut, _] : unbounded_objs) {
-            if (!is_pure_linear_problem(base_asserts, ut)) return false;
-        }
         const bool allow_real = !th.has_logic() || th.logic().is_has_reals() || th.logic().name() == "ALL";
         Sort* d_sort = allow_real ? th.real_sort() : th.int_sort();
         Term* d_zero = allow_real ? th.constant(Rational::zero(), d_sort) : th.numeral(BigInt::zero(), d_sort);
@@ -330,6 +326,16 @@ OptSmtResult optimize_lex_after_unbounded(HelixSolver& s,
                 Term* ht = homog(ps[1]);
                 Term* he = homog(ps[2]);
                 if (ht && he && ht == he) return ht;
+            }
+            // Any numeric-sorted term whose subterms contain no numeric variables
+            // (e.g., `(bval db)`, `(str.len s)`, `(uf bv_const)`) is constant along
+            // arithmetic recession rays x + t*d.
+            if (t->sort()->real_sort()->is_numeric_sort() && !ps.empty()) {
+                bool any_num_arg = false;
+                for (Term* p : ps) {
+                    if (mentions_numeric(p)) { any_num_arg = true; break; }
+                }
+                if (!any_num_arg) return d_zero;
             }
             return nullptr;
         };
@@ -743,7 +749,7 @@ OptSmtResult optimize_lex_after_unbounded(HelixSolver& s,
                             witness_val = wv;
                         }
                     }
-                    if (is_pure_linear_problem(s.get_assertions(), max_obj)) {
+                    if (s.has_simplex_model()) {
                         static uint64_t hint_ctr = 0;
                         Term* hvar = th.term(th.get_or_create_fresh_aux_fun(
                             "@opt_lex_unb_h_" + std::to_string(hint_ctr++), {}, rs));
@@ -780,7 +786,12 @@ OptSmtResult optimize_lex_after_unbounded(HelixSolver& s,
                 }
                 above_lo_feasible = false;
             }
-            if (witness_val && OptValue::from_rational(*witness_val) > lo &&
+            // Only use an interior witness value as a jump candidate during one-sided
+            // growth or integer search; once both Real bounds [lo, hi] are finite,
+            // letting interior witnesses preempt bisection causes a Zeno loop that
+            // never shrinks `hi`.
+            if ((is_int || !hi.is_finite()) && witness_val &&
+                OptValue::from_rational(*witness_val) > lo &&
                 OptValue::from_rational(*witness_val) < hi) {
                 fallback_candidate = *witness_val;
             }

@@ -4131,6 +4131,126 @@ static void test_opt_z3_audit_regressions() {
             CHECK(opt.get_lower_value(hs) == OptValue::from_rational(Rational::value_of(3, 1)));
             CHECK(opt.get_upper_value(hs) == OptValue::from_rational(Rational::value_of(3, 1)));
         }
+
+        // (e) 20-round fuzzing regressions:
+        //     - (e1) Combined-theory (DT + BV + LIRA) lex_after_unbounded exact `5/2 - eps` (no Zeno creep)
+        //     - (e2) incremental=true + enable_sat=true + on_model injecting MULTIPLE non-prop constraints
+        //            must never drop constraints #2..k when falling back from sat_maxsat to SMT!
+        //     - (e3) SMT-LIB2 `(assert (! ... :named ...))` + `:produce-unsat-cores true` + `:opt.validate true`
+        {
+            // (e1)
+            const std::string smt_e1 = R"(
+                (set-option :opt.validate true)
+                (declare-datatypes ((BoxI 0)) (((mkb (bval Int)))))
+                (declare-fun x () Int) (declare-fun z () Int) (declare-fun r () Real)
+                (declare-fun b () (_ BitVec 4)) (declare-fun q () Bool) (declare-fun db () BoxI)
+                (assert (>= x 0)) (assert (>= z 0)) (assert (<= z 8))
+                (assert (>= r 0.0)) (assert (<= r 5.0)) (assert (bvule b (_ bv12 4)))
+                (assert (=> (>= x 2) (> (/ 5.0 2.0) r)))
+                (assert (=> q (<= z 4)))
+                (assert (or (and (<= x 5) (= z 8)) (and (>= x 0) (<= z 4))))
+                (assert (>= (bval db) 0)) (assert (<= (bval db) z))
+                (maximize x) (maximize z) (maximize (ite q (+ z 3) z)) (maximize r)
+                (check-sat) (get-objectives)
+            )";
+            HelixSolver hs;
+            hs.set_option(":print-success", false);
+            std::ostringstream out;
+            SMTLIB2Parser p(hs, hs.options(), out);
+            CHECK(p.parse_string(smt_e1, "<test-opt-e1>") == 0);
+            const std::string res = out.str();
+            CHECK(res.find("Opt validation failed") == std::string::npos);
+            CHECK(res.find("(z 4)") != std::string::npos);
+            CHECK(res.find("(+ (/ 5 2) (* (- 1) epsilon))") != std::string::npos);
+        }
+        {
+            // (e2)
+            Theory th;
+            th.set_logic(Logics::all_logic());
+            Term* a = mk_bool_const(th, "om_a");
+            Term* b = mk_bool_const(th, "om_b");
+            Term* c = mk_bool_const(th, "om_c");
+            Term* x = mk_int_const(th, "om_x");
+            for (const char* eng : {"maxres", "rc2", "linear", "maxresw", "pd-maxres", "maxres-bin", "rc2bin"}) {
+                OptContext opt(th);
+                opt.params().enable_sat = true;
+                opt.params().incremental = true;
+                opt.params().maxsat_engine = eng;
+                opt.params().validate = true;
+                opt.add_hard(th.mk_or(a, b));
+                opt.add_hard(th.mk_or(b, c));
+                unsigned hs_id = opt.add_soft(a, Rational::value_of(4, 1), "g");
+                opt.add_soft(b, Rational::value_of(3, 1), "g");
+                opt.add_soft(c, Rational::value_of(2, 1), "g");
+                bool injected = false;
+                opt.set_on_model([&](const OptModelSnapshot&) {
+                    if (!injected) {
+                        injected = true;
+                        opt.add_hard(th.mk_implies(a, mk_bin(th, smtlib::GEQ, x, th.numeral(BigInt(5), th.int_sort()))));
+                        opt.add_hard(mk_bin(th, smtlib::LEQ, x, th.numeral(BigInt(2), th.int_sort())));
+                    }
+                });
+                CHECK(opt.optimize() == LBool::SAT);
+                CHECK(opt.evaluate_in_model(a) == th.false_term());
+                CHECK(opt.get_lower_value(hs_id) == OptValue::from_rational(Rational::value_of(4, 1)));
+                opt.set_on_model(nullptr);
+            }
+        }
+        {
+            // (e3)
+            const std::string smt_e3 = R"(
+                (set-option :produce-models true)
+                (set-option :produce-unsat-cores true)
+                (set-option :opt.validate true)
+                (declare-const x Int) (declare-const y Int)
+                (assert (>= x 0)) (assert (<= x 6))
+                (assert (>= y 0)) (assert (<= y 6))
+                (assert (! (<= (+ x y) 5) :named n_sum))
+                (maximize x)
+                (check-sat)
+                (get-objectives)
+            )";
+            HelixSolver hs;
+            hs.set_option(":print-success", false);
+            std::ostringstream out;
+            SMTLIB2Parser p(hs, hs.options(), out);
+            CHECK(p.parse_string(smt_e3, "<test-opt-e3>") == 0);
+            const std::string res = out.str();
+            CHECK(res.find("(error") == std::string::npos);
+            CHECK(res.find("(x 5)") != std::string::npos);
+        }
+        {
+            // (e4) maxlex + core-guided MaxSMT hitting UNKNOWN on final active.empty() model extraction
+            //      must report sound [best_lb, upper] (never default [0, 0] contradicting incumbent model!)
+            Theory th;
+            th.set_logic(Logics::all_logic());
+            Term* ba = mk_bool_const(th, "ml_ba");
+            Term* bc = mk_bool_const(th, "ml_bc");
+            OptContext opt(th);
+            opt.params().priority = "box";
+            opt.params().maxsat_engine = "maxresw";
+            opt.params().enable_sat = false;
+            opt.params().elim_01 = false;
+            opt.params().maxlex_enable = true;
+            opt.params().maxres_lp_relaxation = true;
+            opt.params().validate = true;
+            opt.add_hard(th.mk_not(ba));
+            unsigned hg = opt.add_soft(ba, Rational::value_of(1, 2), "g0");
+            opt.add_soft(bc, Rational::value_of(2, 1), "g0");
+            for (int64_t rl : {1, 2, 5, 10, 25}) {
+                opt.params().rlimit = rl;
+                LBool r = opt.optimize();
+                CHECK(r == LBool::SAT || r == LBool::UNKNOWN);
+                if (r == LBool::SAT) {
+                    CHECK(opt.get_lower_value(hg) == OptValue::from_rational(Rational::value_of(1, 2)));
+                    CHECK(opt.get_upper_value(hg) == OptValue::from_rational(Rational::value_of(1, 2)));
+                }
+            }
+            opt.params().rlimit = 0;
+            CHECK(opt.optimize() == LBool::SAT);
+            CHECK(opt.get_lower_value(hg) == OptValue::from_rational(Rational::value_of(1, 2)));
+            CHECK(opt.get_upper_value(hg) == OptValue::from_rational(Rational::value_of(1, 2)));
+        }
     }
 
     std::cout << "[PASS] test_opt_z3_audit_regressions\n";

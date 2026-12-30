@@ -628,12 +628,18 @@ void OptContext::validate_result(LBool status, const std::vector<Term*>& assumpt
         for (size_t i = 0; i < tracked_.size(); ++i) {
             Term* tl = tracked_[i].second;
             if (!tl) continue;
+            // Synthetic SMT-LIB2 `:named` labels are created via `get_or_create_instantiated_fun`
+            // rather than `declare-fun` so they do not pollute user models; their underlying
+            // formula `tracked_[i].first` is already validated via `hard_`.
+            const bool synthetic_label =
+                tl->is_application() && tl->as_app()->num_params() == 0 &&
+                !th_.lookup_declared_fun(tl->as_app()->function()->name());
             Term* ev = evaluate_in_snapshot(snap, tl);
             if (ev == th_.false_term()) {
                 fail_val(std::string(label) + " violates tracked label #" + std::to_string(i) +
                          ": " + print_term::format_term(tl, false));
             }
-            if (ev != th_.true_term() && !has_unverifiable_syntax(tl)) {
+            if (!synthetic_label && ev != th_.true_term() && !has_unverifiable_syntax(tl)) {
                 fail_val(std::string(label) + " did not verify tracked label #" + std::to_string(i) +
                          ": " + print_term::format_term(tl, false) + " -> " +
                          print_term::format_term(ev, false));
