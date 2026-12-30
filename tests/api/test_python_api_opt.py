@@ -47,7 +47,8 @@ def _val_tuple_from_z3(vec):
         return (1 if inf_c > 0 else -1, Fraction(0), 0)
     f = vec[1]
     fin = Fraction(f.as_long()) if z3.is_int_value(f) else f.as_fraction()
-    eps_c = vec[2].as_long()
+    e = vec[2]
+    eps_c = Fraction(e.as_long()) if z3.is_int_value(e) else e.as_fraction()
     return (0, fin, 0 if eps_c == 0 else (1 if eps_c > 0 else -1))
 
 
@@ -1230,6 +1231,164 @@ class TestPythonOptimizeAPI(unittest.TestCase):
         self.assertEqual(mt_errors, [])
         gc.collect()
         self.assertEqual(len(helix.helix._OPT_ON_MODEL_REGISTRY), base_reg_len)
+
+    def test_z3_audit_regressions(self):
+        # 1. All 7 MaxSAT engines with enable_sat=True + on_model dynamic cuts (no infinite loop)
+        for eng in ("maxres", "rc2", "linear", "maxresw", "pd-maxres", "maxres-bin", "rc2bin"):
+            ctx = helix.Context()
+            ho = helix.Optimize(ctx=ctx)
+            ho.set(maxsat_engine=eng, enable_sat=True, timeout=2000)
+            p, q = helix.Bools("p q", ctx=ctx)
+            h = ho.add_soft(p, 2)
+            ho.add_soft(q, 3)
+
+            def cb(m, ho=ho, p=p, q=q):
+                if helix.is_true(m.eval(p, True)) and helix.is_true(m.eval(q, True)):
+                    ho.add(helix.Not(helix.And(p, q)))
+
+            ho.set_on_model(cb)
+            self.assertEqual(ho.check(), helix.sat, f"engine={eng}")
+            self.assertEqual(ho.lower(h).as_long(), 2, f"engine={eng}")
+
+        # 2. 1-objective priority=box repeated check returns (sat, sat) matching Z3
+        c_b1 = helix.Context()
+        ob1 = helix.Optimize(ctx=c_b1)
+        ob1.set(priority="box")
+        x1 = helix.Int("x", ctx=c_b1)
+        ob1.add(x1 >= 0, x1 <= 5)
+        h1 = ob1.maximize(x1)
+        self.assertEqual(ob1.check(), helix.sat)
+        self.assertEqual(ob1.lower(h1).as_long(), 5)
+        self.assertEqual(ob1.check(), helix.sat)
+        self.assertEqual(ob1.lower(h1).as_long(), 5)
+
+        # 3. optsmt_lex_after_unbounded=False leaves subsequent objectives unrestricted [-oo, +oo]
+        c_lu = helix.Context()
+        olu = helix.Optimize(ctx=c_lu)
+        olu.set(optsmt_lex_after_unbounded=False)
+        xl, yl = helix.Ints("x y", ctx=c_lu)
+        olu.add(xl >= 0, yl >= 0, yl <= 10)
+        hlx, hly = olu.maximize(xl), olu.maximize(yl)
+        self.assertEqual(olu.check(), helix.sat)
+        self.assertEqual(olu.lower_values(hlx)[0].as_long(), 1)
+        self.assertEqual(olu.lower_values(hly)[0].as_long(), -1)
+        self.assertEqual(olu.upper_values(hly)[0].as_long(), 1)
+
+        # 4. Duplicate untracked + tracked assertion does not falsely blame track label in unsat_core
+        c_dt = helix.Context()
+        odt = helix.Optimize(ctx=c_dt)
+        xd = helix.Int("x", ctx=c_dt)
+        pd = helix.Bool("p1", ctx=c_dt)
+        odt.add(xd >= 10)
+        odt.assert_and_track(xd >= 10, pd)
+        odt.add(xd <= 5)
+        self.assertEqual(odt.check(), helix.unsat)
+        self.assertEqual(len(odt.unsat_core()), 0)
+
+        # 5. Stale objective bounds reset on SAT -> push -> UNSAT
+        c_sb = helix.Context()
+        osb = helix.Optimize(ctx=c_sb)
+        xs = helix.Int("x", ctx=c_sb)
+        osb.add(xs >= 0, xs <= 10)
+        hsb = osb.maximize(xs)
+        self.assertEqual(osb.check(), helix.sat)
+        self.assertEqual(osb.upper(hsb).as_long(), 10)
+        osb.push()
+        osb.add(xs >= 20)
+        self.assertEqual(osb.check(), helix.unsat)
+        self.assertEqual(osb.lower_values(hsb)[0].as_long(), -1)
+        self.assertEqual(osb.upper_values(hsb)[0].as_long(), 1)
+        osb.pop()
+        self.assertEqual(osb.check(), helix.sat)
+        self.assertEqual(osb.upper(hsb).as_long(), 10)
+
+        # 6. Symba mixed-LIRA with boundary Real disequality terminates immediately (no Zeno loop)
+        c_sz = helix.Context()
+        osz = helix.Optimize(ctx=c_sz)
+        osz.set(priority="box", optsmt_engine="symba", timeout=2000)
+        xr, yr = helix.Reals("x y", ctx=c_sz)
+        ir = helix.Int("i", ctx=c_sz)
+        osz.add(xr >= -2, yr >= -2, xr <= 2, yr <= 6, xr != 2, ir >= 0, ir <= 3,
+                xr <= helix.ToReal(ir) + helix.Q(1, 2, ctx=c_sz))
+        hxr, hyr, hir = osz.maximize(xr), osz.maximize(yr), osz.maximize(ir)
+        self.assertEqual(osz.check(), helix.sat)
+        self.assertEqual([v.as_long() for v in osz.upper_values(hxr)], [0, 2, -1])
+        self.assertEqual(osz.upper(hyr).as_long(), 6)
+        self.assertEqual(osz.upper(hir).as_long(), 3)
+
+        # 7. Open Real Pareto terminates immediately with unknown (no 10k-step hang)
+        c_po = helix.Context()
+        opo = helix.Optimize(ctx=c_po)
+        opo.set(priority="pareto", timeout=2000)
+        xp, yp = helix.Reals("x y", ctx=c_po)
+        opo.add(xp >= 0, yp >= 0, xp + yp < 10)
+        opo.maximize(xp)
+        opo.maximize(yp)
+        self.assertEqual(opo.check(), helix.unknown)
+
+        # 8. Multi-unbounded lex (2 unbounded objs -> bounded 3rd / MaxSMT 3rd)
+        c_u2 = helix.Context()
+        ou2 = helix.Optimize(ctx=c_u2)
+        ux, uy, uz = helix.Ints("x y z", ctx=c_u2)
+        up = helix.Bool("p", ctx=c_u2)
+        ou2.add(ux >= 0, uy >= 0, uz >= 0, uz <= 10,
+                helix.Or(uy == 0, uz <= 3),
+                helix.Implies(uy > 0, helix.Not(up)))
+        hux, huy, huz = ou2.maximize(ux), ou2.maximize(uy), ou2.maximize(uz)
+        hup = ou2.add_soft(up, 5)
+        self.assertEqual(ou2.check(), helix.sat)
+        self.assertEqual(ou2.upper_values(hux)[0].as_long(), 1)
+        self.assertEqual(ou2.upper_values(huy)[0].as_long(), 1)
+        self.assertEqual(ou2.upper(huz).as_long(), 3)
+        self.assertEqual(ou2.lower(hup).as_long(), 5)
+
+        # 9. Invalid / non-finite soft weights rejected via API
+        c_bw = helix.Context()
+        obw = helix.Optimize(ctx=c_bw)
+        bp = helix.Bool("bp", ctx=c_bw)
+        for bad_w in ("1/0", "0/0", "-3"):
+            with self.assertRaises(helix.HelixException):
+                obw.add_soft(bp, weight=bad_w)
+
+        # 10. sexpr() -> from_string() round-trip with fractional soft weight, quoted :id, empty soft group
+        c_rt1 = helix.Context()
+        ort1 = helix.Optimize(ctx=c_rt1)
+        rp = helix.Bool("rp", ctx=c_rt1)
+        ort1.add(helix.Not(rp))
+        ort1.add_soft(rp, weight=Fraction(3, 2), id="g 1")
+        ort1.add_soft(rp, weight=0, id="g0")
+        sx = ort1.sexpr()
+        c_rt2 = helix.Context()
+        ort2 = helix.Optimize(ctx=c_rt2)
+        ort2.from_string(sx)
+        self.assertEqual(len(ort2.objectives()), 2)
+        self.assertEqual(ort2.check(), helix.sat)
+
+        # 11. from_string() preserves :named assertions for unsat_core()
+        c_nm = helix.Context()
+        onm = helix.Optimize(ctx=c_nm)
+        onm.from_string(
+            "(set-option :produce-unsat-cores true)\n"
+            "(declare-const x Int)\n"
+            "(assert (! (> x 5) :named p1))\n"
+            "(assert (! (< x 2) :named p2))\n"
+            "(minimize x)\n"
+        )
+        self.assertEqual(onm.check(), helix.unsat)
+        self.assertEqual({str(t) for t in onm.unsat_core()}, {"p1", "p2"})
+
+        # 12. OPB parsing with no-space `min:`, uppercase `MIN:`, and normalized non-negative PB indices
+        for opb_txt, exp in (
+            ("min:+3 x1 +2 x2;\n+1 x1 +1 x2 >= 1;\n", 2),
+            ("MIN: +3 x1 +2 x2;\n+1 x1 +1 x2 >= 1;\n", 2),
+            ("min: +3 x1 +2 x2;\n+2 x1 -3 x2 >= -1;\n+1 x1 +1 x2 >= 1;\n", 3),
+        ):
+            c_opb = helix.Context()
+            oopb = helix.Optimize(ctx=c_opb)
+            oopb.from_string(opb_txt)
+            self.assertNotIn("pbge -", oopb.sexpr())
+            self.assertEqual(oopb.check(), helix.sat)
+            self.assertEqual(oopb.lower(helix.OptimizeObjective(oopb, 0, False)).as_long(), exp)
 
 
 if __name__ == "__main__":

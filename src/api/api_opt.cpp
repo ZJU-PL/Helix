@@ -553,16 +553,37 @@ void import_opt_content(context* ctx,
     }
     translator tr_out(tmp.theory(), ctx->theory());
     tr_out.clone_declarations();
+    const bool track_named = tmp.options().produce_unsat_cores();
     for (Term* a : tmp.get_assertions()) {
-        opt_ptr->add_hard(tr_out.translate_term(a));
+        std::string named_lbl;
+        if (track_named && a && a->is_annotated()) {
+            for (const auto& ann : a->as_annot()->annotations()) {
+                if (ann.key == smtlib::NAMED && std::holds_alternative<std::string_view>(ann.value)) {
+                    named_lbl = std::string(std::get<std::string_view>(ann.value));
+                    break;
+                }
+            }
+        }
+        Term* ta = tr_out.translate_term(a);
+        if (track_named && !named_lbl.empty()) {
+            Term* lt = ctx->theory().term(ctx->theory().get_or_create_instantiated_fun(
+                named_lbl, {}, {}, ctx->theory().bool_sort(), 0));
+            opt_ptr->add_hard_tracked(ta, lt);
+        } else {
+            opt_ptr->add_hard(ta);
+        }
     }
     if (tmp.has_objectives()) {
         if (auto* sub = tmp.opt_context()) {
             for (unsigned i = 0; i < sub->num_objectives(); ++i) {
                 const auto& so = sub->objective(i);
                 if (so.kind == opt::OptContext::ObjKind::MaxSmt) {
-                    for (const auto& sc : so.softs) {
-                        opt_ptr->add_soft(tr_out.translate_term(sc.formula), sc.weight, so.soft_id);
+                    if (so.softs.empty()) {
+                        opt_ptr->add_soft(ctx->theory().true_term(), Rational::zero(), so.soft_id);
+                    } else {
+                        for (const auto& sc : so.softs) {
+                            opt_ptr->add_soft(tr_out.translate_term(sc.formula), sc.weight, so.soft_id);
+                        }
                     }
                 } else {
                     opt_ptr->add_objective(tr_out.translate_term(so.term),
@@ -576,10 +597,13 @@ void import_opt_content(context* ctx,
 Rational parse_weight_string(const char* s) {
     if (!s || *s == '\0') throw SMTLIBException("null or empty soft constraint weight");
     std::string_view sv(s);
-    if (sv.find('.') != std::string_view::npos) {
-        return Rational::from_decimal_string(sv);
+    Rational r = (sv.find('.') != std::string_view::npos)
+                     ? Rational::from_decimal_string(sv)
+                     : Rational::from_string(sv);
+    if (!r.is_rational() || r.is_negative()) {
+        throw SMTLIBException("soft constraint weight must be finite and non-negative");
     }
-    return Rational::from_string(sv);
+    return r;
 }
 
 } // namespace

@@ -37,10 +37,13 @@ std::string to_lower_str(std::string_view s) {
 }
 
 Rational parse_positive_weight(std::string_view tok) {
-    if (tok.find('.') != std::string_view::npos) {
-        return Rational::from_decimal_string(tok);
+    Rational r = (tok.find('.') != std::string_view::npos)
+                     ? Rational::from_decimal_string(tok)
+                     : Rational::from_string(tok);
+    if (!r.is_rational() || r.is_negative()) {
+        throw SMTLIBException("Weight must be finite and non-negative");
     }
-    return Rational::from_string(tok);
+    return r;
 }
 
 std::string format_opt_int_or_rat(const OptValue& v) {
@@ -75,17 +78,46 @@ Term* mk_pb_constraint(Theory& th,
                        std::string_view pb_op,
                        const BigInt& rhs,
                        const std::vector<std::pair<BigInt, Term*>>& terms) {
-    if (terms.empty()) {
-        if (pb_op == smtlib::PBLE) return BigInt::zero() <= rhs ? th.true_term() : th.false_term();
-        if (pb_op == smtlib::PBGE) return BigInt::zero() >= rhs ? th.true_term() : th.false_term();
-        return rhs.is_zero() ? th.true_term() : th.false_term();
+    // Normalize negative coefficients: (-c) * lit == c * (1 - !lit) = c - c * !lit,
+    // so adding +c to both sides yields +c * !lit and shifts rhs by +c.
+    // All resulting PB indices are guaranteed non-negative valid SMT-LIB2 numerals.
+    BigInt norm_rhs = rhs;
+    BigInt sum_w = BigInt::zero();
+    std::vector<std::pair<BigInt, Term*>> norm_terms;
+    norm_terms.reserve(terms.size());
+    for (const auto& [coeff, lit] : terms) {
+        if (coeff.is_zero()) continue;
+        if (coeff.is_negative()) {
+            BigInt pos = -coeff;
+            norm_rhs += pos;
+            sum_w += pos;
+            norm_terms.emplace_back(std::move(pos), th.mk_not(lit));
+        } else {
+            sum_w += coeff;
+            norm_terms.emplace_back(coeff, lit);
+        }
+    }
+    if (pb_op == smtlib::PBLE) {
+        if (norm_rhs.is_negative()) return th.false_term();
+        if (sum_w <= norm_rhs) return th.true_term();
+    } else if (pb_op == smtlib::PBGE) {
+        if (norm_rhs <= BigInt::zero()) return th.true_term();
+        if (sum_w < norm_rhs) return th.false_term();
+    } else { // pbeq
+        if (norm_rhs.is_negative() || sum_w < norm_rhs) return th.false_term();
+        if (norm_terms.empty()) return norm_rhs.is_zero() ? th.true_term() : th.false_term();
+    }
+    if (norm_terms.empty()) {
+        if (pb_op == smtlib::PBLE) return BigInt::zero() <= norm_rhs ? th.true_term() : th.false_term();
+        if (pb_op == smtlib::PBGE) return BigInt::zero() >= norm_rhs ? th.true_term() : th.false_term();
+        return norm_rhs.is_zero() ? th.true_term() : th.false_term();
     }
     std::vector<std::string> idx_storage;
-    idx_storage.reserve(1 + terms.size());
-    idx_storage.push_back(rhs.to_string());
+    idx_storage.reserve(1 + norm_terms.size());
+    idx_storage.push_back(norm_rhs.to_string());
     std::vector<Term*> args;
-    args.reserve(terms.size());
-    for (const auto& [coeff, lit] : terms) {
+    args.reserve(norm_terms.size());
+    for (const auto& [coeff, lit] : norm_terms) {
         idx_storage.push_back(coeff.to_string());
         args.push_back(lit);
     }
@@ -549,6 +581,10 @@ bool parse_opb_into(OptContext& opt,
                     size_t start = k;
                     while (k < stmt.size() && !std::isspace(static_cast<unsigned char>(stmt[k])) &&
                            stmt[k] != '=' && stmt[k] != '>' && stmt[k] != '<') {
+                        if (stmt[k] == ':') {
+                            ++k;
+                            break;
+                        }
                         ++k;
                     }
                     toks.push_back(stmt.substr(start, k - start));
@@ -557,8 +593,9 @@ bool parse_opb_into(OptContext& opt,
             if (toks.empty()) continue;
 
             try {
-                if (toks[0] == "min:" || toks[0] == "max:") {
-                    obj_is_max = (toks[0] == "max:");
+                std::string head_low = to_lower_str(toks[0]);
+                if (head_low == "min:" || head_low == "max:") {
+                    obj_is_max = (head_low == "max:");
                     auto terms = parse_pb_terms(toks, 1, toks.size());
                     // Emit 0-1 Int pb_sum objective; OptContext automatically converts it
                     // to native MaxSAT on the external SAT backend while preserving exact

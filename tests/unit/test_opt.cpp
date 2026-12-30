@@ -3176,6 +3176,462 @@ static void test_opt_incremental_z3_parity() {
     ++g_passed;
 }
 
+static void test_opt_z3_audit_regressions() {
+    // 1. All 7 MaxSAT engines with enable_sat=true + on_model injecting cuts must terminate cleanly
+    //    (previously `extra_hard_added` stayed true across UNSAT iterations, causing an infinite loop).
+    for (const char* eng : {"maxres", "rc2", "linear", "maxresw", "pd-maxres", "maxres-bin", "rc2bin"}) {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        OptContext opt(th);
+        opt.params().maxsat_engine = eng;
+        opt.params().enable_sat = true;
+        opt.params().timeout_ms = 2000;
+        Term* p = mk_bool_const(th, "om_p");
+        Term* q = mk_bool_const(th, "om_q");
+        unsigned h = opt.add_soft(p, Rational::value_of(2, 1));
+        opt.add_soft(q, Rational::value_of(3, 1));
+        opt.set_on_model([&](const OptModelSnapshot& snap) {
+            bool pv = false, qv = false;
+            for (const auto& [fn, val] : snap.const_interps) {
+                if (fn == p->as_app()->function()) pv = (val == th.true_term());
+                if (fn == q->as_app()->function()) qv = (val == th.true_term());
+            }
+            if (pv && qv) opt.add_hard(th.mk_not(th.mk_and(p, q)));
+        });
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_lower_value(h) == OptValue::from_rational(Rational::value_of(2, 1)));
+        CHECK(opt.get_upper_value(h) == OptValue::from_rational(Rational::value_of(2, 1)));
+    }
+
+    // 2. Open Real & unbounded Pareto frontiers must terminate immediately with UNKNOWN (no 10k-step hang).
+    {
+        Theory th;
+        th.set_logic(Logics::value_of("QF_LRA"));
+        OptContext opt(th);
+        opt.params().priority = "pareto";
+        Sort* R = th.real_sort();
+        Term* x = mk_real_const(th, "po_x");
+        Term* y = mk_real_const(th, "po_y");
+        opt.add_hard(mk_bin(th, smtlib::GEQ, x, th.constant(Rational::zero(), R)));
+        opt.add_hard(mk_bin(th, smtlib::GEQ, y, th.constant(Rational::zero(), R)));
+        opt.add_hard(mk_bin(th, smtlib::LT, mk_bin(th, smtlib::PLUS, x, y), th.constant(Rational::value_of(10, 1), R)));
+        opt.add_objective(x, true);
+        opt.add_objective(y, true);
+        CHECK(opt.optimize() == LBool::UNKNOWN);
+        CHECK(opt.reason_unknown().find("open") != std::string::npos);
+    }
+    {
+        Theory th;
+        th.set_logic(Logics::value_of("QF_LIA"));
+        OptContext opt(th);
+        opt.params().priority = "pareto";
+        Sort* I = th.int_sort();
+        Term* x = mk_int_const(th, "pu_x");
+        Term* y = mk_int_const(th, "pu_y");
+        opt.add_hard(mk_bin(th, smtlib::GEQ, x, th.numeral(BigInt(0), I)));
+        opt.add_hard(mk_bin(th, smtlib::GEQ, y, th.numeral(BigInt(0), I)));
+        opt.add_hard(mk_bin(th, smtlib::LEQ, y, th.numeral(BigInt(5), I)));
+        opt.add_objective(x, true);
+        opt.add_objective(y, true);
+        CHECK(opt.optimize() == LBool::UNKNOWN);
+        CHECK(opt.reason_unknown().find("unbounded") != std::string::npos);
+    }
+
+    // 3. lex_after_unbounded=false leaves subsequent objectives unrestricted [-oo, +oo], matching Z3.
+    {
+        Theory th;
+        th.set_logic(Logics::value_of("QF_LIA"));
+        OptContext opt(th);
+        opt.params().lex_after_unbounded = false;
+        Sort* I = th.int_sort();
+        Term* x = mk_int_const(th, "lu_x");
+        Term* y = mk_int_const(th, "lu_y");
+        opt.add_hard(mk_bin(th, smtlib::GEQ, x, th.numeral(BigInt(0), I)));
+        opt.add_hard(mk_bin(th, smtlib::GEQ, y, th.numeral(BigInt(0), I)));
+        opt.add_hard(mk_bin(th, smtlib::LEQ, y, th.numeral(BigInt(10), I)));
+        unsigned hx = opt.add_objective(x, true);
+        unsigned hy = opt.add_objective(y, true);
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_lower_value(hx).is_pos_inf());
+        CHECK(opt.get_upper_value(hx).is_pos_inf());
+        CHECK(opt.get_lower_value(hy).is_neg_inf());
+        CHECK(opt.get_upper_value(hy).is_pos_inf());
+    }
+
+    // 4. Duplicate untracked + tracked assertion must NOT drop the untracked copy or misblame track_lit.
+    {
+        Theory th;
+        th.set_logic(Logics::value_of("QF_LIA"));
+        OptContext opt(th);
+        Sort* I = th.int_sort();
+        Term* x = mk_int_const(th, "dt_x");
+        Term* p = mk_bool_const(th, "dt_p");
+        Term* ge10 = mk_bin(th, smtlib::GEQ, x, th.numeral(BigInt(10), I));
+        opt.add_hard(ge10);
+        opt.add_hard_tracked(ge10, p);
+        opt.add_hard(mk_bin(th, smtlib::LEQ, x, th.numeral(BigInt(5), I)));
+        CHECK(opt.optimize() == LBool::UNSAT);
+        CHECK(opt.get_unsat_core().empty());
+    }
+
+    // 5. Stale objective bounds must reset after SAT -> push -> UNSAT (matching Z3 [-oo, +oo]).
+    {
+        Theory th;
+        th.set_logic(Logics::value_of("QF_LIA"));
+        OptContext opt(th);
+        Sort* I = th.int_sort();
+        Term* x = mk_int_const(th, "sb_x");
+        opt.add_hard(mk_bin(th, smtlib::GEQ, x, th.numeral(BigInt(0), I)));
+        opt.add_hard(mk_bin(th, smtlib::LEQ, x, th.numeral(BigInt(10), I)));
+        unsigned hx = opt.add_objective(x, true);
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_upper_value(hx) == OptValue::from_rational(Rational::value_of(10, 1)));
+        opt.push();
+        opt.add_hard(mk_bin(th, smtlib::GEQ, x, th.numeral(BigInt(20), I)));
+        CHECK(opt.optimize() == LBool::UNSAT);
+        CHECK(opt.get_lower_value(hx).is_neg_inf());
+        CHECK(opt.get_upper_value(hx).is_pos_inf());
+        opt.pop(1);
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_upper_value(hx) == OptValue::from_rational(Rational::value_of(10, 1)));
+    }
+
+    // 6. Single-objective priority=box repeated optimize() returns (SAT, SAT) matching Z3.
+    {
+        Theory th;
+        th.set_logic(Logics::value_of("QF_LIA"));
+        OptContext opt(th);
+        opt.params().priority = "box";
+        Sort* I = th.int_sort();
+        Term* x = mk_int_const(th, "b1_x");
+        opt.add_hard(mk_bin(th, smtlib::GEQ, x, th.numeral(BigInt(0), I)));
+        opt.add_hard(mk_bin(th, smtlib::LEQ, x, th.numeral(BigInt(5), I)));
+        unsigned hx = opt.add_objective(x, true);
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_upper_value(hx) == OptValue::from_rational(Rational::value_of(5, 1)));
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_upper_value(hx) == OptValue::from_rational(Rational::value_of(5, 1)));
+    }
+
+    // 7. Restricted logics (QF_BV, QF_LRA, QF_UF) must not SIGSEGV in to_term /
+    //    to_vector_terms / get_objective_term when int_sort() or real_sort() is nullptr.
+    {
+        Theory th;
+        th.set_logic(Logics::value_of("QF_BV"));
+        CHECK(th.real_sort() == nullptr);
+        OptContext opt(th);
+        Term* x = mk_bv_const(th, "rbv_x", 8);
+        opt.add_hard(mk_bin(th, smtlib::BVULE, x, th.bitvec_const(BigInt(42), 8)));
+        unsigned hx = opt.add_objective(x, true);
+        // Fractional soft weight under QF_BV where real_sort() == nullptr previously crashed.
+        unsigned hs = opt.add_soft(th.mk_eq(x, th.bitvec_const(BigInt(42), 8)), Rational::value_of(3, 2), "g");
+        CHECK(opt.optimize() == LBool::SAT);
+        Term* lt = opt.get_lower_term(hx);
+        Term* ut = opt.get_upper_term(hx);
+        CHECK(lt != nullptr && ut != nullptr);
+        CHECK(opt.get_lower_vector(hx).size() == 3);
+        Term* sot = opt.get_objective_term(hs);
+        CHECK(sot != nullptr && sot->sort()->is_bitvec_sort());
+    }
+    {
+        Theory th;
+        th.set_logic(Logics::value_of("QF_LRA"));
+        CHECK(th.int_sort() == nullptr);
+        OptContext opt(th);
+        Sort* R = th.real_sort();
+        Term* x = mk_real_const(th, "rlra_x");
+        opt.add_hard(mk_bin(th, smtlib::LEQ, x, th.constant(Rational::value_of(7, 2), R)));
+        unsigned hx = opt.add_objective(x, true);
+        unsigned hs = opt.add_soft(mk_bin(th, smtlib::GEQ, x, th.constant(Rational::value_of(4, 1), R)),
+                                   Rational::value_of(2, 1), "g");
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_lower_term(hx) != nullptr);
+        CHECK(opt.get_lower_vector(hx).size() == 3);
+        CHECK(opt.get_objective_term(hs) != nullptr);
+    }
+    {
+        Theory th;
+        th.set_logic(Logics::value_of("QF_UF"));
+        CHECK(th.int_sort() == nullptr);
+        CHECK(th.real_sort() == nullptr);
+        OptContext opt(th);
+        Term* p = mk_bool_const(th, "ruf_p");
+        unsigned hs = opt.add_soft(p, Rational::value_of(3, 1), "g");
+        CHECK(opt.optimize() == LBool::SAT);
+        bool threw_term = false;
+        try { (void)opt.get_lower_term(hs); } catch (const SMTLIBException&) { threw_term = true; }
+        CHECK(threw_term);
+        bool threw_vec = false;
+        try { (void)opt.get_lower_vector(hs); } catch (const SMTLIBException&) { threw_vec = true; }
+        CHECK(threw_vec);
+        Term* uf_obj = opt.get_objective_term(hs);
+        CHECK(uf_obj != nullptr);
+    }
+
+    // 8. is_pure_linear_term rejects nonlinear define-fun and ubv_to_int terms.
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        Sort* I = th.int_sort();
+        TermVariable* v = th.create_term_variable("v", I);
+        TermVariable* vparams[1] = {v};
+        FunctionSymbol* sq = th.define_fun("sq", vparams, I, mk_bin(th, smtlib::MUL, v, v));
+        Term* x = mk_int_const(th, "pl_x");
+        Term* sqx = th.term(sq, x);
+        CHECK(!is_pure_linear_term(sqx));
+        Term* b = mk_bv_const(th, "pl_b", 4);
+        Sort* bs[1] = {b->sort()};
+        Term* b2i = th.term(th.get_function_with_result(smtlib::UBV_TO_INT, {}, I, bs), b);
+        CHECK(!is_pure_linear_term(th.mk_eq(x, b2i)));
+    }
+
+    // 9. Symba mixed-LIRA with boundary Real disequality (x <= 2, x != 2, x <= to_real(i) + 1/2)
+    //    must converge immediately to (2 - eps) without Zeno loop.
+    {
+        Theory th;
+        th.set_logic(Logics::value_of("QF_LIRA"));
+        OptContext opt(th);
+        opt.params().priority = "box";
+        opt.params().optsmt_engine = "symba";
+        opt.params().timeout_ms = 2000;
+        Sort* I = th.int_sort();
+        Sort* R = th.real_sort();
+        Term* x = mk_real_const(th, "sz_x");
+        Term* y = mk_real_const(th, "sz_y");
+        Term* i = mk_int_const(th, "sz_i");
+        Sort* i1[1] = {I};
+        Term* ri = th.term(th.get_function(smtlib::TO_REAL, i1), i);
+        opt.add_hard(mk_bin(th, smtlib::GEQ, x, th.constant(Rational::value_of(-2, 1), R)));
+        opt.add_hard(mk_bin(th, smtlib::GEQ, y, th.constant(Rational::value_of(-2, 1), R)));
+        opt.add_hard(mk_bin(th, smtlib::LEQ, x, th.constant(Rational::value_of(2, 1), R)));
+        opt.add_hard(mk_bin(th, smtlib::LEQ, y, th.constant(Rational::value_of(6, 1), R)));
+        opt.add_hard(th.mk_not(th.mk_eq(x, th.constant(Rational::value_of(2, 1), R))));
+        opt.add_hard(mk_bin(th, smtlib::GEQ, i, th.numeral(BigInt(0), I)));
+        opt.add_hard(mk_bin(th, smtlib::LEQ, i, th.numeral(BigInt(3), I)));
+        opt.add_hard(mk_bin(th, smtlib::LEQ, x,
+                            mk_bin(th, smtlib::PLUS, ri, th.constant(Rational::value_of(1, 2), R))));
+        unsigned hx = opt.add_objective(x, true);
+        unsigned hy = opt.add_objective(y, true);
+        unsigned hi = opt.add_objective(i, true);
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_upper_value(hx) == OptValue::from_rational(Rational::value_of(2, 1), -1));
+        CHECK(opt.get_upper_value(hy) == OptValue::from_rational(Rational::value_of(6, 1), 0));
+        CHECK(opt.get_upper_value(hi) == OptValue::from_rational(Rational::value_of(3, 1), 0));
+    }
+
+    // 10. Shared Theory with unused Int/Real symbols must not disable FastBv on pure BV box.
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        (void)mk_int_const(th, "unused_int_sym");
+        (void)mk_real_const(th, "unused_real_sym");
+        OptContext opt(th);
+        opt.params().priority = "box";
+        opt.params().timeout_ms = 2000;
+        Term* x = mk_bv_const(th, "fbv_x", 12);
+        Term* y = mk_bv_const(th, "fbv_y", 12);
+        opt.add_hard(mk_bin(th, smtlib::BVULE, x, th.bitvec_const(BigInt(1683), 12)));
+        opt.add_hard(mk_bin(th, smtlib::BVULE, y, th.bitvec_const(BigInt(2730), 12)));
+        opt.add_hard(mk_bin(th, smtlib::BVULE, mk_bin(th, smtlib::BVXOR, x, y),
+                            th.bitvec_const(BigInt(2730), 12)));
+        unsigned hx = opt.add_objective(x, true);
+        unsigned hy = opt.add_objective(y, false);
+        unsigned hxy = opt.add_objective(mk_bin(th, smtlib::BVADD, x, y), true);
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_upper_value(hx) == OptValue::from_rational(Rational::value_of(1683, 1)));
+        CHECK(opt.get_lower_value(hy) == OptValue::from_rational(Rational::value_of(0, 1)));
+        CHECK(opt.get_upper_value(hxy) == OptValue::from_rational(Rational::value_of(3753, 1)));
+    }
+
+    // 11. OptContext::to_string() quotes special identifiers, emits tracked implications,
+    //     valid SMT-LIB2 rational weights `(/ a b)`, quoted `:id`, `define-fun`, and empty soft groups.
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        OptContext opt(th);
+        Sort* I = th.int_sort();
+        TermVariable* dv = th.create_term_variable("v", I);
+        TermVariable* dparams[1] = {dv};
+        FunctionSymbol* dbl = th.define_fun("dbl", dparams, I, mk_bin(th, smtlib::PLUS, dv, dv));
+        Term* sp = th.term(th.declare_fun("a b", {}, I));
+        Term* t = mk_bool_const(th, "trk_lbl");
+        Term* p = mk_bool_const(th, "sw_p");
+        opt.add_hard_tracked(mk_bin(th, smtlib::LEQ, th.term(dbl, sp), th.numeral(BigInt(5), I)), t);
+        opt.add_soft(p, Rational::value_of(3, 2), "g 1");
+        opt.add_soft(th.true_term(), Rational::zero(), "g0");
+        std::string s = opt.to_string();
+        CHECK(s.find("|a b|") != std::string::npos);
+        CHECK(s.find("(define-fun dbl") != std::string::npos);
+        CHECK(s.find("(=> trk_lbl") != std::string::npos);
+        CHECK(s.find(":weight (/ 3 2)") != std::string::npos);
+        CHECK(s.find(":id |g 1|") != std::string::npos);
+        CHECK(s.find(":weight 0 :id g0") != std::string::npos);
+
+        // Must round-trip through SMTLIB2Parser cleanly without errors.
+        HelixSolver rt;
+        rt.set_option(":print-success", false);
+        std::ostringstream rt_out;
+        SMTLIB2Parser rtp(rt, rt.options(), rt_out);
+        CHECK(rtp.parse_string(s, "<test-opt-to-string-rt>") == 0);
+        CHECK(rt_out.str().find("error") == std::string::npos);
+    }
+
+    // 12. 3-objective lex after TWO unbounded objectives preserves both recession rays
+    //     for both arithmetic and MaxSMT trailing objectives.
+    {
+        Theory th;
+        th.set_logic(Logics::value_of("QF_LIA"));
+        OptContext opt(th);
+        Sort* I = th.int_sort();
+        Term* x = mk_int_const(th, "u2_x");
+        Term* y = mk_int_const(th, "u2_y");
+        Term* z = mk_int_const(th, "u2_z");
+        opt.add_hard(mk_bin(th, smtlib::GEQ, x, th.numeral(BigInt(0), I)));
+        opt.add_hard(mk_bin(th, smtlib::GEQ, y, th.numeral(BigInt(0), I)));
+        opt.add_hard(mk_bin(th, smtlib::GEQ, z, th.numeral(BigInt(0), I)));
+        opt.add_hard(mk_bin(th, smtlib::LEQ, z, th.numeral(BigInt(10), I)));
+        opt.add_hard(th.mk_or(th.mk_eq(y, th.numeral(BigInt(0), I)),
+                              mk_bin(th, smtlib::LEQ, z, th.numeral(BigInt(3), I))));
+        unsigned hx = opt.add_objective(x, true);
+        unsigned hy = opt.add_objective(y, true);
+        unsigned hz = opt.add_objective(z, true);
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_upper_value(hx).is_pos_inf());
+        CHECK(opt.get_upper_value(hy).is_pos_inf());
+        CHECK(opt.get_upper_value(hz) == OptValue::from_rational(Rational::value_of(3, 1)));
+    }
+    {
+        Theory th;
+        th.set_logic(Logics::value_of("QF_LIA"));
+        OptContext opt(th);
+        Sort* I = th.int_sort();
+        Term* x = mk_int_const(th, "u2s_x");
+        Term* y = mk_int_const(th, "u2s_y");
+        Term* p = mk_bool_const(th, "u2s_p");
+        opt.add_hard(mk_bin(th, smtlib::GEQ, x, th.numeral(BigInt(0), I)));
+        opt.add_hard(mk_bin(th, smtlib::GEQ, y, th.numeral(BigInt(0), I)));
+        opt.add_hard(th.mk_implies(mk_bin(th, smtlib::GT, y, th.numeral(BigInt(0), I)), th.mk_not(p)));
+        unsigned hx = opt.add_objective(x, true);
+        unsigned hy = opt.add_objective(y, true);
+        unsigned hp = opt.add_soft(p, Rational::value_of(5, 1));
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_upper_value(hx).is_pos_inf());
+        CHECK(opt.get_upper_value(hy).is_pos_inf());
+        CHECK(opt.get_lower_value(hp) == OptValue::from_rational(Rational::value_of(5, 1)));
+    }
+
+    // 13. Non-finite / division-by-zero soft weights are rejected cleanly (never hang).
+    {
+        const std::string smt_div0 = R"(
+(declare-const p Bool)
+(assert (not p))
+(assert-soft p :weight (/ 1 0))
+(check-sat)
+)";
+        HelixSolver s;
+        s.set_option(":print-success", false);
+        std::ostringstream out;
+        SMTLIB2Parser p(s, s.options(), out);
+        (void)p.parse_string(smt_div0, "<test-soft-div0>");
+        CHECK(out.str().find("Division by zero") != std::string::npos);
+
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        OptContext opt(th);
+        bool threw = false;
+        try {
+            opt.add_soft(th.true_term(), Rational::positive_infinity());
+        } catch (const SMTLIBException&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+
+    // 14. OptContext::evaluate_in_model handles String ops and div/mod by zero under model-check-mode.
+    {
+        const std::string smt = R"(
+(set-option :produce-models true)
+(set-option :model-check-mode true)
+(declare-const s String)
+(declare-const n Int)
+(declare-const y Int)
+(assert (= n (str.len s)))
+(assert (>= n 2))
+(assert (= y 0))
+(assert (= (div n y) 7))
+(minimize n)
+(check-sat)
+(get-value (n (str.len s) (div n y)))
+)";
+        HelixSolver s;
+        s.set_option(":print-success", false);
+        std::ostringstream out;
+        SMTLIB2Parser p(s, s.options(), out);
+        CHECK(p.parse_string(smt, "<test-opt-str-div0>") == 0);
+        const std::string r = out.str();
+        CHECK(r.find("((str.len s) 2)") != std::string::npos);
+        CHECK(r.find("((div n y) 7)") != std::string::npos);
+    }
+
+    // 15. Opt UNKNOWN with no incumbent model must not leak an unsolved Core model on (get-model).
+    {
+        const std::string smt = R"(
+(set-option :produce-models true)
+(set-option :timeout 1)
+(declare-const x Int)
+(declare-const y Int)
+(assert (= (* x x) (+ (* 1000000007 y) 3)))
+(assert (>= x 0))
+(assert (>= y 0))
+(minimize x)
+(check-sat)
+(get-model)
+)";
+        HelixSolver s;
+        s.set_option(":print-success", false);
+        std::ostringstream out;
+        SMTLIB2Parser p(s, s.options(), out);
+        (void)p.parse_string(smt, "<test-opt-unknown-no-model>");
+        const std::string r = out.str();
+        CHECK(r.find("unknown") != std::string::npos);
+        CHECK(r.find("No model available") != std::string::npos);
+        CHECK(r.find("define-fun x") == std::string::npos);
+    }
+
+    // 16. OPB parser supports `min:` without space, uppercase `MIN:`, and normalizes negative PB coeffs.
+    {
+        for (const char* opb_src : {
+                 "min:+3 x1 +2 x2;\n+1 x1 +1 x2 >= 1;\n",
+                 "MIN: +3 x1 +2 x2;\n+1 x1 +1 x2 >= 1;\n",
+             }) {
+            Theory th;
+            th.set_logic(Logics::all_logic());
+            OptContext opt(th);
+            std::istringstream iss(opb_src);
+            std::string err;
+            unsigned obj_idx = 0;
+            CHECK(parse_opb_into(opt, iss, &err, nullptr, nullptr, &obj_idx));
+            CHECK(opt.optimize() == LBool::SAT);
+            CHECK(opt.get_lower_value(obj_idx) == OptValue::from_rational(Rational::value_of(2, 1)));
+        }
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        OptContext opt(th);
+        std::istringstream iss("min: +3 x1 +2 x2;\n+2 x1 -3 x2 >= -1;\n+1 x1 +1 x2 >= 1;\n");
+        std::string err;
+        unsigned obj_idx = 0;
+        CHECK(parse_opb_into(opt, iss, &err, nullptr, nullptr, &obj_idx));
+        std::string smt = opt.to_string();
+        CHECK(smt.find("pbge -") == std::string::npos);
+        CHECK(smt.find(" -3)") == std::string::npos);
+        CHECK(opt.optimize() == LBool::SAT);
+        CHECK(opt.get_lower_value(obj_idx) == OptValue::from_rational(Rational::value_of(3, 1)));
+    }
+
+    std::cout << "[PASS] test_opt_z3_audit_regressions\n";
+    ++g_passed;
+}
+
 int run_opt_tests() {
     std::cout << std::unitbuf;
     g_passed = 0;
@@ -3194,6 +3650,7 @@ int run_opt_tests() {
     test_opt_gap_closure_suite();
     test_bv_box_parallel();
     test_opt_incremental_z3_parity();
+    test_opt_z3_audit_regressions();
     std::cout << "All " << g_passed << " opt tests passed.\n";
     return 0;
 }

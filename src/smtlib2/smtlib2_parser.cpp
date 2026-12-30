@@ -1810,12 +1810,21 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& filename) {
                                 Token ntok = lex.next();
                                 Token dtok = lex.next();
                                 expect(lex, TokKind::RParen, "')'");
+                                if ((ntok.kind != TokKind::Numeral && ntok.kind != TokKind::Decimal) ||
+                                    (dtok.kind != TokKind::Numeral && dtok.kind != TokKind::Decimal)) {
+                                    throw SMTLIBException("Expected numeric operands in :weight division at line " +
+                                                          std::to_string(ntok.line));
+                                }
                                 Rational nr = (ntok.kind == TokKind::Decimal)
                                     ? Rational::from_decimal_string(ntok.text)
                                     : Rational::value_of(BigInt(ntok.text));
                                 Rational dr = (dtok.kind == TokKind::Decimal)
                                     ? Rational::from_decimal_string(dtok.text)
                                     : Rational::value_of(BigInt(dtok.text));
+                                if (dr.is_zero()) {
+                                    throw SMTLIBException("Division by zero in :weight at line " +
+                                                          std::to_string(dtok.line));
+                                }
                                 weight = nr.div(dr);
                             } else {
                                 throw SMTLIBException("Unsupported :weight expression at line " + std::to_string(lex.peek().line));
@@ -1829,6 +1838,9 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& filename) {
                             } else {
                                 throw SMTLIBException("Expected numeric :weight at line " + std::to_string(wt.line));
                             }
+                        }
+                        if (!weight.is_rational() || weight.is_negative()) {
+                            throw SMTLIBException("Soft constraint :weight must be finite and non-negative");
                         }
                     } else if (kw == ":id") {
                         id = expect_symbol(lex, "soft constraint id");

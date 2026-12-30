@@ -50,10 +50,20 @@ void HelixSolver::verify_active_model(bool has_assumptions, std::span<Term* cons
     switch (backend_.model) {
         case ActiveModelBackend::Opt:
             if (opt_ctx_ && hooks.opt_evaluate_in_model && assertion_error_level_ < 0) {
+                bool failed = false;
                 for (Term* a : assertions_) {
                     if (hooks.opt_evaluate_in_model(opt_ctx_, a) != theory_.true_term()) {
                         options_.logger().error("OMT model check failed on assertion");
+                        failed = true;
                         break;
+                    }
+                }
+                if (!failed && has_assumptions) {
+                    for (Term* a : assumptions) {
+                        if (hooks.opt_evaluate_in_model(opt_ctx_, a) != theory_.true_term()) {
+                            options_.logger().error("OMT model check failed on assumption");
+                            break;
+                        }
                     }
                 }
             }

@@ -759,15 +759,23 @@ std::optional<LBool> HelixSolver::try_check_sat_opt(
     if (r == LBool::SAT) {
         if (ores.model_available) {
             backend_.set_model(ActiveModelBackend::Opt);
+            model_valid_ = true;
+            verify_active_model(has_assumptions, assumptions);
+        } else {
+            backend_.set_model(ActiveModelBackend::FoSatNoModel);
         }
-        model_valid_ = true;
-        verify_active_model(has_assumptions, assumptions);
     } else if (r == LBool::UNSAT) {
         if (track_opt_cores) backend_.set_unsat_core(ActiveUnsatCoreBackend::Opt);
         if (has_assumptions && options_.produce_unsat_assumptions()) {
             backend_.set_unsat_assump(ActiveUnsatAssumpBackend::Opt);
         }
     } else if (r == LBool::UNKNOWN) {
+        if (ores.model_available) {
+            backend_.set_model(ActiveModelBackend::Opt);
+            model_valid_ = true;
+        } else {
+            backend_.set_model(ActiveModelBackend::FoSatNoModel);
+        }
         const std::string& ru = ores.reason_unknown;
         if (ru.find("rlimit") != std::string::npos ||
             ru.find("resource") != std::string::npos) {

@@ -1022,7 +1022,7 @@ MaxSmtResult solve_core_guided(HelixSolver& s,
     // `maxres` objectives, avoid popping conservative auxiliary definitions/learned clauses
     // (the caller's outer lex scope still protects the base solver).
     const bool keep_clauses =
-        cfg.preserve_clauses && commit_optimal && engine == "maxres" &&
+        cfg.preserve_clauses && engine == "maxres" &&
         !cfg.on_model && !cfg.incremental;
 
     {
@@ -1943,6 +1943,7 @@ bool try_solve_maxlex(HelixSolver& s,
     ScopedPop sc(s);
     MaxSmtConfig sub_cfg = cfg;
     sub_cfg.maxlex_enable = false;
+    sub_cfg.preserve_clauses = false;
     for (size_t b = 0; b < blocks.size(); ++b) {
         bool is_last = (b + 1 == blocks.size());
         MaxSmtResult br = solve_engine(s, blocks[b], engine, false, sub_cfg, use_bv_cost, use_pb_cost);

@@ -60,7 +60,8 @@ struct OptValue {
 
     // Converts to an AST expression matching Z3's Z3_optimize_get_lower/upper:
     // oo, (* (- 1) oo), b, b + epsilon, b + (-1)*epsilon.
-    Term* to_term(Theory& th, bool prefer_int = true) const;
+    // `fallback_sort` is used only when Int/Real sorts are absent in `th` (e.g. QF_BV).
+    Term* to_term(Theory& th, bool prefer_int = true, Sort* fallback_sort = nullptr) const;
 
     // Converts to a 3-element vector [inf_coeff, finite, eps_coeff] matching Z3's
     // Z3_optimize_get_lower_as_vector / Z3_optimize_get_upper_as_vector.

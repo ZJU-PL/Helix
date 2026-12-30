@@ -5,7 +5,9 @@
 #include "smtlib2/helix_solver.hpp"
 
 #include <cstdint>
+#include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace helix::opt {
@@ -43,12 +45,11 @@ OptSmtResult optimize_objective(HelixSolver& s,
                                 bool commit_optimal = false,
                                 bool pure_linear_safe = false);
 
-// Optimizes `obj` (`is_max`) lexicographically AFTER an earlier objective `unbounded_obj`
-// (`unbounded_is_max`) was proven unbounded (+oo if max, -oo if min):
-//   L = lim_{c -> +-oo} opt { obj : F and unbounded_obj > c (or < -c) }.
+// Optimizes `obj` (`is_max`) lexicographically AFTER one or more earlier objectives
+// `unbounded_objs` (each `{term, goes_to_pos_inf}`) were proven unbounded (+oo / -oo):
+//   L = lim_{c -> +oo} opt { obj : F and forall (u_k, pos_k), (pos_k ? u_k : -u_k) > c }.
 OptSmtResult optimize_lex_after_unbounded(HelixSolver& s,
-                                          Term* unbounded_obj,
-                                          bool unbounded_is_max,
+                                          std::span<const std::pair<Term*, bool>> unbounded_objs,
                                           Term* obj,
                                           bool is_max,
                                           const OptSmtConfig& cfg = {},

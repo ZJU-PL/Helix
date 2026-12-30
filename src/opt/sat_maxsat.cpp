@@ -1372,9 +1372,9 @@ MaxSmtResult solve_sat_maxsmt(Theory& th,
     auto finalize_unknown = [&]() -> MaxSmtResult {
         res.status = LBool::UNKNOWN;
         res.reason_unknown = dl.timed_out ? "timeout" : "incomplete";
+        res.lower = OptValue::from_rational(best_lb());
+        res.upper = OptValue::from_rational(upper);
         if (have_model) {
-            res.lower = OptValue::from_rational(best_lb());
-            res.upper = OptValue::from_rational(upper);
             res.const_model = std::move(best_snap.const_interps);
             res.model_string = std::move(best_snap.model_string);
             res.func_interps = std::move(best_snap.func_interps);
@@ -1901,6 +1901,7 @@ MaxSmtResult solve_sat_maxsmt(Theory& th,
         bool did_cs_pivot = false;
 
         while (!dl.expired()) {
+            extra_hard_added = false;
             std::vector<int32_t> assumps;
             assumps.reserve(tier_assumps.size());
             for (int32_t l : tier_assumps) {
@@ -1916,7 +1917,6 @@ MaxSmtResult solve_sat_maxsmt(Theory& th,
                 const bool all_active_assumed = (assumps.size() == active.size());
                 auto a = enc.snapshot_sat_assign();
                 Rational cur = eval_assign_penalty(a);
-                extra_hard_added = false;
                 record_model(a, cur);
                 if (out_fallback_to_smt) return res;
                 if (extra_hard_added) {
@@ -2015,9 +2015,11 @@ MaxSmtResult solve_sat_maxsmt(Theory& th,
 
             // Use real core rotation when enabled (not for maxresw which needs multi-weight core intact).
             if (cfg.enable_core_rotate && !is_maxresw && batch_cores.empty() && !cfg.incremental && !cfg.on_model) {
+                extra_hard_added = false;
                 batch_cores = collect_rotated_cores(tier_assumps, std::move(core));
                 if (out_fallback_to_smt) return res;
                 if (extra_hard_added) {
+                    extra_hard_added = false;
                     batch_cores.clear();
                     break;
                 }
@@ -2025,9 +2027,11 @@ MaxSmtResult solve_sat_maxsmt(Theory& th,
                 break;
             }
 
+            extra_hard_added = false;
             core = trim_core(std::move(core));
             if (out_fallback_to_smt) return res;
             if (extra_hard_added) {
+                extra_hard_added = false;
                 batch_cores.clear();
                 break;
             }
@@ -2181,10 +2185,12 @@ MaxSmtResult solve_sat_maxsmt(Theory& th,
                     totalizers.push_back(std::move(tot));
                     size_t k_idx = 1;
                     // Core Exhaustion!
+                    extra_hard_added = false;
                     if (exhaust_totalizer(raw_tot, w_min, k_idx)) {
                         if (out_fallback_to_smt) return res;
                         if (have_model && best_lb() >= upper) return finalize_sat(upper);
                     }
+                    extra_hard_added = false;
                     if (k_idx < raw_tot->size()) {
                         int32_t next_assump = -raw_tot->output(k_idx);
                         push_active(next_assump, w_min, raw_tot, k_idx);
@@ -2206,10 +2212,12 @@ MaxSmtResult solve_sat_maxsmt(Theory& th,
                         SatTotalizer* raw_tot = tot.get();
                         totalizers.push_back(std::move(tot));
                         size_t k_idx = 0;
+                        extra_hard_added = false;
                         if (exhaust_totalizer(raw_tot, w_min, k_idx)) {
                             if (out_fallback_to_smt) return res;
                             if (have_model && best_lb() >= upper) return finalize_sat(upper);
                         }
+                        extra_hard_added = false;
                         if (k_idx < raw_tot->size()) {
                             int32_t next_assump = -raw_tot->output(k_idx);
                             push_active(next_assump, w_min, raw_tot, k_idx);

@@ -1,4 +1,5 @@
 #include "opt/opt_value.hpp"
+#include "logic/exceptions.hpp"
 #include "logic/smtlib_constants.hpp"
 
 #include <sstream>
@@ -7,11 +8,35 @@ namespace helix::opt {
 
 namespace {
 
-Term* mk_numeral_auto(Theory& th, const Rational& r, bool prefer_int) {
-    if (prefer_int && r.is_integral()) {
-        return th.numeral(r.numerator(), th.int_sort());
+Sort* resolve_num_sort(Theory& th, bool prefer_int, bool require_real) {
+    Sort* is = th.int_sort();
+    Sort* rs = th.real_sort();
+    if (require_real) {
+        return rs;
     }
-    return th.constant(r, r.is_integral() && prefer_int ? th.int_sort() : th.real_sort());
+    if (prefer_int) {
+        return is ? is : rs;
+    }
+    return rs ? rs : is;
+}
+
+Term* mk_numeral_auto(Theory& th, const Rational& r, bool prefer_int, Sort* fallback_sort = nullptr) {
+    Sort* is = th.int_sort();
+    Sort* rs = th.real_sort();
+    if (prefer_int && r.is_integral()) {
+        if (is) return th.numeral(r.numerator(), is);
+        if (rs) return th.constant(r, rs);
+    } else if (r.is_integral()) {
+        if (rs) return th.constant(r, rs);
+        if (is) return th.numeral(r.numerator(), is);
+    } else {
+        if (rs) return th.constant(r, rs);
+    }
+    if (fallback_sort && fallback_sort->real_sort()->is_bitvec_sort() &&
+        r.is_integral() && !r.is_negative()) {
+        return th.bitvec_const(r.numerator(), fallback_sort->real_sort()->bitvec_width());
+    }
+    throw SMTLIBException("Current logic lacks Int/Real sort required to materialize OptValue term");
 }
 
 Term* mk_oo_sym(Theory& th, std::string_view name, Sort* s) {
@@ -21,22 +46,30 @@ Term* mk_oo_sym(Theory& th, std::string_view name, Sort* s) {
 
 } // namespace
 
-Term* OptValue::to_term(Theory& th, bool prefer_int) const {
-    const bool use_int = (eps_coeff == 0 && (inf_coeff != 0 ? prefer_int : (prefer_int && finite.is_integral())));
-    Sort* s = use_int ? th.int_sort() : th.real_sort();
-    Sort* s2[2] = {s, s};
-
+Term* OptValue::to_term(Theory& th, bool prefer_int, Sort* fallback_sort) const {
     if (inf_coeff != 0) {
+        Sort* s = resolve_num_sort(th, prefer_int, false);
+        if (!s) {
+            if (fallback_sort) s = fallback_sort->real_sort();
+            else throw SMTLIBException("Current logic lacks numeric sort required for oo term");
+        }
         Term* oo = mk_oo_sym(th, "oo", s);
         if (inf_coeff > 0) return oo;
-        return th.term(th.get_function(smtlib::MUL, s2), th.constant(Rational::mone(), s), oo);
+        if (s->is_numeric_sort()) {
+            Sort* s2[2] = {s, s};
+            return th.term(th.get_function(smtlib::MUL, s2), th.constant(Rational::mone(), s), oo);
+        }
+        return mk_oo_sym(th, "-oo", s);
     }
 
     if (eps_coeff == 0) {
-        return mk_numeral_auto(th, finite, prefer_int);
+        return mk_numeral_auto(th, finite, prefer_int, fallback_sort);
     }
 
     Sort* rs = th.real_sort();
+    if (!rs) {
+        throw SMTLIBException("Current logic lacks Real sort required for infinitesimal OptValue term");
+    }
     Sort* r2[2] = {rs, rs};
     Term* ep = mk_oo_sym(th, "epsilon", rs);
     Term* eps_term = (eps_coeff > 0)
@@ -48,15 +81,23 @@ Term* OptValue::to_term(Theory& th, bool prefer_int) const {
 }
 
 std::vector<Term*> OptValue::to_vector_terms(Theory& th) const {
+    Sort* int_or_real = th.int_sort() ? th.int_sort() : th.real_sort();
+    if (!int_or_real) {
+        throw SMTLIBException("Current logic lacks Int/Real sort required for OptValue vector");
+    }
+    auto mk_coeff = [&](int8_t c) -> Term* {
+        if (th.int_sort()) return th.numeral(BigInt(static_cast<int64_t>(c)), th.int_sort());
+        return th.constant(Rational::value_of(static_cast<int64_t>(c)), int_or_real);
+    };
     std::vector<Term*> out;
     out.reserve(3);
-    out.push_back(th.numeral(BigInt(static_cast<int64_t>(inf_coeff)), th.int_sort()));
+    out.push_back(mk_coeff(inf_coeff));
     if (inf_coeff != 0) {
-        out.push_back(th.numeral(BigInt(0), th.int_sort()));
-        out.push_back(th.numeral(BigInt(0), th.int_sort()));
+        out.push_back(mk_coeff(0));
+        out.push_back(mk_coeff(0));
     } else {
         out.push_back(mk_numeral_auto(th, finite, true));
-        out.push_back(th.numeral(BigInt(static_cast<int64_t>(eps_coeff)), th.int_sort()));
+        out.push_back(mk_coeff(eps_coeff));
     }
     return out;
 }

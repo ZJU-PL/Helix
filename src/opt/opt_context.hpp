@@ -188,6 +188,7 @@ private:
     void emit_model_hooks(const OptModelSnapshot& snap);
     void reset_pareto();
     void reset_box();
+    void reset_objective_bounds();
     MaxSmtConfig make_maxsmt_cfg(WorkerState& ws, bool enable_hooks);
     OptSmtConfig make_optsmt_cfg(WorkerState& ws, bool enable_hooks);
     LBool execute_lex(WorkerState& ws, const std::vector<Term*>& assumptions);
@@ -204,6 +205,7 @@ private:
     std::string reason_unknown_;
 
     std::vector<Term*> hard_;
+    std::vector<uint8_t> hard_is_tracked_; // 1 if hard_[i] came from add_hard_tracked
     std::vector<std::pair<Term*, Term*>> tracked_; // (formula, track_lit)
     std::vector<std::pair<Term*, Term*>> init_vals_;
     std::vector<Objective> objectives_;
