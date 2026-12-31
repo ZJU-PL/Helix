@@ -1,0 +1,5 @@
+(set-logic QF_SLIA)
+(declare-const x String)
+(assert (= (str.replace_all x "aba" "") "a"))
+(assert (> (str.len x) 3))
+(check-sat)

@@ -6,6 +6,7 @@
 #include "theory/strings/morphism_solver.hpp"
 #include "theory/strings/periodic_rewriter.hpp"
 #include "theory/strings/regexp_solver.hpp"
+#include "theory/strings/sft_solver.hpp"
 
 namespace helix::strings {
 
@@ -19,6 +20,7 @@ StringTheory::StringTheory(DPLLEngine& engine, CClosure& cc, LinArSolve& linar, 
     regexp_ = std::make_unique<RegExpSolver>(state_);
     extf_ = std::make_unique<ExtfSolver>(state_);
     morphism_ = std::make_unique<MorphismSolver>(state_);
+    sft_ = std::make_unique<SftSolver>(state_, *regexp_);
     periodic_ = std::make_unique<PeriodicRewriter>(state_);
 
     extf_->set_regex_matcher(regex_match_fn());
@@ -58,6 +60,7 @@ std::optional<bool> StringTheory::check_regex_equiv(Term* r1, Term* r2) const {
 Clause* StringTheory::start_check() {
     state_.reset_check_sat_counters();
     parikh_.reset_check_sat_counters();
+    if (sft_) sft_->reset_check_sat_counters();
     if (sat_weq_) sat_weq_->reset_check_sat_counters();
     reset_fmf_state();
     return nullptr;
@@ -180,6 +183,7 @@ void StringTheory::backtrack_all() {
     core_.backtrack_all();
     parikh_.backtrack_all();
     if (morphism_) morphism_->backtrack_all();
+    if (sft_) sft_->backtrack_all();
     if (sat_weq_) sat_weq_->backtrack_all();
 }
 
@@ -189,11 +193,13 @@ void StringTheory::push() {
     parikh_.push();
     if (extf_) extf_->push();
     if (morphism_) morphism_->push();
+    if (sft_) sft_->push();
     if (sat_weq_) sat_weq_->push();
 }
 
 void StringTheory::pop() {
     if (sat_weq_) sat_weq_->pop();
+    if (sft_) sft_->pop();
     if (morphism_) morphism_->pop();
     if (extf_) extf_->pop();
     parikh_.pop();
@@ -348,6 +354,13 @@ Clause* StringTheory::final_check() {
         rebuilt_early = true;
         if (auto [stop, c] = done_or_conflict(morphism_->check_morphisms()); stop) return c;
     }
+    if (sft_ && state_.config().strings_exp && sft_->has_replace_ops()) {
+        if (!rebuilt_early) {
+            state_.rebuild_eqc_info();
+            rebuilt_early = true;
+        }
+        if (auto [stop, c] = done_or_conflict(sft_->check_sft()); stop) return c;
+    }
 
     // 0b. Early BoundedSatWeqSolver check at pristine EQCs (before BaseSolver::check_init
     //     creates `x = ""` atoms that empty-first polarity would collapse prematurely!).
@@ -444,9 +457,12 @@ Clause* StringTheory::final_check() {
         if (auto [stop, c] = done_or_conflict(extf_->check_extf_eval(1)); stop) return c;
     }
 
-    // 11b. MorphismSolver: replace_all pre-image, equal-length, str.at char-map, and PCP homomorphisms
+    // 11b. MorphismSolver + SftSolver: replace_all / replace pre-image, equal-length, char-map, PCP
     if (morphism_ && state_.config().strings_exp) {
         if (auto [stop, c] = done_or_conflict(morphism_->check_morphisms()); stop) return c;
+    }
+    if (sft_ && state_.config().strings_exp) {
+        if (auto [stop, c] = done_or_conflict(sft_->check_sft()); stop) return c;
     }
 
     // 12. CoreSolver::check_normal_forms_deq (disequality splitting)

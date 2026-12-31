@@ -596,6 +596,28 @@ ReId RegExpSolver::get_eqc_ground_regex(CCTerm* eqc_rep) {
     return derive_.mk_inter(parts);
 }
 
+ReId RegExpSolver::get_eqc_ground_regex_with_exp(CCTerm* eqc_rep, std::vector<Literal>& out_exp) {
+    if (!eqc_rep) return kReAll;
+    const EqcInfo* info = state_.get_eqc_info(eqc_rep);
+    if (!info || info->memberships.empty()) return kReAll;
+
+    std::vector<ReId> parts;
+    parts.reserve(info->memberships.size());
+    std::vector<Literal> local_exp;
+    for (const auto& m : info->memberships) {
+        Term* res_re = resolve_regex_term(m.re_term, local_exp, /*use_nf=*/true);
+        ReId rid = derive_.compile(res_re);
+        if (rid == kInvalidRe) return kInvalidRe;
+        if (!m.lit.is_null()) local_exp.push_back(m.lit);
+        if (m.str_term && m.str_term != eqc_rep) {
+            state_.explain_eq(m.str_term, eqc_rep, local_exp);
+        }
+        parts.push_back(m.polarity ? rid : derive_.mk_comp(rid));
+    }
+    out_exp.insert(out_exp.end(), local_exp.begin(), local_exp.end());
+    return derive_.mk_inter(parts);
+}
+
 std::optional<UString> RegExpSolver::synthesize_witness(
     const std::vector<ActiveMembership>& memberships,
     std::optional<size_t> exact_len,

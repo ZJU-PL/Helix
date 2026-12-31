@@ -8,6 +8,7 @@
 #include "smtlib2/portfolio_driver.hpp"
 #include "smtlib2/smtlib2_parser.hpp"
 #include "theory/strings/periodic_rewriter.hpp"
+#include "theory/strings/sft_solver.hpp"
 #include "theory/strings/string_reductions.hpp"
 #include "theory/strings/string_rewriter.hpp"
 #include "theory/strings/symbolic_derive.hpp"
@@ -977,6 +978,182 @@ void test_phase5_combined_logics_and_models() {
 }
 }  // namespace
 
+void test_kmp_sft_and_preimage() {
+    // 1. Exhaustive KmpSft::run() equivalence vs UString::replace_all / replace_first
+    const std::vector<std::pair<std::string, std::string>> pats = {
+        {"a", ""}, {"a", "b"}, {"a", "aa"}, {"a", "ab"},
+        {"aa", ""}, {"aa", "b"}, {"aa", "aaa"},
+        {"ab", ""}, {"ab", "cd"}, {"ab", "ba"},
+        {"aba", ""}, {"aba", "x"}, {"aba", "aba"},
+        {"abab", "z"}, {"aab", "xy"}, {"aabaab", "q"},
+        {"abac", "k"},
+    };
+    const std::vector<uint32_t> alpha = {'a', 'b', 'c'};
+    std::vector<UString> test_words;
+    test_words.push_back(UString{});
+    auto gen = [&](auto&& self, std::vector<uint32_t>& cur, size_t max_len) -> void {
+        if (!cur.empty()) test_words.emplace_back(cur);
+        if (cur.size() == max_len) return;
+        for (uint32_t ch : alpha) {
+            cur.push_back(ch);
+            self(self, cur, max_len);
+            cur.pop_back();
+        }
+    };
+    {
+        std::vector<uint32_t> cur;
+        gen(gen, cur, 5); // 1 + 3 + 9 + 27 + 81 + 243 = 364 words
+    }
+    test_words.push_back(UString::from_ascii("aabaabaabaa"));
+    test_words.push_back(UString::from_ascii("ababababab"));
+    test_words.push_back(UString::from_ascii("aabaaabacaba"));
+
+    for (const auto& [fs, ts] : pats) {
+        UString from = UString::from_ascii(fs);
+        UString to = UString::from_ascii(ts);
+        for (bool rpa : {true, false}) {
+            KmpSft sft(from, to, rpa);
+            for (const UString& w : test_words) {
+                UString got = sft.run(w);
+                UString exp = rpa ? w.replace_all(from, to) : w.replace_first(from, to);
+                chk_s(got == exp, "KmpSft::run mismatch for from=" + fs + " to=" + ts +
+                                  " rpa=" + (rpa ? "1" : "0") + " input=" + to_utf8(w) +
+                                  " got=" + to_utf8(got) + " exp=" + to_utf8(exp));
+            }
+        }
+    }
+
+    // Unicode surrogate-free BMP & astral codepoint test
+    {
+        UString from = from_utf8("\xC3\xA9\xE4\xB8\xAD");
+        UString to = from_utf8("\xF0\x9F\x98\x80");
+        UString in = from_utf8("x\xC3\xA9\xC3\xA9\xE4\xB8\xAD\xC3\xA9\xE4\xB8\xADy");
+        KmpSft sft_all(from, to, true);
+        chk(sft_all.run(in) == in.replace_all(from, to), "KmpSft Unicode replace_all");
+        KmpSft sft_one(from, to, false);
+        chk(sft_one.run(in) == in.replace_first(from, to), "KmpSft Unicode replace_first");
+    }
+
+    // 2. Exact pre-image emptiness and bidirectional regex equivalence checks
+    {
+        SymbolicDerive d;
+        auto mk_contains = [&](const char* s) -> ReId {
+            return d.mk_concat(d.mk_all(), d.mk_concat(d.mk_string(UString::from_ascii(s)), d.mk_all()));
+        };
+        // replace_all(x, "ab", "cd") can never contain "ab"
+        {
+            KmpSft sft(UString::from_ascii("ab"), UString::from_ascii("cd"), true);
+            auto pre = sft.preimage(d, mk_contains("ab"));
+            chk(pre.status == KmpSft::PreimageResult::Status::Empty,
+                "replace_all(x, ab, cd) in Sigma*abSigma* must be empty");
+        }
+        // replace_all(x, "aa", "") can never contain "aa"
+        {
+            KmpSft sft(UString::from_ascii("aa"), UString::from_ascii(""), true);
+            auto pre = sft.preimage(d, mk_contains("aa"));
+            chk(pre.status == KmpSft::PreimageResult::Status::Empty,
+                "replace_all(x, aa, '') in Sigma*aaSigma* must be empty");
+        }
+        // replace_all(x, "aa", "b") can produce "bbb" iff x has >= 6 'a's (and check extracted regex!)
+        {
+            KmpSft sft(UString::from_ascii("aa"), UString::from_ascii("b"), true);
+            ReId target = d.mk_string(UString::from_ascii("bbb"));
+            auto pre = sft.preimage(d, target);
+            chk(pre.status == KmpSft::PreimageResult::Status::NonEmpty,
+                "replace_all(x, aa, b) == bbb must be non-empty");
+            chk(pre.regex != kInvalidRe, "preimage regex must be extracted for small target");
+            for (const UString& w : test_words) {
+                chk(d.matches(w, pre.regex) == d.matches(sft.run(w), target),
+                    "preimage equivalence mismatch on replace_all(aa, b) == bbb");
+            }
+        }
+        // replace(x, "ab", "cd"): output contains "ab" and does not contain "cd" is impossible
+        {
+            KmpSft sft(UString::from_ascii("ab"), UString::from_ascii("cd"), false);
+            ReId target = d.mk_inter(mk_contains("ab"), d.mk_comp(mk_contains("cd")));
+            auto pre = sft.preimage(d, target);
+            chk(pre.status == KmpSft::PreimageResult::Status::Empty,
+                "replace(x, ab, cd) containing ab without cd must be empty");
+        }
+        // Bidirectional equivalence for replace_all(x, "aba", "") with target "a"
+        {
+            KmpSft sft(UString::from_ascii("aba"), UString::from_ascii(""), true);
+            ReId target = d.mk_string(UString::from_ascii("a"));
+            auto pre = sft.preimage(d, target);
+            chk(pre.status == KmpSft::PreimageResult::Status::NonEmpty && pre.regex != kInvalidRe,
+                "replace_all(x, aba, '') == a must extract regex");
+            for (const UString& w : test_words) {
+                chk(d.matches(w, pre.regex) == d.matches(sft.run(w), target),
+                    "preimage equivalence mismatch on replace_all(aba, '') == a");
+            }
+        }
+        // Bidirectional equivalence for replace(x, "ab", "x") with target starting with "xb"
+        {
+            KmpSft sft(UString::from_ascii("ab"), UString::from_ascii("x"), false);
+            ReId target = d.mk_concat(d.mk_string(UString::from_ascii("xb")), d.mk_all());
+            auto pre = sft.preimage(d, target);
+            chk(pre.status == KmpSft::PreimageResult::Status::NonEmpty && pre.regex != kInvalidRe,
+                "replace(x, ab, x) in xb.* must extract regex");
+            for (const UString& w : test_words) {
+                chk(d.matches(w, pre.regex) == d.matches(sft.run(w), target),
+                    "preimage equivalence mismatch on replace(ab, x) in xb.*");
+            }
+        }
+        // Singleton preimage for replace_all(x, "ab", "c") == "xyz"
+        {
+            KmpSft sft(UString::from_ascii("ab"), UString::from_ascii("c"), true);
+            ReId target = d.mk_string(UString::from_ascii("xyz"));
+            auto pre = sft.preimage(d, target);
+            chk(pre.status == KmpSft::PreimageResult::Status::NonEmpty && pre.regex != kInvalidRe,
+                "replace_all(x, ab, c) == xyz must extract regex");
+            auto sing = d.as_singleton_string(pre.regex);
+            chk(sing.has_value() && *sing == UString::from_ascii("xyz"),
+                "replace_all(x, ab, c) == xyz should reduce to singleton xyz");
+        }
+        // Phase 2-lite: 1-char-class SFT for replace_re_all and replace_re
+        {
+            CharSet ab_cs = CharSet::range('a', 'b');
+            KmpSft sft_all(ab_cs, UString::from_ascii("X"), true);
+            ReId has_a = mk_contains("a");
+            auto pre_e = sft_all.preimage(d, has_a);
+            chk(pre_e.status == KmpSft::PreimageResult::Status::Empty,
+                "replace_re_all(x, [a-b], X) containing a must be empty");
+
+            ReId target_xc = d.mk_string(UString::from_ascii("Xc"));
+            auto pre_xc = sft_all.preimage(d, target_xc);
+            chk(pre_xc.status == KmpSft::PreimageResult::Status::NonEmpty && pre_xc.regex != kInvalidRe,
+                "replace_re_all(x, [a-b], X) == Xc must extract regex");
+            for (const UString& w : test_words) {
+                chk(d.matches(w, pre_xc.regex) == d.matches(sft_all.run(w), target_xc),
+                    "preimage equivalence mismatch on replace_re_all([a-b], X) == Xc");
+            }
+
+            KmpSft sft_one(ab_cs, UString::from_ascii("#"), false);
+            ReId target_has_ab_no_hash = d.mk_inter(mk_contains("a"), d.mk_comp(mk_contains("#")));
+            auto pre_one_e = sft_one.preimage(d, target_has_ab_no_hash);
+            chk(pre_one_e.status == KmpSft::PreimageResult::Status::Empty,
+                "replace_re(x, [a-b], #) containing a without # must be empty");
+
+            ReId target_hash_a = d.mk_string(UString::from_ascii("#a"));
+            auto pre_one = sft_one.preimage(d, target_hash_a);
+            chk(pre_one.status == KmpSft::PreimageResult::Status::NonEmpty && pre_one.regex != kInvalidRe,
+                "replace_re(x, [a-b], #) == #a must extract regex");
+            for (const UString& w : test_words) {
+                chk(d.matches(w, pre_one.regex) == d.matches(sft_one.run(w), target_hash_a),
+                    "preimage equivalence mismatch on replace_re([a-b], #) == #a");
+            }
+
+            // Identity SFT (empty CharSet)
+            KmpSft sft_id(CharSet::empty_set(), UString::from_ascii("Z"), true);
+            for (const UString& w : test_words) {
+                chk(sft_id.run(w) == w, "identity SFT run mismatch");
+            }
+        }
+    }
+
+    std::cout << "[PASS] test_kmp_sft_and_preimage\n";
+}
+
 int run_strings_tests() {
     test_unicode_string_and_codec();
     test_charset_and_minterms();
@@ -987,6 +1164,7 @@ int run_strings_tests() {
     test_phase3_extf_and_periodic();
     test_phase4_regex_symbolic_derive_and_len_abs();
     test_phase5_combined_logics_and_models();
+    test_kmp_sft_and_preimage();
     std::cout << "All strings tests passed!\n";
     return 0;
 }

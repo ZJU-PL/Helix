@@ -10,6 +10,7 @@ target_sources(helix_cdcl PRIVATE
     periodic_rewriter.cpp
     extf_solver.cpp
     morphism_solver.cpp
+    sft_solver.cpp
     symbolic_derive.cpp
     regex_length_abs.cpp
     regexp_solver.cpp

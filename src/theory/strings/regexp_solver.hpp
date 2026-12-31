@@ -49,6 +49,11 @@ public:
     // if any active membership on `eqc_rep` cannot be compiled to a ground ReId.
     ReId get_eqc_ground_regex(CCTerm* eqc_rep);
 
+    // Same as get_eqc_ground_regex(), but also appends each membership literal,
+    // EQC-equality explanation (m.str_term == eqc_rep), and regex-resolution
+    // explanation to `out_exp`.
+    ReId get_eqc_ground_regex_with_exp(CCTerm* eqc_rep, std::vector<Literal>& out_exp);
+
     // Direct callback matching StringModelBuilder::RegexWitnessFn:
     // intersects `memberships` (resolving constant/NF regexes & folding negative polarity via Comp)
     // and synthesizes a concrete UString witness of optional `exact_len` avoiding `forbidden`.

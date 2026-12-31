@@ -18,6 +18,7 @@ class ExtfSolver;
 class MorphismSolver;
 class PeriodicRewriter;
 class RegExpSolver;
+class SftSolver;
 
 // Native incremental CDCL(T) theory solver for SMT-LIB 2.6 Strings & RegLan.
 // Implements cvc5's stratified Strategy pipeline fused with:
@@ -87,6 +88,7 @@ private:
     std::unique_ptr<BoundedSatWeqSolver> sat_weq_;
     std::unique_ptr<ExtfSolver> extf_;
     std::unique_ptr<MorphismSolver> morphism_;
+    std::unique_ptr<SftSolver> sft_;
     std::unique_ptr<PeriodicRewriter> periodic_;
     std::unique_ptr<RegExpSolver> regexp_;
 

@@ -1,0 +1,7 @@
+(set-logic QF_S)
+(declare-const x String)
+(declare-const y String)
+(assert (= y (str.replace x "ab" "cd")))
+(assert (str.in_re y (re.++ re.all (str.to_re "ab") re.all)))
+(assert (not (str.in_re y (re.++ re.all (str.to_re "cd") re.all))))
+(check-sat)
