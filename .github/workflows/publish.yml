@@ -46,7 +46,7 @@ jobs:
       - name: Install build dependencies
         shell: bash
         run: |
-          dnf install -y gmp-devel mpfr-devel
+          dnf install -y gmp-devel
           /opt/python/cp312-cp312/bin/pip install --upgrade pip
           /opt/python/cp312-cp312/bin/pip install "cmake>=3.21" ninja build wheel
 
@@ -57,7 +57,8 @@ jobs:
           cmake --preset release \
             -DHELIX_BUILD_TESTS=OFF \
             -DHELIX_BUILD_CLI=OFF \
-            -DHELIX_BUILD_PROOFCHECK=OFF
+            -DHELIX_BUILD_PROOFCHECK=OFF \
+            -DHELIX_USE_MPFR=OFF
           cmake --build --preset release --parallel --target helix_shared
 
       - name: Stage, build, and repair wheel
