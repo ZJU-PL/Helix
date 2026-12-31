@@ -303,7 +303,7 @@ void test_symabs_contract_options_sessions_and_soundness() {
         CHECK(opts.chc_symabs_domain() == "auto");
         CHECK(opts.chc_symabs_lbe() == true);
         CHECK(opts.chc_symabs_widening_delay() == 2);
-        CHECK(opts.chc_symabs_narrowing_iters() == 2);
+        CHECK(opts.chc_symabs_narrowing_iters() == 4);
         CHECK(opts.chc_symabs_max_oct_cluster() == 8);
         CHECK(opts.chc_symabs_bool_partition() == 3);
 
@@ -404,6 +404,88 @@ void test_symabs_contract_options_sessions_and_soundness() {
         SymAbsResult r = ChcSymAbs::solve(prob, {}, &cancelled);
         CHECK(r.status == LBool::UNKNOWN);
         CHECK(r.inductive_invariants.empty());
+    }
+
+    // 4. Upgraded widening: BOTTOM preserves delay, per-partition Bool counters,
+    //    step-aligned & pairwise thresholds, and Halbwachs-Henry guided restart.
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        Sort* is = th.int_sort();
+        Sort* bs = th.bool_sort();
+        ChcProblem prob(th);
+        uint32_t rid = prob.add_fresh_rel("PartW", std::array<Sort*, 2>{bs, is});
+        RelVarPacking pk;
+        pk.bool_params = {0};
+        pk.num_params = {1};
+        pk.clusters = {{1}};
+        RelDomainLayout lay = RelDomainLayout::build(prob.rels[rid], pk, SymAbsDomainKind::Interval, 3);
+
+        uint32_t single_cnt = 0;
+        std::map<uint8_t, uint32_t> part_cnts;
+        PartitionedRelState cur = PartitionedRelState::bottom(lay);
+
+        auto mk_part = [&](uint8_t mask, int64_t lo, int64_t hi) {
+            PartitionedRelState p = PartitionedRelState::bottom(lay);
+            NumericState ns = NumericState::top(lay);
+            ns.set_template_bound(lay, 0, opt::OptValue::from_rational(Rational::value_of(hi)));
+            ns.set_template_bound(lay, 1, opt::OptValue::from_rational(Rational::value_of(-lo)));
+            p.partitions()[mask] = std::move(ns);
+            return p;
+        };
+
+        // Transition from BOTTOM to mask 0 must NOT consume widening_delay!
+        cur = PartitionedRelState::widen_with_counters(
+            lay, cur, mk_part(0, 0, 0), nullptr, /*delay=*/2, 4, single_cnt, part_cnts);
+        CHECK(part_cnts[0] == 0u);
+        // Advance mask 0 past widening_delay (2 join steps + 1 widen -> +oo)
+        for (int k = 1; k <= 3; ++k) {
+            cur = PartitionedRelState::widen_with_counters(
+                lay, cur, mk_part(0, 0, k), nullptr, 2, 0, single_cnt, part_cnts);
+        }
+        CHECK(part_cnts[0] == 3u);
+        CHECK(cur.partitions().at(0).get_template_bound(lay, 0).is_pos_inf());
+
+        // Now mask 1 arrives for the first time: MUST get its own fresh delay budget (0 -> 1 -> 2, NOT +oo)!
+        cur = PartitionedRelState::widen_with_counters(
+            lay, cur, mk_part(1, 10, 10), nullptr, 2, 0, single_cnt, part_cnts);
+        CHECK(part_cnts[1] == 0u);
+        cur = PartitionedRelState::widen_with_counters(
+            lay, cur, mk_part(1, 10, 11), nullptr, 2, 0, single_cnt, part_cnts);
+        CHECK(part_cnts[1] == 1u);
+        CHECK(cur.partitions().at(1).get_template_bound(lay, 0) ==
+              opt::OptValue::from_rational(Rational::value_of(11)));
+    }
+
+    // 5. Step-aligned thresholds (x <= 9, x' = x + 2 -> mines 11) + pairwise relational thresholds
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun StepLoop (Int Int) Bool)
+            (assert (StepLoop 0 100))
+            (assert (forall ((x Int) (y Int))
+                (=> (and (StepLoop x y) (<= x 9)) (StepLoop (+ x 2) y))))
+            (assert (forall ((x Int) (y Int))
+                (=> (and (StepLoop x y) (> x 11)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        SymAbsThresholds ths = SymAbsThresholds::mine(prob);
+        auto has_val = [](const std::vector<Rational>& v, int64_t x) {
+            return std::binary_search(v.begin(), v.end(), Rational::value_of(x));
+        };
+        CHECK(has_val(ths.unary[0][0], 11));       // 9 + step(2) = 11
+        CHECK(has_val(ths.relational[0], 109));    // pairwise 100 + 9 = 109
+
+        SymAbsConfig cfg;
+        cfg.domain = SymAbsDomainKind::Interval;
+        cfg.widening_delay = 1;
+        SymAbsResult sr = ChcSymAbs::solve(prob, cfg);
+        CHECK(sr.status == LBool::SAT);
     }
 
     std::cout << "[PASS] test_symabs_contract_options_sessions_and_soundness\n";

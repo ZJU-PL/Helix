@@ -86,12 +86,15 @@ struct ChcSymAbsSession::Impl {
     std::vector<RelDomainLayout> layouts;
     std::vector<PartitionedRelState> states;
     std::vector<uint32_t> head_widen_iters;
+    std::vector<std::map<uint8_t, uint32_t>> part_widen_iters;
+    std::vector<uint32_t> inner_reset_budget;
     std::vector<std::optional<ClauseAlphaContext>> clause_ctxs;
     std::vector<std::optional<PartitionedRelState>> fact_posts;
 
     bool facts_seeded = false;
     bool ascending_converged = false;
     bool narrowing_done = false;
+    bool restarted_domain = false;
     bool finished_domain = false;
     bool solved_sat = false;
     std::vector<PartitionedRelState> ascending_snapshot;
@@ -165,6 +168,9 @@ struct ChcSymAbsSession::Impl {
             states.push_back(PartitionedRelState::bottom(layouts.back()));
         }
         head_widen_iters.assign(R, 0);
+        part_widen_iters.clear();
+        part_widen_iters.resize(R);
+        inner_reset_budget.assign(R, 2u);
         clause_ctxs.clear();
         clause_ctxs.resize(C);
         fact_posts.clear();
@@ -173,10 +179,37 @@ struct ChcSymAbsSession::Impl {
         facts_seeded = false;
         ascending_converged = false;
         narrowing_done = false;
+        restarted_domain = false;
         finished_domain = false;
         solved_sat = false;
         ascending_snapshot.clear();
         cached_invariants.clear();
+    }
+
+    // Softly refresh threshold-widening budgets of strict inner WTO heads when an outer loop
+    // head ascends (never resetting below `widening_delay`, preserving Mine's unclosed-left
+    // invariant and strictly capping resets to `inner_reset_budget`).
+    void refresh_inner_threshold_budgets(const std::vector<WtoElement>& elems) {
+        for (const WtoElement& el : elems) {
+            if (!el.is_component) continue;
+            const uint32_t ih = el.head;
+            if (ih < inner_reset_budget.size() && inner_reset_budget[ih] > 0) {
+                bool refreshed = false;
+                if (head_widen_iters[ih] > cfg.widening_delay) {
+                    head_widen_iters[ih] = cfg.widening_delay;
+                    refreshed = true;
+                }
+                for (auto& [mask, cnt] : part_widen_iters[ih]) {
+                    (void)mask;
+                    if (cnt > cfg.widening_delay) {
+                        cnt = cfg.widening_delay;
+                        refreshed = true;
+                    }
+                }
+                if (refreshed) --inner_reset_budget[ih];
+            }
+            if (!el.body.empty()) refresh_inner_threshold_budgets(el.body);
+        }
     }
 
     bool domain_has_new_templates(SymAbsDomainKind cand) const noexcept {
@@ -312,24 +345,17 @@ struct ChcSymAbsSession::Impl {
                     break;
                 }
 
-                // Apply join during widening_delay, threshold widening next, then standard widening (+oo).
-                uint32_t& wi = head_widen_iters[h];
-                if (states[h].is_bottom() || wi < cfg.widening_delay) {
-                    states[h] = PartitionedRelState::join(layouts[h], states[h], cand);
-                    states[h].close_all(layouts[h]);
-                } else if (wi < cfg.widening_delay + cfg.max_threshold_widening_steps) {
-                    // Mine 2006: NEVER close widened left operand!
-                    states[h] = PartitionedRelState::widen(
-                        layouts[h], states[h], cand, &thresholds, /*use_thresholds=*/true);
-                } else {
-                    // Standard widening fallback (+oo) guarantees finite termination!
-                    states[h] = PartitionedRelState::widen(
-                        layouts[h], states[h], cand, &thresholds, /*use_thresholds=*/false);
-                }
-                ++wi;
+                // Per-partition delayed threshold widening (never consumes delay on BOTTOM;
+                // preserves Mine 2006 unclosed-left discipline once widening starts).
+                const bool was_bottom = states[h].is_bottom();
+                states[h] = PartitionedRelState::widen_with_counters(
+                    layouts[h], states[h], cand, &thresholds,
+                    cfg.widening_delay, cfg.max_threshold_widening_steps,
+                    head_widen_iters[h], part_widen_iters[h]);
                 first_pass = false;
 
                 if (!el.body.empty()) {
+                    if (!was_bottom) refresh_inner_threshold_budgets(el.body);
                     if (!stabilize_list(el.body, max_iters)) return false;
                 }
             }
@@ -505,140 +531,180 @@ struct ChcSymAbsSession::Impl {
             return res;
         }
 
-        // 1. Seed initial states from fact clauses once per domain.
-        if (!facts_seeded) {
-            for (uint32_t ci : wto.fact_clauses) {
-                if (terminated()) {
-                    res.reason_unknown = "timeout";
-                    res.iterations = total_iterations;
-                    res.alpha_calls = total_alpha_calls;
-                    return res;
-                }
-                const uint32_t h = work_prob->clauses[ci].head->rel_id;
-                ClauseAlphaContext& ctx = get_clause_ctx(ci);
-                AlphaClauseResult ar = compute_clause_post(
-                    *work_prob, ctx, layouts, states, nullptr, &timeout_proxy);
-                total_alpha_calls += ar.symba_calls;
-                if (!ar.ok) {
-                    res.reason_unknown = "timeout";
-                    res.iterations = total_iterations;
-                    res.alpha_calls = total_alpha_calls;
-                    return res;
-                }
-                fact_posts[ci] = ar.post;
-                if (!ar.infeasible && !ar.post.is_bottom()) {
-                    states[h] = PartitionedRelState::join(layouts[h], states[h], ar.post);
-                    states[h].close_all(layouts[h]);
-                }
-            }
-            facts_seeded = true;
-        }
-
-        // 2. Bourdoncle WTO ascending fixpoint iteration.
-        if (!ascending_converged) {
-            if (!stabilize_list(wto.elements, max_iters)) {
-                res.iterations = total_iterations;
-                res.alpha_calls = total_alpha_calls;
-                res.reason_unknown = terminated() ? "timeout" : "iteration-limit";
-                // CRITICAL SOUNDNESS: NEVER export inductive_invariants before convergence!
-                return res;
-            }
-            // Close all converged states (preserves concretization gamma(I) identically).
-            for (size_t r = 0; r < states.size(); ++r) {
-                if (!states[r].is_bottom()) states[r].close_all(layouts[r]);
-            }
-            ascending_snapshot = states;
-            ascending_converged = true;
-        }
-
-        // 3. Descending narrowing passes (bounded, safe with post-verification fallback).
-        bool narrowed_changed = false;
-        if (!narrowing_done && cfg.narrowing_iters > 0 && !terminated()) {
-            std::vector<uint32_t> order;
-            collect_wto_order(wto.elements, order);
-            bool aborted_narrow = false;
-            for (uint32_t pass = 0; pass < cfg.narrowing_iters && !terminated(); ++pass) {
-                bool pass_changed = false;
-                for (uint32_t r : order) {
+        // 1..5 wrapped in a loop allowing at most 1 Halbwachs-Henry guided restart when
+        // descending narrowing strictly tightened bounds yet safety query still failed.
+        while (true) {
+            // 1. Seed initial states from fact clauses once per pass (reuses cached fact_posts!).
+            if (!facts_seeded) {
+                for (uint32_t ci : wto.fact_clauses) {
                     if (terminated()) {
-                        aborted_narrow = true;
-                        break;
+                        res.reason_unknown = "timeout";
+                        res.iterations = total_iterations;
+                        res.alpha_calls = total_alpha_calls;
+                        return res;
                     }
-                    if (states[r].is_bottom()) continue;
-                    PartitionedRelState cand;
-                    if (!eval_incoming(r, /*is_narrowing=*/true, /*use_head_hint=*/false, cand)) {
-                        aborted_narrow = true;
-                        break;
+                    const uint32_t h = work_prob->clauses[ci].head->rel_id;
+                    if (!fact_posts[ci].has_value()) {
+                        ClauseAlphaContext& ctx = get_clause_ctx(ci);
+                        AlphaClauseResult ar = compute_clause_post(
+                            *work_prob, ctx, layouts, states, nullptr, &timeout_proxy);
+                        total_alpha_calls += ar.symba_calls;
+                        if (!ar.ok) {
+                            res.reason_unknown = "timeout";
+                            res.iterations = total_iterations;
+                            res.alpha_calls = total_alpha_calls;
+                            return res;
+                        }
+                        fact_posts[ci] = ar.post;
                     }
-                    PartitionedRelState nxt = PartitionedRelState::narrow(layouts[r], states[r], cand);
-                    if (!nxt.equals(states[r])) {
-                        states[r] = std::move(nxt);
-                        pass_changed = true;
-                        narrowed_changed = true;
+                    if (!fact_posts[ci]->is_bottom()) {
+                        states[h] = PartitionedRelState::join(layouts[h], states[h], *fact_posts[ci]);
+                        states[h].close_all(layouts[h]);
                     }
                 }
-                if (aborted_narrow || !pass_changed) break;
+                facts_seeded = true;
             }
-            if (!aborted_narrow) {
-                narrowing_done = true;
-            } else {
-                // Restore verified ascending post-fixpoint before resuming or exiting!
+
+            // 2. Bourdoncle WTO ascending fixpoint iteration.
+            if (!ascending_converged) {
+                if (!stabilize_list(wto.elements, max_iters)) {
+                    res.iterations = total_iterations;
+                    res.alpha_calls = total_alpha_calls;
+                    res.reason_unknown = terminated() ? "timeout" : "iteration-limit";
+                    // CRITICAL SOUNDNESS: NEVER export inductive_invariants before convergence!
+                    return res;
+                }
+                // Close all converged states (preserves concretization gamma(I) identically).
+                for (size_t r = 0; r < states.size(); ++r) {
+                    if (!states[r].is_bottom()) states[r].close_all(layouts[r]);
+                }
+                ascending_snapshot = states;
+                ascending_converged = true;
+            }
+
+            // 3. Descending narrowing passes (bounded, early-exit on fixpoint, post-verified).
+            bool narrowed_changed = false;
+            if (!narrowing_done && cfg.narrowing_iters > 0 && !terminated()) {
+                std::vector<uint32_t> order;
+                collect_wto_order(wto.elements, order);
+                bool aborted_narrow = false;
+                for (uint32_t pass = 0; pass < cfg.narrowing_iters && !terminated(); ++pass) {
+                    bool pass_changed = false;
+                    for (uint32_t r : order) {
+                        if (terminated()) {
+                            aborted_narrow = true;
+                            break;
+                        }
+                        if (states[r].is_bottom()) continue;
+                        PartitionedRelState cand;
+                        if (!eval_incoming(r, /*is_narrowing=*/true, /*use_head_hint=*/false, cand)) {
+                            aborted_narrow = true;
+                            break;
+                        }
+                        PartitionedRelState nxt = PartitionedRelState::narrow(layouts[r], states[r], cand);
+                        if (!nxt.equals(states[r])) {
+                            states[r] = std::move(nxt);
+                            pass_changed = true;
+                            narrowed_changed = true;
+                        }
+                    }
+                    if (aborted_narrow || !pass_changed) break;
+                }
+                if (!aborted_narrow) {
+                    narrowing_done = true;
+                } else {
+                    // Restore verified ascending post-fixpoint before resuming or exiting!
+                    states = ascending_snapshot;
+                    res.iterations = total_iterations;
+                    res.alpha_calls = total_alpha_calls;
+                    res.reason_unknown = "timeout";
+                    return res;
+                }
+            }
+
+            // 4. Verify post-fixpoint inductiveness (reverts to ascending snapshot if narrowing
+            //    lost inductiveness due to incomplete nonlinear queries).
+            ChcSolution work_sol = build_work_solution(states);
+            bool inductive_ok = verify_non_query_inductiveness(work_sol);
+            if (!inductive_ok && narrowed_changed && !terminated()) {
                 states = ascending_snapshot;
+                narrowed_changed = false;
+                work_sol = build_work_solution(states);
+                inductive_ok = verify_non_query_inductiveness(work_sol);
+            }
+
+            if (!inductive_ok) {
                 res.iterations = total_iterations;
                 res.alpha_calls = total_alpha_calls;
-                res.reason_unknown = "timeout";
+                res.reason_unknown = terminated() ? "timeout" : "inductiveness-unverified";
                 return res;
             }
-        }
 
-        // 4. Verify post-fixpoint inductiveness (reverts to ascending snapshot if narrowing
-        //    lost inductiveness due to incomplete nonlinear queries).
-        ChcSolution work_sol = build_work_solution(states);
-        bool inductive_ok = verify_non_query_inductiveness(work_sol);
-        if (!inductive_ok && narrowed_changed && !terminated()) {
-            states = ascending_snapshot;
-            work_sol = build_work_solution(states);
-            inductive_ok = verify_non_query_inductiveness(work_sol);
-        }
-
-        if (!inductive_ok) {
-            res.iterations = total_iterations;
-            res.alpha_calls = total_alpha_calls;
-            res.reason_unknown = terminated() ? "timeout" : "inductiveness-unverified";
-            return res;
-        }
-
-        // 5. Check safety queries!
-        if (check_queries(work_sol)) {
-            ChcSolution orig_sol = lbe.modified
-                                       ? lbe.back_translators.translate_solution(*orig_prob.th, work_sol)
-                                       : work_sol;
-            bool verified = true;
-            std::string verr;
-            if (cfg.verify_solution) {
-                verified = ChcVerifier::verify_solution(
-                    orig_prob, orig_sol, verr, &timeout_proxy, cfg.sat_solver);
+            // 5. Check safety queries!
+            if (check_queries(work_sol)) {
+                ChcSolution orig_sol = lbe.modified
+                                           ? lbe.back_translators.translate_solution(*orig_prob.th, work_sol)
+                                           : work_sol;
+                bool verified = true;
+                std::string verr;
+                if (cfg.verify_solution) {
+                    verified = ChcVerifier::verify_solution(
+                        orig_prob, orig_sol, verr, &timeout_proxy, cfg.sat_solver);
+                }
+                if (verified) {
+                    solved_sat = true;
+                    finished_domain = true;
+                    cached_sat_solution = orig_sol;
+                    res.status = LBool::SAT;
+                    res.solution = std::move(orig_sol);
+                    res.iterations = total_iterations;
+                    res.alpha_calls = total_alpha_calls;
+                    return res;
+                }
+                res.reason_unknown = "verification-failed: " + verr;
+                break;
             }
-            if (verified) {
-                solved_sat = true;
-                finished_domain = true;
-                cached_sat_solution = orig_sol;
-                res.status = LBool::SAT;
-                res.solution = std::move(orig_sol);
-                res.iterations = total_iterations;
-                res.alpha_calls = total_alpha_calls;
-                return res;
+
+            // 5b. Halbwachs-Henry 1-shot Guided Restart: if narrowing strictly tightened bounds
+            //     yet query still failed (e.g., an upstream loop narrowed cleanly after widening
+            //     overshot into a downstream loop), inject all finite narrowed bounds as landmarks
+            //     and perform one fast guided restart (reusing cached workers & fact posts!).
+            if (cfg.enable_guided_restart && narrowed_changed && !restarted_domain && !terminated() &&
+                (max_iters == 0 || total_iterations < max_iters)) {
+                restarted_domain = true;
+                for (size_t r = 0; r < states.size(); ++r) {
+                    std::vector<std::pair<uint32_t, Rational>> u_marks;
+                    std::vector<Rational> r_marks;
+                    states[r].collect_finite_landmarks(layouts[r], u_marks, r_marks);
+                    for (const auto& [pidx, val] : u_marks) {
+                        thresholds.add_landmark(static_cast<uint32_t>(r), pidx, val);
+                    }
+                    for (const auto& val : r_marks) {
+                        thresholds.add_landmark(static_cast<uint32_t>(r), UINT32_MAX, val);
+                    }
+                }
+                // Save current verified hints in case the restart hits timeout/iteration limit.
+                extract_inductive_hints(states, work_sol);
+                for (size_t r = 0; r < states.size(); ++r) {
+                    states[r] = PartitionedRelState::bottom(layouts[r]);
+                    head_widen_iters[r] = 0;
+                    part_widen_iters[r].clear();
+                    inner_reset_budget[r] = 2u;
+                }
+                facts_seeded = false;
+                ascending_converged = false;
+                narrowing_done = false;
+                continue;
             }
-            res.reason_unknown = "verification-failed: " + verr;
-        } else {
+
             res.reason_unknown = terminated() ? "timeout" : "imprecise-abstract-domain";
-        }
-
-        // 6. Safety not yet proven, but we HAVE a verified globally 1-inductive invariant!
-        if (!terminated()) {
-            extract_inductive_hints(states, work_sol);
-            finished_domain = true;
-            res.inductive_invariants = cached_invariants;
+            // 6. Safety not yet proven, but we HAVE a verified globally 1-inductive invariant!
+            if (!terminated()) {
+                extract_inductive_hints(states, work_sol);
+                finished_domain = true;
+                res.inductive_invariants = cached_invariants;
+            }
+            break;
         }
         res.iterations = total_iterations;
         res.alpha_calls = total_alpha_calls;

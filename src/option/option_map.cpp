@@ -136,7 +136,7 @@ void OptionMap::init_defaults() {
     chc_symabs_domain_ = "auto";
     chc_symabs_lbe_ = true;
     chc_symabs_widening_delay_ = 2;
-    chc_symabs_narrowing_iters_ = 2;
+    chc_symabs_narrowing_iters_ = 4;
     chc_symabs_max_oct_cluster_ = 8;
     chc_symabs_bool_partition_ = 3;
     chc_share_hints_ = true;

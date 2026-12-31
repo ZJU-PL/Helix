@@ -24,7 +24,8 @@ struct SymAbsConfig {
     uint32_t max_lbe_clauses = 256;
     uint32_t widening_delay = 2;
     uint32_t max_threshold_widening_steps = 8;
-    uint32_t narrowing_iters = 2;
+    uint32_t narrowing_iters = 4;
+    bool enable_guided_restart = true;    // Halbwachs-Henry 1-shot restart with narrowed landmarks
     uint32_t max_iterations = 0;          // 0 = unlimited (governed by timeout/rlimit)
     uint32_t max_oct_cluster = 8;         // Max numeric vars per Zone/Octagon cluster
     uint32_t max_bool_partition_bits = 3; // Small-Bool control-state partitioning (up to 2^3 = 8)

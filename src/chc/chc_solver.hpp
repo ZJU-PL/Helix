@@ -38,7 +38,7 @@ struct ChcParams {
     std::string symabs_domain = "auto";
     bool symabs_lbe = true;
     uint32_t symabs_widening_delay = 2;
-    uint32_t symabs_narrowing_iters = 2;
+    uint32_t symabs_narrowing_iters = 4;
     uint32_t symabs_max_oct_cluster = 8;
     uint32_t symabs_bool_partition = 3;
     bool share_hints = true;

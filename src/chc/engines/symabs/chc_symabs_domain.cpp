@@ -1110,6 +1110,97 @@ PartitionedRelState PartitionedRelState::widen(const RelDomainLayout& layout,
     return out;
 }
 
+PartitionedRelState PartitionedRelState::widen_with_counters(
+    const RelDomainLayout& layout,
+    const PartitionedRelState& a,
+    const PartitionedRelState& b,
+    const SymAbsThresholds* thresholds,
+    uint32_t widening_delay,
+    uint32_t max_threshold_steps,
+    uint32_t& single_counter,
+    std::map<uint8_t, uint32_t>& part_counters) {
+    if (a.is_bottom()) {
+        // Initial transition from BOTTOM never consumes widening_delay!
+        PartitionedRelState init = b;
+        if (!init.is_bottom()) init.close_all(layout);
+        if (layout.use_bool_partition) {
+            for (const auto& [m, ns] : init.partitions_) {
+                if (!ns.is_bottom()) part_counters.try_emplace(m, 0u);
+            }
+        }
+        return init;
+    }
+    if (b.is_bottom() || b.is_leq(a)) return a;
+
+    if (layout.use_bool_partition) {
+        PartitionedRelState out = a;
+        for (const auto& [m, sb] : b.partitions_) {
+            if (sb.is_bottom()) continue;
+            auto it = out.partitions_.find(m);
+            if (it == out.partitions_.end() || it->second.is_bottom()) {
+                // Newly reached Bool phase starts with its own fresh widening_delay budget!
+                NumericState fresh = sb;
+                fresh.close(layout);
+                out.partitions_[m] = std::move(fresh);
+                part_counters[m] = 0u;
+                continue;
+            }
+            if (sb.is_leq(it->second)) continue;
+            uint32_t& cnt = part_counters[m];
+            if (cnt < widening_delay) {
+                it->second = NumericState::join(layout, it->second, sb);
+                it->second.close(layout);
+            } else if (cnt < widening_delay + max_threshold_steps) {
+                // Mine (2006): NEVER close widened left operand!
+                it->second = NumericState::widen(layout, it->second, sb, thresholds, true);
+            } else {
+                it->second = NumericState::widen(layout, it->second, sb, thresholds, false);
+            }
+            ++cnt;
+        }
+        return out;
+    }
+
+    PartitionedRelState out;
+    if (single_counter < widening_delay) {
+        out = PartitionedRelState::join(layout, a, b);
+        out.close_all(layout);
+    } else if (single_counter < widening_delay + max_threshold_steps) {
+        out = PartitionedRelState::widen(layout, a, b, thresholds, true);
+    } else {
+        out = PartitionedRelState::widen(layout, a, b, thresholds, false);
+    }
+    ++single_counter;
+    return out;
+}
+
+void PartitionedRelState::collect_finite_landmarks(
+    const RelDomainLayout& layout,
+    std::vector<std::pair<uint32_t, Rational>>& out_unary,
+    std::vector<Rational>& out_rel) const {
+    auto harvest_num = [&](const NumericState& ns) {
+        if (ns.is_bottom()) return;
+        for (size_t tid = 0; tid < layout.templates.size(); ++tid) {
+            opt::OptValue b = ns.get_template_bound(layout, tid);
+            if (!b.is_finite()) continue;
+            const LinearTemplate& t = layout.templates[tid];
+            if (t.unary_param_idx != UINT32_MAX) {
+                out_unary.emplace_back(t.unary_param_idx, b.finite);
+            } else {
+                out_rel.push_back(b.finite);
+            }
+        }
+    };
+    if (use_bool_partition_) {
+        for (const auto& [m, ns] : partitions_) {
+            (void)m;
+            harvest_num(ns);
+        }
+    } else {
+        harvest_num(single_num_);
+    }
+}
+
 PartitionedRelState PartitionedRelState::narrow(const RelDomainLayout& layout,
                                                 const PartitionedRelState& a,
                                                 const PartitionedRelState& b) {

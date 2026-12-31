@@ -203,9 +203,25 @@ public:
                                      const SymAbsThresholds* thresholds,
                                      bool use_thresholds);
 
+    // Per-partition widening with independent widening_delay / threshold budgets per Bool mask.
+    // Preserves Mine (2006) discipline (never closes after widening) and never consumes delay on BOTTOM.
+    static PartitionedRelState widen_with_counters(const RelDomainLayout& layout,
+                                                   const PartitionedRelState& a,
+                                                   const PartitionedRelState& b,
+                                                   const SymAbsThresholds* thresholds,
+                                                   uint32_t widening_delay,
+                                                   uint32_t max_threshold_steps,
+                                                   uint32_t& single_counter,
+                                                   std::map<uint8_t, uint32_t>& part_counters);
+
     static PartitionedRelState narrow(const RelDomainLayout& layout,
                                       const PartitionedRelState& a,
                                       const PartitionedRelState& b);
+
+    // Collect all finite template bounds (unary and relational) as runtime landmarks.
+    void collect_finite_landmarks(const RelDomainLayout& layout,
+                                  std::vector<std::pair<uint32_t, Rational>>& out_unary,
+                                  std::vector<Rational>& out_rel) const;
 
     Term* concretize(Theory& th,
                      const RelSym& rs,

@@ -315,7 +315,7 @@ const std::vector<OptionDescriptor>& descriptor_table() {
          "enable cutpoint large-block encoding in symabs", {}},
         {"chc", "symabs_widening_delay", ":chc.symabs-widening-delay", K::Int, "2",
          "join iterations before widening in symabs (>= 0)", {}},
-        {"chc", "symabs_narrowing_iters", ":chc.symabs-narrowing-iters", K::Int, "2",
+        {"chc", "symabs_narrowing_iters", ":chc.symabs-narrowing-iters", K::Int, "4",
          "descending narrowing passes in symabs (>= 0)", {}},
         {"chc", "symabs_max_oct_cluster", ":chc.symabs-max-oct-cluster", K::Int, "8",
          "max numeric variables per Zone/Octagon cluster in symabs (>= 1)", {}},

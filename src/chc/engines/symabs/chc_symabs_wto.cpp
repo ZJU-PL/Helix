@@ -364,9 +364,30 @@ SymAbsThresholds SymAbsThresholds::mine(const ChcProblem& prob,
     out.global.push_back(Rational::zero());
     out.global.push_back(Rational::one());
 
+    // Track small constant increment/decrement steps per relation (e.g. x' = x + 2 -> step 2)
+    // so guard boundaries `x <= c` also seed step-aligned exit landmarks `c +/- step`.
+    std::vector<std::vector<int64_t>> rel_steps(R);
+
     for (const HornClause& c : prob.clauses) {
         std::vector<const ApplicationTerm*> atoms;
         collect_arith_atoms(c.constraint, atoms);
+
+        // Mine small constant loop steps from self-loops (`head_arg[p] - body_arg[p] = k`).
+        if (c.head.has_value() && c.head->rel_id < R) {
+            const uint32_t hr = c.head->rel_id;
+            for (const RelApp& b : c.body) {
+                if (b.rel_id != hr) continue;
+                for (uint32_t p = 0; p < c.head->args.size() && p < b.args.size(); ++p) {
+                    if (!is_num_sort(prob.rels[hr].arg_sorts[p])) continue;
+                    SMTAffineTerm d = SMTAffineTerm::from_term(c.head->args[p]);
+                    d.add(Rational::mone(), SMTAffineTerm::from_term(b.args[p]));
+                    if (d.is_constant() && d.constant().is_integral() && d.constant().is_small()) {
+                        int64_t k = std::abs(d.constant().small_num());
+                        if (k >= 2 && k <= 16) rel_steps[hr].push_back(k);
+                    }
+                }
+            }
+        }
 
         // Map clause variables to all (rel_id, param_idx) slots they appear in.
         std::unordered_map<TermVariable*, std::vector<std::pair<uint32_t, uint32_t>>> var_slots;
@@ -448,6 +469,89 @@ SymAbsThresholds SymAbsThresholds::mine(const ChcProblem& prob,
                     }
                 }
             }
+            // Also detect equality step `v' = v + k` inside constraints for step-aligned landmarks.
+            if (atom->function()->name() == smtlib::EQUALS && diff.summands().size() == 2 &&
+                bound.is_integral() && bound.is_small()) {
+                int64_t k = std::abs(bound.small_num());
+                if (k >= 2 && k <= 16) {
+                    auto it = diff.summands().begin();
+                    Rational c0 = it->value;
+                    ++it;
+                    Rational c1 = it->value;
+                    if ((c0.is_one() && c1.is_mone()) || (c0.is_mone() && c1.is_one())) {
+                        for (uint32_t rid : touched_rels) {
+                            if (rid < R) rel_steps[rid].push_back(k);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Add step-aligned landmarks `c +/- step` and pairwise relational sums/differences `c1 +/- c2`.
+    for (uint32_t r = 0; r < R; ++r) {
+        auto& steps = rel_steps[r];
+        std::sort(steps.begin(), steps.end());
+        steps.erase(std::unique(steps.begin(), steps.end()), steps.end());
+        if (steps.size() > 4) steps.resize(4);
+
+        if (!steps.empty()) {
+            for (auto& uv : out.unary[r]) {
+                std::vector<Rational> base = uv;
+                std::sort(base.begin(), base.end());
+                base.erase(std::unique(base.begin(), base.end()), base.end());
+                if (base.size() > 16) base.resize(16);
+                for (const Rational& c : base) {
+                    if (!c.is_integral()) continue;
+                    for (int64_t st : steps) {
+                        Rational sr = Rational::value_of(st);
+                        Rational cp = c.add(sr);
+                        Rational cm = c.sub(sr);
+                        if (rational_reasonable(cp)) {
+                            uv.push_back(cp);
+                            uv.push_back(cp.negate());
+                            out.relational[r].push_back(cp);
+                            out.relational[r].push_back(cp.negate());
+                        }
+                        if (rational_reasonable(cm)) {
+                            uv.push_back(cm);
+                            uv.push_back(cm.negate());
+                            out.relational[r].push_back(cm);
+                            out.relational[r].push_back(cm.negate());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pairwise sums/differences of prominent unary thresholds for Zone/Octagon widening.
+        std::vector<Rational> prominent;
+        for (const auto& uv : out.unary[r]) {
+            for (const Rational& c : uv) {
+                if (rational_reasonable(c) && !c.is_zero()) prominent.push_back(c.abs());
+            }
+        }
+        std::sort(prominent.begin(), prominent.end());
+        prominent.erase(std::unique(prominent.begin(), prominent.end()), prominent.end());
+        if (prominent.size() > 8) {
+            std::vector<Rational> trimmed;
+            for (size_t i = 0; i < 4; ++i) trimmed.push_back(prominent[i]);
+            for (size_t i = prominent.size() - 4; i < prominent.size(); ++i) trimmed.push_back(prominent[i]);
+            prominent = std::move(trimmed);
+        }
+        for (size_t i = 0; i < prominent.size(); ++i) {
+            for (size_t j = i; j < prominent.size(); ++j) {
+                Rational s = prominent[i].add(prominent[j]);
+                Rational d = prominent[j].sub(prominent[i]);
+                if (rational_reasonable(s)) {
+                    out.relational[r].push_back(s);
+                    out.relational[r].push_back(s.negate());
+                }
+                if (rational_reasonable(d)) {
+                    out.relational[r].push_back(d);
+                    out.relational[r].push_back(d.negate());
+                }
+            }
         }
     }
 
@@ -492,6 +596,28 @@ std::optional<Rational> SymAbsThresholds::next_threshold_geq(const std::vector<R
         if (!best.has_value() || *it2 < *best) best = *it2;
     }
     return best;
+}
+
+bool SymAbsThresholds::add_landmark(uint32_t rel_id,
+                                    uint32_t param_idx,
+                                    const Rational& val,
+                                    uint32_t max_per_slot) {
+    if (!rational_reasonable(val)) return false;
+    auto insert_sorted = [&](std::vector<Rational>& vec, const Rational& v) -> bool {
+        auto it = std::lower_bound(vec.begin(), vec.end(), v);
+        if (it != vec.end() && *it == v) return false;
+        vec.insert(it, v);
+        if (vec.size() > max_per_slot) finalize_thresholds(vec, max_per_slot);
+        return true;
+    };
+    bool added = false;
+    if (rel_id < unary.size() && param_idx != UINT32_MAX && param_idx < unary[rel_id].size()) {
+        added |= insert_sorted(unary[rel_id][param_idx], val);
+    }
+    if (rel_id < relational.size()) {
+        added |= insert_sorted(relational[rel_id], val);
+    }
+    return added;
 }
 
 // =========================================================================

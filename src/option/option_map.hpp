@@ -444,7 +444,7 @@ private:
     std::string chc_symabs_domain_ = "auto";
     bool chc_symabs_lbe_ = true;
     int64_t chc_symabs_widening_delay_ = 2;
-    int64_t chc_symabs_narrowing_iters_ = 2;
+    int64_t chc_symabs_narrowing_iters_ = 4;
     int64_t chc_symabs_max_oct_cluster_ = 8;
     int64_t chc_symabs_bool_partition_ = 3;
     bool chc_share_hints_ = true;

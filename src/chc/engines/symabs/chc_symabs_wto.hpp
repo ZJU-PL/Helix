@@ -52,6 +52,13 @@ struct SymAbsThresholds {
     static std::optional<Rational> next_threshold_geq(const std::vector<Rational>& primary,
                                                       const std::vector<Rational>& secondary,
                                                       const Rational& val);
+
+    // Inject a runtime landmark (e.g., from Halbwachs-Henry narrowing restart).
+    // Returns true if `val` was newly inserted.
+    bool add_landmark(uint32_t rel_id,
+                      uint32_t param_idx,
+                      const Rational& val,
+                      uint32_t max_per_slot = 64);
 };
 
 // =========================================================================
