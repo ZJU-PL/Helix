@@ -6,7 +6,7 @@ import datetime
 project = "Helix"
 copyright = f"{datetime.date.today().year}, the authors of Helix"
 author = "The authors of Helix"
-release = "0.1.0"
+release = "0.1.1"
 
 extensions = [
     "sphinx.ext.autosectionlabel",

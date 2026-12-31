@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(Helix
-    VERSION 0.1.0
+    VERSION 0.1.1
     DESCRIPTION "Modern C++20 SMT solver with Craig interpolation, zero-oracle Resolute proofs, and an independent BV/UFBV engine"
     LANGUAGES C CXX
 )
