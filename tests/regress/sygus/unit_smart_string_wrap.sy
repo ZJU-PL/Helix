@@ -1,0 +1,9 @@
+; @args: --sygus-enum=smart
+(set-logic SLIA)
+(synth-fun wrap ((s String)) String
+  ((S String) (C String))
+  ((S String (s (str.++ S C)))
+   (C String ((Constant String)))))
+(declare-var x String)
+(constraint (= (wrap x) (str.++ x "!")))
+(check-synth)

@@ -1,0 +1,7 @@
+(set-logic QF_LRA)
+(declare-const x Real)
+(assert (>= x 0.0))
+(assert (<= (* (/ 1.0 2.0) x) 3.0))
+(maximize x)
+(check-sat)
+(get-objectives)

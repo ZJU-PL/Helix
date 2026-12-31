@@ -1,0 +1,5 @@
+(declare-const x Real)
+(assert (<= (* x x) 4.0))
+(maximize x)
+(check-sat)
+(get-objectives)

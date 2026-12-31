@@ -1,0 +1,8 @@
+(set-option :chc.engine portfolio)
+(declare-rel P (Int Int))
+(declare-var x Int)
+(declare-var y Int)
+(rule (P 0 0))
+(rule (=> (P x y) (P (+ x 1) (+ y 1))))
+(query (and (P x y) (distinct x y)))
+(query (and (P x y) (= x 3) (= y 3)))

@@ -1,0 +1,11 @@
+; @args: -t 600
+(set-logic UFLIA)
+(set-option :fo-sup-mode "only")
+(declare-fun sum (Int) Int)
+(declare-const k Int)
+(assert (= (sum 0) 0))
+(assert (forall ((n Int)) (=> (>= n 0) (= (sum (+ n 1)) (+ (sum n) 1)))))
+(assert (>= k 0))
+(assert (not (= (sum k) (+ k 1))))
+(set-info :status unknown)
+(check-sat)

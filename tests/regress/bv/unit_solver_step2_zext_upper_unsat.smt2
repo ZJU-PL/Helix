@@ -1,0 +1,5 @@
+(set-logic QF_BV)
+(declare-const b (_ BitVec 8))
+(assert (= ((_ zero_extend 8) b) #x0102))
+(set-info :status unsat)
+(check-sat)

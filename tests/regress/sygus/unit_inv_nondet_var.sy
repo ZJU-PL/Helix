@@ -1,0 +1,10 @@
+(set-logic LIA)
+(synth-inv inv ((x Int) (ok Bool)))
+(declare-var nondet Int)
+(define-fun pre ((x Int) (ok Bool)) Bool
+  (and (>= nondet 0) (= x nondet) (= ok (>= x 0))))
+(define-fun trans ((x Int) (ok Bool) (x! Int) (ok! Bool)) Bool
+  (and (>= nondet 0) (= x! (+ x nondet)) (= ok! (>= x! 0))))
+(define-fun post ((x Int) (ok Bool)) Bool ok)
+(inv-constraint inv pre trans post)
+(check-synth)

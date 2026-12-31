@@ -1,0 +1,5 @@
+@no-error
+@contains sat
+@contains (x 1)
+@contains define-fun f (
+@not-contains @opt_mm_

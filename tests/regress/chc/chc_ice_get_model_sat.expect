@@ -1,0 +1,4 @@
+@contains sat
+@not-contains unsat
+@not-contains unknown
+@contains (define-fun Even

@@ -1,0 +1,6 @@
+@no-error
+@contains sat
+@not-contains unsat
+@contains (x 14)
+@contains (y 12)
+@contains (z 4)

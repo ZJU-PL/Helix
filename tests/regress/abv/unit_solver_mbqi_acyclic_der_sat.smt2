@@ -1,0 +1,7 @@
+(set-logic ABV)
+(declare-const target (Array (_ BitVec 8) (Array (_ BitVec 8) (_ BitVec 8))))
+(assert (forall ((a (Array (_ BitVec 8) (_ BitVec 8))) (b (_ BitVec 8)))
+  (=> (and (= a (select target #x01)) (= b (select a #x02)))
+      (= b (select (select target #x01) #x02)))))
+(set-info :status sat)
+(check-sat)

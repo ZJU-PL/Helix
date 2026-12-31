@@ -1,0 +1,7 @@
+(define-fun k () Real (/ 1.0 2.0))
+(declare-const x Real)
+(assert (>= x 0.0))
+(assert (<= (* k x) 3.0))
+(maximize x)
+(check-sat)
+(get-objectives)

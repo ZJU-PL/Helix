@@ -1,0 +1,5 @@
+(set-logic QF_BV)
+(declare-fun x () (_ BitVec 8))
+(assert (distinct (= (bvand x #b01110000) #x00) (= ((_ extract 6 4) x) #b000)))
+(set-info :status unsat)
+(check-sat)

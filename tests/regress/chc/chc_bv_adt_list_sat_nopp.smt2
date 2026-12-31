@@ -1,0 +1,12 @@
+; @args: chc.preprocess=false
+(set-option :produce-models true)
+(set-logic HORN)
+(declare-datatypes ((BVList 0)) (((Nil) (Cons (hd (_ BitVec 8)) (tl BVList)))))
+(declare-fun P (BVList) Bool)
+(assert (P Nil))
+(assert (forall ((l BVList) (v (_ BitVec 8)))
+  (=> (and (P l) (bvule v #x32)) (P (Cons v l)))))
+(assert (forall ((l BVList))
+  (=> (and (P l) ((_ is Cons) l) (bvugt (hd l) #x32)) false)))
+(check-sat)
+(get-model)

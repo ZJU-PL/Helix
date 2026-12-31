@@ -1,0 +1,7 @@
+(set-logic UFLIA)
+(declare-fun P (Int Int) Bool)
+(assert (forall ((x Int) (y Int)) (P y x)))
+(assert (forall ((a Int) (b Int)) (P b a)))
+(assert (not (P 3 7)))
+(set-info :status unsat)
+(check-sat)

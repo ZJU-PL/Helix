@@ -1,0 +1,8 @@
+(set-option :produce-models true)
+(set-option :model-check-mode true)
+(set-logic LIA)
+(declare-const a Int)
+(assert (> a 0))
+(assert (forall ((x Int)) (=> (> x a) (> x 0))))
+(set-info :status sat)
+(check-sat)

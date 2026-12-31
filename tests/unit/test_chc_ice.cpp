@@ -140,184 +140,30 @@ void test_ice_data_hornsat_and_eval() {
 }
 
 void test_ice_engine_lia_nonlinear_disjunctive_mod_lra_bool_adt() {
-    auto solve_ice = [](const std::string& smt2,
-                        LBool expected,
-                        const std::string& label,
-                        bool preprocess = false,
-                        int64_t timeout_ms = 5000) {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, smt2, ok, err);
-        CHECK_MSG(ok, label + " parse: " + err);
-
-        ChcSolver solver(th);
-        solver.params().engine = "ice";
-        solver.params().preprocess = preprocess;
-        solver.params().verify_solution = true;
-        solver.params().timeout_ms = timeout_ms;
-
-        ChcSolveResult res = solver.solve_problem(prob);
-        CHECK_MSG(res.status == expected,
-                  label + ": expected " + std::string(lbool_to_string(expected)) +
-                  ", got " + std::string(lbool_to_string(res.status)) +
-                  " [" + res.reason_unknown + "]");
-        if (expected == LBool::SAT || expected == LBool::UNSAT) {
-            CHECK_MSG(res.stats.winning_engine == "ice" ||
-                          (preprocess && res.stats.winning_engine == "preprocess"),
-                      label + ": unexpected winning_engine=" + res.stats.winning_engine);
-        }
-        std::string verr;
-        if (expected == LBool::SAT) {
-            CHECK_MSG(ChcVerifier::verify_solution(prob, res.solution, verr),
-                      label + " verify_solution: " + verr);
-        } else if (expected == LBool::UNSAT) {
-            CHECK_MSG(ChcVerifier::verify_counterexample(prob, res.cex, verr),
-                      label + " verify_cex: " + verr);
-        }
-    };
-
-    // 1. Classic McCarthy 91 (non-linear CHC, SAT): requires piecewise/disjunctive invariant!
-    solve_ice(R"(
-        (set-logic HORN)
-        (declare-fun mc91 (Int Int) Bool)
-        (assert (forall ((n Int)) (=> (> n 100) (mc91 n (- n 10)))))
-        (assert (forall ((n Int) (t Int) (r Int))
-            (=> (and (<= n 100) (mc91 (+ n 11) t) (mc91 t r)) (mc91 n r))))
-        (assert (forall ((n Int) (r Int))
-            (=> (and (<= n 101) (mc91 n r) (distinct r 91)) false)))
-    )", LBool::SAT, "ice_mc91_sat");
-
-    // 2. Buggy McCarthy 91 (non-linear CHC, UNSAT, from catalia-main/rsc/unsat/mc_91.smt2)
-    solve_ice(R"(
-        (set-logic HORN)
-        (declare-fun mc91 (Int Int) Bool)
-        (assert (forall ((n Int)) (=> (> n 100) (mc91 n (- n 10)))))
-        (assert (forall ((n Int) (t Int) (r Int))
-            (=> (and (<= n 100) (mc91 (+ n 11) t) (mc91 t r)) (mc91 n t))))
-        (assert (forall ((m Int) (r Int))
-            (=> (and (<= m 101) (mc91 m r) (> r 100)) false)))
-    )", LBool::UNSAT, "ice_mc91_unsat");
-
-    // 3. Disjunctive / two-mode invariant (Bool + Int, SAT): flag => x >= 0, !flag => x <= 0
-    solve_ice(R"(
-        (set-logic HORN)
-        (declare-fun Inv (Bool Int) Bool)
-        (assert (Inv true 1))
-        (assert (Inv false (- 1)))
-        (assert (forall ((f Bool) (x Int))
-            (=> (and (Inv f x) f) (Inv true (+ x 2)))))
-        (assert (forall ((f Bool) (x Int))
-            (=> (and (Inv f x) (not f)) (Inv false (- x 2)))))
-        (assert (forall ((f Bool) (x Int))
-            (=> (and (Inv f x) f (< x 0)) false)))
-        (assert (forall ((f Bool) (x Int))
-            (=> (and (Inv f x) (not f) (> x 0)) false)))
-    )", LBool::SAT, "ice_disjunctive_bool_int_sat");
-
-    // 4. Parity / mod invariant (SAT): even counter never becomes odd
-    solve_ice(R"(
+    // End-to-end ICE engine benchmarks live in tests/regress/chc/chc_ice_*.smt2.
+    // Retain a focused C++ stats check verifying winning_engine == "ice".
+    Theory th;
+    th.set_logic(Logics::all_logic());
+    bool ok = false;
+    std::string err;
+    ChcProblem prob = parse_horn_script(th, R"(
         (set-logic HORN)
         (declare-fun Even (Int) Bool)
         (assert (Even 0))
         (assert (forall ((x Int)) (=> (Even x) (Even (+ x 2)))))
         (assert (forall ((x Int)) (=> (and (Even x) (= (mod x 2) 1)) false)))
-    )", LBool::SAT, "ice_parity_mod_sat");
+    )", ok, err);
+    CHECK_MSG(ok, err);
 
-    // 5. Scaled linear relation (y = 2*x) testing IceSynth level-1 scaled synthesis (SAT)
-    solve_ice(R"(
-        (set-logic HORN)
-        (declare-fun Loop (Int Int) Bool)
-        (assert (Loop 0 0))
-        (assert (forall ((x Int) (y Int))
-            (=> (Loop x y) (Loop (+ x 1) (+ y 2)))))
-        (assert (forall ((x Int) (y Int))
-            (=> (and (Loop x y) (distinct y (* 2 x))) false)))
-    )", LBool::SAT, "ice_scaled_2x_sat");
-
-    // 6. Multi-predicate linear chain (SAT and UNSAT)
-    solve_ice(R"(
-        (set-logic HORN)
-        (declare-fun A (Int Int) Bool)
-        (declare-fun B (Int Int) Bool)
-        (assert (A 0 0))
-        (assert (forall ((x Int) (y Int)) (=> (and (A x y) (< x 10)) (A (+ x 1) (+ y 1)))))
-        (assert (forall ((x Int) (y Int)) (=> (and (A x y) (>= x 10)) (B x y))))
-        (assert (forall ((x Int) (y Int)) (=> (and (B x y) (> y 0)) (B (- x 1) (- y 1)))))
-        (assert (forall ((x Int) (y Int)) (=> (and (B x y) (= y 0) (distinct x 0)) false)))
-    )", LBool::SAT, "ice_two_phase_sat");
-
-    solve_ice(R"(
-        (set-logic HORN)
-        (declare-fun A (Int) Bool)
-        (declare-fun B (Int) Bool)
-        (assert (A 0))
-        (assert (forall ((x Int)) (=> (A x) (B (+ x 1)))))
-        (assert (forall ((x Int)) (=> (B x) (A (+ x 1)))))
-        (assert (forall ((x Int)) (=> (and (B x) (= x 5)) false)))
-    )", LBool::UNSAT, "ice_mutual_rec_unsat");
-
-    // 7. Pure Bool CHC (SAT and UNSAT)
-    solve_ice(R"(
-        (set-logic HORN)
-        (declare-fun S (Bool Bool) Bool)
-        (assert (S true true))
-        (assert (forall ((a Bool) (b Bool)) (=> (S a b) (S (not a) (not b)))))
-        (assert (forall ((a Bool) (b Bool)) (=> (and (S a b) (distinct a b)) false)))
-    )", LBool::SAT, "ice_pure_bool_sat");
-
-    // 8. Real arithmetic (LRA, SAT and UNSAT)
-    solve_ice(R"(
-        (set-logic HORN)
-        (declare-fun R (Real Real) Bool)
-        (assert (R 0.0 0.0))
-        (assert (forall ((x Real) (y Real))
-            (=> (and (R x y) (<= x 10.0)) (R (+ x 0.5) (+ y 1.0)))))
-        (assert (forall ((x Real) (y Real))
-            (=> (and (R x y) (> x y)) false)))
-    )", LBool::SAT, "ice_lra_sat");
-
-    solve_ice(R"(
-        (set-logic HORN)
-        (declare-fun R (Real) Bool)
-        (assert (R 0.0))
-        (assert (forall ((x Real)) (=> (R x) (R (+ x 0.5)))))
-        (assert (forall ((x Real)) (=> (and (R x) (= x 1.5)) false)))
-    )", LBool::UNSAT, "ice_lra_unsat");
-
-    // 9. Algebraic Datatypes (ADT: Option/List testers & selectors, SAT and UNSAT)
-    solve_ice(R"(
-        (set-logic HORN)
-        (declare-datatypes ((IntList 0)) (((nil) (cons (hd Int) (tl IntList)))))
-        (declare-fun PosHead (IntList) Bool)
-        (assert (PosHead nil))
-        (assert (forall ((x Int) (l IntList))
-            (=> (and (PosHead l) (> x 0)) (PosHead (cons x l)))))
-        (assert (forall ((l IntList))
-            (=> (and (PosHead l) ((_ is cons) l) (<= (hd l) 0)) false)))
-    )", LBool::SAT, "ice_adt_list_pos_head_sat");
-
-    solve_ice(R"(
-        (set-logic HORN)
-        (declare-datatypes ((IntList 0)) (((nil) (cons (hd Int) (tl IntList)))))
-        (declare-fun Reach (IntList) Bool)
-        (assert (Reach nil))
-        (assert (forall ((l IntList)) (=> (Reach l) (Reach (cons 1 l)))))
-        (assert (forall ((l IntList))
-            (=> (and (Reach l) ((_ is cons) l) ((_ is cons) (tl l)) (= (hd l) 1)) false)))
-    )", LBool::UNSAT, "ice_adt_list_unsat");
-
-    // 10. BV CHC via explicit engine="ice" (routes through BV-to-Int cleanly!)
-    solve_ice(R"(
-        (set-logic HORN)
-        (declare-fun B ((_ BitVec 8) (_ BitVec 8)) Bool)
-        (assert (B #x00 #x00))
-        (assert (forall ((x (_ BitVec 8)) (y (_ BitVec 8)))
-            (=> (and (B x y) (bvult x #x10)) (B (bvadd x #x01) (bvadd y #x01)))))
-        (assert (forall ((x (_ BitVec 8)) (y (_ BitVec 8)))
-            (=> (and (B x y) (distinct x y)) false)))
-    )", LBool::SAT, "ice_bv_via_int_sat", /*preprocess=*/true);
+    ChcSolver solver(th);
+    solver.params().engine = "ice";
+    solver.params().preprocess = false;
+    solver.params().verify_solution = true;
+    solver.params().timeout_ms = 5000;
+    ChcSolveResult res = solver.solve_problem(prob);
+    CHECK_MSG(res.status == LBool::SAT, "ice parity SAT failed: " + res.reason_unknown);
+    CHECK_MSG(res.stats.winning_engine == "ice",
+              "unexpected winning_engine=" + res.stats.winning_engine);
 
     std::cout << "[PASS] test_ice_engine_lia_nonlinear_disjunctive_mod_lra_bool_adt\n";
     ++g_passed;
@@ -375,51 +221,6 @@ void test_ice_options_inapplicable_portfolio_and_smtlib() {
                       "explicit ice on Array CHC must be strictly inapplicable, got " +
                       st.engine + "=" + st.outcome);
         }
-    }
-
-    // 3. Portfolio ("auto" and "portfolio") with :chc.ice enabled solves mc91 & parity cleanly
-    for (const char* eng : {"auto", "portfolio"}) {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun mc91 (Int Int) Bool)
-            (assert (forall ((n Int)) (=> (> n 100) (mc91 n (- n 10)))))
-            (assert (forall ((n Int) (t Int) (r Int))
-                (=> (and (<= n 100) (mc91 (+ n 11) t) (mc91 t r)) (mc91 n r))))
-            (assert (forall ((n Int) (r Int))
-                (=> (and (<= n 101) (mc91 n r) (distinct r 91)) false)))
-        )", ok, err);
-        CHECK_MSG(ok, err);
-
-        ChcSolver solver(th);
-        solver.params().engine = eng;
-        solver.params().enable_ice = true;
-        solver.params().timeout_ms = 5000;
-        ChcSolveResult res = solver.solve_problem(prob);
-        CHECK_MSG(res.status == LBool::SAT,
-                  std::string("mc91 in ") + eng + " mode failed: " + res.reason_unknown);
-        std::string verr;
-        CHECK_MSG(ChcVerifier::verify_solution(prob, res.solution, verr), verr);
-    }
-
-    // 4. End-to-end SMT-LIB2 `(set-logic HORN)` + `(set-option :chc.engine ice)` + `(get-model)`
-    {
-        std::string out = run_smt2(R"(
-            (set-option :chc.engine ice)
-            (set-option :produce-models true)
-            (set-logic HORN)
-            (declare-fun Even (Int) Bool)
-            (assert (Even 0))
-            (assert (forall ((x Int)) (=> (Even x) (Even (+ x 2)))))
-            (assert (forall ((x Int)) (=> (and (Even x) (= (mod x 2) 1)) false)))
-            (check-sat)
-            (get-model)
-        )");
-        CHECK_MSG(out.find("sat") != std::string::npos, "Expected sat, got: " + out);
-        CHECK_MSG(out.find("define-fun Even") != std::string::npos, "Expected model for Even, got: " + out);
     }
 
     std::cout << "[PASS] test_ice_options_inapplicable_portfolio_and_smtlib\n";

@@ -1,0 +1,10 @@
+; @args: chc.engine=spacer chc.preprocess=false chc.global_guidance=true
+(set-logic HORN)
+(set-info :status unsat)
+(declare-fun bad (Int Int) Bool)
+(assert (bad 0 0))
+(assert (forall ((x Int) (y Int))
+  (=> (and (bad x y) (< x 6)) (bad (+ x 1) (+ y 2)))))
+(assert (forall ((x Int) (y Int))
+  (=> (and (bad x y) (= x 6) (= y 12)) false)))
+(check-sat)

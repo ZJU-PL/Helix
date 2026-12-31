@@ -1,0 +1,4 @@
+@no-error
+@contains unsat
+@contains define-fun P
+@contains sat

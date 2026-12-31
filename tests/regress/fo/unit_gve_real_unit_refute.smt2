@@ -1,0 +1,5 @@
+(set-logic UFLRA)
+(set-option :fo-sup-mode "only")
+(assert (forall ((x Real)) (not (= (+ (* 3.0 x) 1.0) 7.0))))
+(set-info :status unsat)
+(check-sat)

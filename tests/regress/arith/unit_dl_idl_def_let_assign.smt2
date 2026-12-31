@@ -1,0 +1,11 @@
+; @args: -o diff-logic-fast=true
+(set-logic QF_IDL)
+(set-option :produce-models true)
+(set-option :produce-assignments true)
+(set-option :model-check-mode true)
+(declare-const x Int) (declare-const y Int)
+(define-fun diff_le ((a Int) (b Int) (k Int)) Bool (let ((d (- a b))) (<= d k)))
+(assert (! (diff_le x y 3) :named c1))
+(assert (! (diff_le y x (- 2)) :named c2))
+(check-sat)
+(get-assignment)

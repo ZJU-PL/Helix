@@ -1,0 +1,4 @@
+@allow-error
+@contains sat
+@not-contains unsat
+@contains (error "No model available")

@@ -1,0 +1,11 @@
+; @args: chc.engine=quic3 chc.preprocess=false
+(set-logic HORN)
+(set-info :status unsat)
+(declare-fun L ((Array Int Int) Int) Bool)
+(assert (L ((as const (Array Int Int)) 1) 0))
+(assert (forall ((a (Array Int Int)) (i Int))
+  (=> (and (L a i) (< i 5))
+      (L (store a i (ite (= i 2) (- 1) 1)) (+ i 1)))))
+(assert (forall ((a (Array Int Int)) (i Int) (k Int))
+  (=> (and (L a i) (<= 0 k) (< k i) (< (select a k) 0)) false)))
+(check-sat)

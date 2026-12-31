@@ -1,0 +1,8 @@
+(set-logic QF_SLIA)
+(declare-const s String)
+(declare-const x Int)
+(assert (= (str.len s) x))
+(assert (not (= x 0)))
+(maximize x)
+(check-sat)
+(get-objectives)

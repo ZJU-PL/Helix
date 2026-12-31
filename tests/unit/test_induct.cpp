@@ -18,55 +18,9 @@
 #include <vector>
 
 using namespace helix;
-using helix_test::run_smt2;
 using helix_test::trim;
 
 static int g_passed = 0;
-
-static void test_induct_list_append_assoc() {
-    const std::string smt = R"(
-        (set-logic UFDTLIA)
-        (set-option :induct-mode "only")
-        (declare-datatype List ((nil) (cons (head Int) (tail List))))
-        (define-fun-rec app ((xs List) (ys List)) List
-            (match xs ((nil ys) ((cons h t) (cons h (app t ys))))))
-        (declare-const xs List)
-        (declare-const ys List)
-        (declare-const zs List)
-        (assert (not (= (app (app xs ys) zs) (app xs (app ys zs)))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(smt)) == "unsat");
-
-    std::cout << "[PASS] test_induct_list_append_assoc\n";
-    ++g_passed;
-}
-
-static void test_induct_list_rev_acc_generalization() {
-    // Accumulator theorem: REQUIRES generalizing `ys` in IH (`squashSkolems`)!
-    const std::string smt = R"(
-        (set-logic UFDTLIA)
-        (set-option :induct-mode "only")
-        (declare-datatype List ((nil) (cons (head Int) (tail List))))
-        (define-fun-rec app ((xs List) (ys List)) List
-            (match xs ((nil ys) ((cons h t) (cons h (app t ys))))))
-        (define-fun-rec rev ((xs List)) List
-            (match xs ((nil nil) ((cons h t) (app (rev t) (cons h nil))))))
-        (define-fun-rec rev_acc ((xs List) (acc List)) List
-            (match xs ((nil acc) ((cons h t) (rev_acc t (cons h acc))))))
-        ; Assume append associativity as background lemma
-        (assert (forall ((a List) (b List) (c List))
-            (= (app (app a b) c) (app a (app b c)))))
-        (declare-const xs List)
-        (declare-const ys List)
-        (assert (not (= (rev_acc xs ys) (app (rev xs) ys))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(smt)) == "unsat");
-
-    std::cout << "[PASS] test_induct_list_rev_acc_generalization\n";
-    ++g_passed;
-}
 
 static void test_induct_default_off() {
     DefaultLogger log;
@@ -197,9 +151,7 @@ static void test_induct_quickcheck_evaluator() {
 }
 
 static void test_induct_list_tree_lemma_discovery() {
-    // 1. `rev(app(xs, ys)) = app(rev(ys), rev(xs))` (automatic right-id + assoc + anti-homomorphism discovery!)
-
-    // 2. `len(rev(xs)) = len(xs)` + verify QuickCheck actively filtered candidates!
+    // `len(rev(xs)) = len(xs)` + verify QuickCheck actively filtered candidates!
     {
         DefaultLogger log;
         log.set_loglevel(LogProxy::LOGLEVEL_OFF);
@@ -233,10 +185,6 @@ static void test_induct_list_tree_lemma_discovery() {
         CHECK(ind.stats().quickcheck_tested > 0);
         CHECK(ind.stats().quickcheck_rejected > 0);
     }
-
-    // 3. Binary Tree mirror involution + size preservation
-
-    // 4. False List & Tree conjectures MUST NEVER return unsat!
 
     std::cout << "[PASS] test_induct_list_tree_lemma_discovery\n";
     ++g_passed;
@@ -669,12 +617,8 @@ static void test_induct_tstp_proof_skeletons() {
 }
 
 static void test_induct_step2_adt_insort_and_wrapper_adt() {
-    // 1. 2-step ADT structural induction (`plus2(a, s(s(b))) = s(s(plus2(a, b)))`)
-
-    // Soundness check for 2-step ADT: false base case `plus2(a, s(z)) = z` MUST NOT return unsat!
-
-    // 2. ADT-valued measure + element-insertion Stage 2.5 lemma (`len(sort(xs)) = len(xs)` over Nat)
-    //    AND verify multi-lemma TSTP proof skeleton!
+    // ADT-valued measure + element-insertion Stage 2.5 lemma (`len(sort(xs)) = len(xs)` over Nat)
+    // AND verify multi-lemma TSTP proof skeleton!
     const std::string insort_len = R"(
         (set-logic UFDT)
         (declare-datatype Nat ((zero) (succ (pred Nat))))
@@ -698,8 +642,6 @@ static void test_induct_step2_adt_insort_and_wrapper_adt() {
     )";
     run_proof_trace_case(insort_len, "insort_len_sort", "adt_structural", 2);
 
-    // 3. Wrapper-ADT case-split + nested induction (`Integer = P(Nat) | N(Nat)`) + SAT soundness
-
     std::cout << "[PASS] test_induct_step2_adt_insort_and_wrapper_adt\n";
     ++g_passed;
 }
@@ -707,8 +649,6 @@ static void test_induct_step2_adt_insort_and_wrapper_adt() {
 int run_induct_tests() {
     g_passed = 0;
     test_induct_default_off();
-    test_induct_list_append_assoc();
-    test_induct_list_rev_acc_generalization();
     test_induct_quickcheck_evaluator();
     test_induct_list_tree_lemma_discovery();
     test_induct_unsat_core_indices();

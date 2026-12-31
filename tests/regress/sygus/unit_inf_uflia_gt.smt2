@@ -1,0 +1,8 @@
+(set-logic UFLIA)
+(set-option :produce-models true)
+(set-option :sygus-inference "on")
+(declare-fun f (Int) Int)
+(assert (forall ((x Int)) (> (f x) x)))
+(check-sat)
+(get-model)
+(get-value ((> (f 5) 5)))

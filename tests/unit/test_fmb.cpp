@@ -14,8 +14,6 @@
 #include <thread>
 
 using namespace helix;
-using helix_test::run_smt2;
-using helix_test::trim;
 
 static int g_passed = 0;
 
@@ -51,100 +49,8 @@ static void test_fmb_sort_inference_and_monotonicity() {
     ++g_passed;
 }
 
-static void test_fmb_multisorted_and_get_value() {
-    const std::string smt = R"(
-        (set-logic UF)
-        (set-option :fmb-mode "only")
-        (set-option :produce-models true)
-        (set-option :model-check-mode true)
-        (declare-sort A 0)
-        (declare-sort B 0)
-        (declare-fun f (A) B)
-        (declare-fun g (B) A)
-        (declare-const a1 A)
-        (declare-const a2 A)
-        (assert (distinct a1 a2))
-        (assert (forall ((x A)) (= (g (f x)) x)))
-        (check-sat)
-        (get-value ((= (f a1) (f a2))))
-    )";
-    std::string out = trim(run_smt2(smt));
-    CHECK(out.find("sat") != std::string::npos);
-    CHECK(out.find("false") != std::string::npos);
-
-    std::cout << "[PASS] test_fmb_multisorted_and_get_value\n";
-    ++g_passed;
-}
-
-static void test_fmb_ite_and_bool_arg_uf() {
-    // Term-level `ite` + Bool-argument uninterpreted function and predicate with full model checking!
-    const std::string smt = R"(
-        (set-logic UF)
-        (set-option :fmb-mode "only")
-        (set-option :produce-models true)
-        (set-option :model-check-mode true)
-        (declare-sort U 0)
-        (declare-fun sel (Bool U U) U)
-        (declare-fun flag (Bool U) Bool)
-        (declare-const a U)
-        (declare-const b U)
-        (assert (not (= a b)))
-        (assert (forall ((x U) (y U)) (= (sel true x y) x)))
-        (assert (forall ((x U) (y U)) (= (sel false x y) y)))
-        (assert (forall ((x U)) (= (ite (flag true x) a b) (sel (flag true x) a b))))
-        (assert (flag true a))
-        (assert (not (flag false b)))
-        (check-sat)
-        (get-value ((= (sel true a b) a) (flag false b)))
-    )";
-    std::string out = trim(run_smt2(smt));
-    CHECK(out.find("sat") != std::string::npos);
-    CHECK(out.find("true") != std::string::npos);
-    CHECK(out.find("false") != std::string::npos);
-
-    std::cout << "[PASS] test_fmb_ite_and_bool_arg_uf\n";
-    ++g_passed;
-}
-
-static void test_fmb_many_sorted_core_union_and_nonmon_soundness() {
-    // 10 sorts where 6 sorts stay at size 1, while 4 coupled sorts require sizes (2, 3, 2, 2),
-    // PLUS a non-monotonic singleton sort `One` (`∀x,y:One. x = y`) that MUST stay size 1!
-    const std::string smt = R"(
-        (set-logic UF)
-        (set-option :fmb-mode "only")
-        (set-option :produce-models true)
-        (set-option :model-check-mode true)
-        (declare-sort One 0)
-        (declare-sort S1 0) (declare-sort S2 0) (declare-sort S3 0) (declare-sort S4 0)
-        (declare-sort Idle1 0) (declare-sort Idle2 0) (declare-sort Idle3 0)
-        (declare-sort Idle4 0) (declare-sort Idle5 0)
-        (declare-fun f12 (S1) S2)
-        (declare-fun f23 (S2) S3)
-        (declare-fun f34 (S3) S4)
-        (declare-fun g (Idle1 Idle2) Idle3)
-        (declare-fun p (One S2) Bool)
-        (declare-const o One)
-        (declare-const x1 S1) (declare-const x2 S1)
-        (declare-const y1 S2) (declare-const y2 S2) (declare-const y3 S2)
-        (declare-const z1 S3) (declare-const z2 S3)
-        (declare-const w1 S4) (declare-const w2 S4)
-        (assert (forall ((a One) (b One)) (= a b)))
-        (assert (or (not (= x1 x2)) (not (= z1 z2))))
-        (assert (distinct y1 y2 y3))
-        (assert (not (= (f12 x1) (f12 x2))))
-        (assert (not (= (f34 z1) (f34 z2))))
-        (assert (forall ((u S1)) (p o (f12 u))))
-        (assert (forall ((a Idle1) (b Idle2)) (= (g a b) (g a b))))
-        (check-sat)
-    )";
-    CHECK(trim(run_smt2(smt)) == "sat");
-
-    std::cout << "[PASS] test_fmb_many_sorted_core_union_and_nonmon_soundness\n";
-    ++g_passed;
-}
-
-static void test_fmb_claessen_soundness_parallel_let_and_param_sorts() {
-    // 1. Regression: Claessen monotonicity MUST reject `x = y ∨ x != z` AND `x = y ∨ c != x`!
+static void test_fmb_claessen_monotonicity_rejection() {
+    // Regression: Claessen monotonicity MUST reject `x = y ∨ x != z` AND `x = y ∨ c != x`!
     {
         Theory th;
         th.set_logic(Logics::value_of("UF"));
@@ -165,156 +71,12 @@ static void test_fmb_claessen_soundness_parallel_let_and_param_sorts() {
         CHECK(stats.monotonic_sorts == 0);
     }
 
-    // 2. Regression: parallel `let` binding in BOTH verification AND `get-value`!
-    const std::string let_smt = R"(
-        (set-logic UF)
-        (set-option :fmb-mode "only")
-        (set-option :produce-models true)
-        (set-option :model-check-mode true)
-        (declare-sort S 0)
-        (declare-const a S)
-        (declare-const b S)
-        (declare-fun P (S) Bool)
-        (assert (distinct a b))
-        (assert (forall ((z S)) (P z)))
-        (assert (let ((x a)) (let ((x b) (y x)) (= y a))))
-        (check-sat)
-        (get-value ((let ((x a)) (let ((x b) (y x)) (= y a)))))
-    )";
-    std::string let_out = trim(run_smt2(let_smt));
-    CHECK(let_out.find("sat") != std::string::npos);
-    CHECK(let_out.find("true") != std::string::npos);
-    CHECK(let_out.find("false") == std::string::npos);
-
-    // 3. Regression: parameterized uninterpreted sorts `(Set A)` and `(Set B)` get distinct model values!
-    const std::string param_smt = R"(
-        (set-logic UF)
-        (set-option :fmb-mode "only")
-        (set-option :produce-models true)
-        (set-option :model-check-mode true)
-        (declare-sort A 0)
-        (declare-sort B 0)
-        (declare-sort Set 1)
-        (declare-const s1 (Set A))
-        (declare-const s2 (Set B))
-        (declare-fun inA (A (Set A)) Bool)
-        (declare-fun inB (B (Set B)) Bool)
-        (assert (forall ((x A)) (inA x s1)))
-        (assert (forall ((y B)) (not (inB y s2))))
-        (check-sat)
-        (get-model)
-    )";
-    std::string param_out = trim(run_smt2(param_smt));
-    CHECK(param_out.find("sat") != std::string::npos);
-    CHECK(param_out.find("@fmb_Set_s") != std::string::npos);
-
-    // 4. Conflicting predicate extension policies (+1 vs -1) on sibling subsorts of S + injectivity!
-
-    std::cout << "[PASS] test_fmb_claessen_soundness_parallel_let_and_param_sorts\n";
+    std::cout << "[PASS] test_fmb_claessen_monotonicity_rejection\n";
     ++g_passed;
 }
 
-static void test_fmb_surjectivity_const_eq_and_endo_sym() {
-    // 1. Bijection via left/right inverse (`g(f(x)) = x` and `f(g(y)) = y`) with 3 distinct A-constants!
-
-    // 2. Ground constant-equality propagation preserving model consistency on eliminated constant `c2`!
-    const std::string ceq_smt = R"(
-        (set-logic UF)
-        (set-option :fmb-mode "only")
-        (set-option :produce-models true)
-        (set-option :model-check-mode true)
-        (declare-sort S 0)
-        (declare-const c1 S)
-        (declare-const c2 S)
-        (declare-const c3 S)
-        (declare-const c4 S)
-        (declare-fun P (S) Bool)
-        (assert (= c1 c2))
-        (assert (= c2 c3))
-        (assert (distinct c1 c4))
-        (assert (P c3))
-        (assert (not (P c4)))
-        (check-sat)
-        (get-value ((= c1 c2) (= c2 c3)))
-    )";
-    std::string ceq_out = trim(run_smt2(ceq_smt));
-    CHECK(ceq_out.find("sat") != std::string::npos);
-    CHECK(ceq_out.find("false") == std::string::npos);
-
-    // 3. Unary endofunction symmetry-breaking soundness regression:
-    //    `p = 1` constant `c0` is a unique fixed point `f(c0) = c0`, while all other elements form a 2-cycle
-    //    `f(x) != x` and `f(f(x)) = x` (requires `|U| = 3`: `0->0, 1->2, 2->1`)!
-
-    // 4. Multi-sorted monotonic closure problem (non-monotonic base sort U + monotonic closure sort C):
-    //    Verifies Monotonic-First CONTOUR grows C without inflating U into an infinite race!
-
-    std::cout << "[PASS] test_fmb_surjectivity_const_eq_and_endo_sym\n";
-    ++g_passed;
-}
-
-static void test_fmb_enum_dt_testers_match_and_model_check() {
-    // 1. Mixed UF + Enum DT with constructors, `((_ is C) x)` & legacy `is-C` testers,
-    //    exhaustive constructor `match`, wildcard variable-binding `match`, `get-model`, `get-value`,
-    //    and mandatory `--check-models`!
-    const std::string smt = R"(
-        (set-logic UFDT)
-        (set-option :fmb-mode "only")
-        (set-option :produce-models true)
-        (set-option :model-check-mode true)
-        (declare-datatype Color ((Red) (Green) (Blue)))
-        (declare-sort Node 0)
-        (declare-fun color_of (Node) Color)
-        (declare-fun next_color (Color) Color)
-        (declare-fun ok (Color Node) Bool)
-        (declare-const n1 Node)
-        (declare-const n2 Node)
-        (declare-const n3 Node)
-        (assert (distinct (color_of n1) (color_of n2) (color_of n3)))
-        (assert ((_ is Red) (color_of n1)))
-        (assert (is-Green (color_of n2)))
-        (assert (forall ((c Color))
-            (= (next_color c)
-               (match c ((Red Green) (Green Blue) (Blue Red))))))
-        (assert (forall ((x Node))
-            (ok (match (color_of x) ((Red Blue) (y (next_color y)))) x)))
-        (assert (forall ((x Node))
-            (=> ((_ is Blue) (color_of x)) (not (ok Green x)))))
-        (check-sat)
-        (get-model)
-        (get-value ((color_of n3) (next_color Red) ((_ is Blue) (color_of n3))))
-    )";
-    std::string out = trim(run_smt2(smt));
-    CHECK(out.find("sat") != std::string::npos);
-    CHECK(out.find("error") == std::string::npos);
-    CHECK(out.find("Blue") != std::string::npos);
-    CHECK(out.find("Green") != std::string::npos);
-    // Constructors must NOT be emitted as `define-fun`!
-    CHECK(out.find("define-fun Red") == std::string::npos);
-    CHECK(out.find("define-fun Green") == std::string::npos);
-    CHECK(out.find("define-fun Blue") == std::string::npos);
-
-    // 2. Pure Enum DT (no uninterpreted sorts): 3-cycle permutation on Color with `--check-models`!
-    const std::string pure_enum = R"(
-        (set-logic UFDT)
-        (set-option :fmb-mode "only")
-        (set-option :produce-models true)
-        (set-option :model-check-mode true)
-        (declare-datatype Dir ((North) (East) (South) (West)))
-        (declare-fun rot (Dir) Dir)
-        (assert (forall ((d Dir)) (not (= (rot d) d))))
-        (assert (forall ((d Dir)) (not (= (rot (rot d)) d))))
-        (assert (forall ((d Dir)) (= (rot (rot (rot (rot d)))) d)))
-        (assert (= (rot North) East))
-        (check-sat)
-        (get-value ((rot East)))
-    )";
-    std::string pure_out = trim(run_smt2(pure_enum));
-    CHECK(pure_out.find("sat") != std::string::npos);
-    CHECK(pure_out.find("error") == std::string::npos);
-
-    // 3. UNSAT Enum DT soundness: 4 pairwise distinct constants on 3-element enum & `Red = Green`!
-
-    // 4. Non-enum recursive DT MUST be rejected cleanly (`eligible == false`), NEVER returning unsound sat!
+static void test_fmb_eligibility_rejections() {
+    // 1. Non-enum recursive DT MUST be rejected cleanly (`eligible == false`), NEVER returning unsound sat!
     {
         Theory th;
         th.set_logic(Logics::value_of("UFDT"));
@@ -338,67 +100,7 @@ static void test_fmb_enum_dt_testers_match_and_model_check() {
         CHECK(!prob.eligible);
     }
 
-    std::cout << "[PASS] test_fmb_enum_dt_testers_match_and_model_check\n";
-    ++g_passed;
-}
-
-static void test_fmb_small_ufbv_and_ops_model_check() {
-    // 1. Mixed UF + small BitVec (widths 2, 3, 4) with BV numerals, equalities, distinct, and
-    //    standard BV ops (`bvadd`, `bvsub`, `bvnot`, `bvxor`, `bvult`, `bvslt`, `bvsdiv`,
-    //    `concat`, `extract`, `zero_extend`, `sign_extend`, `rotate_left`, `bvuaddo`)!
-    const std::string smt = R"(
-        (set-logic UFBV)
-        (set-option :fmb-mode "only")
-        (set-option :produce-models true)
-        (set-option :model-check-mode true)
-        (declare-sort U 0)
-        (declare-fun tag (U) (_ BitVec 3))
-        (declare-fun untag ((_ BitVec 3)) U)
-        (declare-fun mix ((_ BitVec 2) (_ BitVec 2)) (_ BitVec 4))
-        (declare-const u1 U)
-        (declare-const u2 U)
-        (assert (distinct u1 u2))
-        (assert (= (tag u1) #b010))
-        (assert (= (tag u2) (bvadd (tag u1) (_ bv3 3))))
-        (assert (forall ((x U)) (= (untag (tag x)) x)))
-        (assert (forall ((b (_ BitVec 3)))
-            (=> (bvult b #b100) (not (bvuaddo b #b011)))))
-        (assert (forall ((a (_ BitVec 2)) (b (_ BitVec 2)))
-            (= (mix a b) (bvxor (concat a b) ((_ zero_extend 2) (bvnot a))))))
-        (assert (= ((_ extract 3 2) (mix #b01 #b10)) #b01))
-        (assert (= (bvsdiv (_ bv6 4) (_ bv2 4)) (_ bv3 4)))
-        (assert (= ((_ rotate_left 1) #b101) #b011))
-        (check-sat)
-        (get-model)
-        (get-value ((tag u2) (mix #b01 #b10)))
-    )";
-    std::string out = trim(run_smt2(smt));
-    CHECK(out.find("sat") != std::string::npos);
-    CHECK(out.find("error") == std::string::npos);
-    CHECK(out.find("(_ bv5 3)") != std::string::npos);
-
-    // 2. Pure small UFBV (no uninterpreted sorts): affine UF involution on (_ BitVec 2)!
-    const std::string pure_bv = R"(
-        (set-logic UFBV)
-        (set-option :fmb-mode "only")
-        (set-option :produce-models true)
-        (set-option :model-check-mode true)
-        (declare-fun f ((_ BitVec 2)) (_ BitVec 2))
-        (assert (= (f (_ bv0 2)) (_ bv1 2)))
-        (assert (forall ((x (_ BitVec 2))) (= (f (f x)) x)))
-        (assert (forall ((x (_ BitVec 2))) (not (= (f x) x))))
-        (assert (forall ((x (_ BitVec 2))) (= (f (bvadd x (_ bv2 2))) (bvadd (f x) (_ bv2 2)))))
-        (check-sat)
-        (get-value ((f (_ bv1 2)) (f (_ bv2 2))))
-    )";
-    std::string pure_out = trim(run_smt2(pure_bv));
-    CHECK(pure_out.find("sat") != std::string::npos);
-    CHECK(pure_out.find("error") == std::string::npos);
-    CHECK(pure_out.find("(_ bv0 2)") != std::string::npos);
-
-    // 3. UNSAT small UFBV soundness: impossible range on (_ BitVec 2) MUST return unknown!
-
-    // 4. Width > 4 BitVec MUST be rejected cleanly (`eligible == false`)!
+    // 2. Width > 4 BitVec MUST be rejected cleanly (`eligible == false`)!
     {
         Theory th;
         th.set_logic(Logics::value_of("UFBV"));
@@ -411,7 +113,7 @@ static void test_fmb_small_ufbv_and_ops_model_check() {
         CHECK(!prob.eligible);
     }
 
-    // 5. Unsupported BV-to-Int conversion (`ubv_to_int`) MUST be rejected cleanly (`eligible == false`)!
+    // 3. Unsupported BV-to-Int conversion (`ubv_to_int`) MUST be rejected cleanly (`eligible == false`)!
     {
         Theory th;
         th.set_logic(Logics::value_of("ALL"));
@@ -425,7 +127,7 @@ static void test_fmb_small_ufbv_and_ops_model_check() {
         CHECK(!prob.eligible);
     }
 
-    std::cout << "[PASS] test_fmb_small_ufbv_and_ops_model_check\n";
+    std::cout << "[PASS] test_fmb_eligibility_rejections\n";
     ++g_passed;
 }
 
@@ -463,45 +165,7 @@ static void test_fmb_function_def_elimination_and_soundness() {
         CHECK(stats.eliminated_funs >= 2);
     }
 
-    // 2. End-to-end model reconstruction & `--check-models` with chained eliminated definitions!
-    const std::string elim_smt = R"(
-        (set-logic UF)
-        (set-option :fmb-mode "only")
-        (set-option :produce-models true)
-        (set-option :model-check-mode true)
-        (declare-sort S 0)
-        (declare-fun f (S) S)
-        (declare-fun g (S) S)
-        (declare-fun h (S) S)
-        (declare-fun k (S S) S)
-        (declare-fun p (S S) S)
-        (declare-const a S)
-        (declare-const b S)
-        (declare-const c S)
-        (assert (= c a))
-        (assert (distinct a b))
-        (assert (forall ((x S)) (= (f x) (g (h x)))))
-        (assert (forall ((x S)) (= (g x) (p x c))))
-        (assert (forall ((x S) (y S)) (= (k x y) (p y x))))
-        (assert (not (= (f c) (k a b))))
-        (assert (forall ((x S)) (not (= (h x) x))))
-        (check-sat)
-        (get-model)
-        (get-value ((= c a) (= (f a) (g (h a))) (= (k a b) (p b a))))
-    )";
-    std::string out = trim(run_smt2(elim_smt));
-    CHECK(out.find("sat") != std::string::npos);
-    CHECK(out.find("error") == std::string::npos);
-    CHECK(out.find("false") == std::string::npos);
-
-    // 3. Soundness: extra universal variable in RHS (`∀x,y. f(x) = g(x, y)`) constrains `g` to be
-    //    independent of `y` — MUST NOT be unsoundly dropped as a definition of `f`!
-
-    // 4. Soundness: recursive equation `∀x. f(x) = g(f(x))` with `g(x) != x` is UNSAT — NEVER sat!
-
-    // 5. Binary endofunction symmetry-breaking soundness: non-commutative quasigroup of order 4!
-
-    // 6. Model API (`get_model_func_interps` + `get_model_sort_universes` + `format_model`)
+    // 2. Model API (`get_model_func_interps` + `get_model_sort_universes` + `format_model`)
     //    on mixed Uninterpreted + Enum DT + small BitVec, plus tautological unused BV4 quantifier!
     {
         Theory th;
@@ -768,13 +432,8 @@ static void test_fmb_ground_clause_at_clause_cap_no_crash() {
 int run_fmb_tests() {
     g_passed = 0;
     test_fmb_sort_inference_and_monotonicity();
-    test_fmb_multisorted_and_get_value();
-    test_fmb_ite_and_bool_arg_uf();
-    test_fmb_many_sorted_core_union_and_nonmon_soundness();
-    test_fmb_claessen_soundness_parallel_let_and_param_sorts();
-    test_fmb_surjectivity_const_eq_and_endo_sym();
-    test_fmb_enum_dt_testers_match_and_model_check();
-    test_fmb_small_ufbv_and_ops_model_check();
+    test_fmb_claessen_monotonicity_rejection();
+    test_fmb_eligibility_rejections();
     test_fmb_function_def_elimination_and_soundness();
     test_fmb_timeout_prompt_abort();
     test_fmb_ground_clause_at_clause_cap_no_crash();

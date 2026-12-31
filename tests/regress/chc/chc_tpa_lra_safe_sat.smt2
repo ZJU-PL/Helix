@@ -1,0 +1,10 @@
+; @args: chc.engine=tpa chc.preprocess=false
+(set-logic HORN)
+(set-info :status sat)
+(declare-fun InvR (Real Real) Bool)
+(assert (InvR 0.0 0.0))
+(assert (forall ((x Real) (y Real))
+  (=> (InvR x y) (InvR (+ x 1.5) (+ y 0.5)))))
+(assert (forall ((x Real) (y Real))
+  (=> (and (InvR x y) (< x y)) false)))
+(check-sat)

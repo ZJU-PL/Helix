@@ -1,0 +1,8 @@
+(declare-rel P (Int))
+(declare-var x Int)
+(declare-var unused Int)
+(rule (let ((x 0)) (P x)))
+(rule (=> (and (P x) (< x 10)) (P (+ x 1))))
+(query (and (P x) (< x 0)))
+(get-model)
+(query (and (P x) (= x 5)))

@@ -1,0 +1,7 @@
+(set-logic LIA)
+(synth-fun f ((x Int)) Int
+  ((Start Int))
+  ((Start Int (0 1))))
+(declare-var x Int)
+(constraint (= (f x) (+ x 5)))
+(check-synth)

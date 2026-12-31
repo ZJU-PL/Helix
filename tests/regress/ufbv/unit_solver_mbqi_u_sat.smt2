@@ -1,0 +1,8 @@
+(set-logic UFBV)
+(declare-sort U 0)
+(declare-fun p (U) Bool)
+(declare-const x U)
+(assert (p x))
+(assert (forall ((u U)) (or (not (p u)) (p u))))
+(set-info :status sat)
+(check-sat)

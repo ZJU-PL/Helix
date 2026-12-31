@@ -1,0 +1,5 @@
+@contains sat
+@not-contains unsat
+@contains true
+@not-contains false
+@no-error

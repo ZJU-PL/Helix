@@ -1,0 +1,10 @@
+; @args: -o core-preproc=true
+(set-logic QF_LIA)
+(declare-const b1 Bool) (declare-const b2 Bool) (declare-const t Int)
+(assert (=> (and b1 b2) (= t 5)))
+(assert (=> (and b1 (not b2)) (= t 3)))
+(assert (=> (and (not b1) b2) (= t 2)))
+(assert (=> (and (not b1) (not b2)) (= t 0)))
+(assert (= t 4))
+(set-info :status unsat)
+(check-sat)

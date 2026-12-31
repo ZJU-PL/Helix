@@ -1,0 +1,10 @@
+; @args: chc.engine=ice chc.preprocess=true
+(set-logic HORN)
+(set-info :status sat)
+(declare-fun B ((_ BitVec 8) (_ BitVec 8)) Bool)
+(assert (B #x00 #x00))
+(assert (forall ((x (_ BitVec 8)) (y (_ BitVec 8)))
+  (=> (and (B x y) (bvult x #x10)) (B (bvadd x #x01) (bvadd y #x01)))))
+(assert (forall ((x (_ BitVec 8)) (y (_ BitVec 8)))
+  (=> (and (B x y) (distinct x y)) false)))
+(check-sat)

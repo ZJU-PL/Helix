@@ -1,0 +1,5 @@
+(set-logic FP)
+(set-option :sygus-inst "auto")
+(assert (forall ((x Float16)) (=> (not (fp.isNaN x)) (fp.eq x x))))
+(set-info :status sat)
+(check-sat)

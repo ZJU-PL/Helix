@@ -1,0 +1,5 @@
+(set-logic UFLIA)
+(set-option :sygus-inst "only")
+(declare-fun P (Int) Bool)
+(assert (forall ((x Int)) (P x)))
+(check-sat)

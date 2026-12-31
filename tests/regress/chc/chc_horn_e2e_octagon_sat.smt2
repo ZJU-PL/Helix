@@ -1,0 +1,7 @@
+(set-logic HORN)
+(set-info :status sat)
+(declare-fun P (Int Int) Bool)
+(assert (P 0 0))
+(assert (forall ((x Int) (y Int)) (=> (and (P x y) (< x 50000)) (P (+ x 1) (+ y 1)))))
+(assert (forall ((x Int) (y Int)) (=> (and (P x y) (not (= x y))) false)))
+(check-sat)

@@ -1,0 +1,5 @@
+(set-option :produce-proofs true)
+(set-logic QF_S)
+(declare-const x String)
+(assert (= x "a"))
+(check-sat)

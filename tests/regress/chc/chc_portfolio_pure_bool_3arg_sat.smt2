@@ -1,0 +1,10 @@
+; @args: chc.engine=portfolio
+(set-logic HORN)
+(set-info :status sat)
+(declare-fun S (Bool Bool Bool) Bool)
+(assert (S true false true))
+(assert (forall ((a Bool) (b Bool) (c Bool))
+  (=> (S a b c) (S b a (not (= a b))))))
+(assert (forall ((a Bool) (b Bool) (c Bool))
+  (=> (and (S a b c) (not c)) false)))
+(check-sat)

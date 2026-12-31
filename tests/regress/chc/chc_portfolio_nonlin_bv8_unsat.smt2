@@ -1,0 +1,11 @@
+; @args: chc.engine=portfolio
+(set-logic HORN)
+(set-info :status unsat)
+(declare-fun Reach ((_ BitVec 8)) Bool)
+(assert (Reach #x01))
+(assert (Reach #x02))
+(assert (forall ((x (_ BitVec 8)) (y (_ BitVec 8)))
+  (=> (and (Reach x) (Reach y)) (Reach (bvadd x y)))))
+(assert (forall ((x (_ BitVec 8)))
+  (=> (and (Reach x) (= x #x05)) false)))
+(check-sat)

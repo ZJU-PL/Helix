@@ -1,0 +1,8 @@
+@contains sat
+@not-contains unsat
+@contains Blue
+@contains Green
+@not-contains define-fun Red
+@not-contains define-fun Green
+@not-contains define-fun Blue
+@no-error

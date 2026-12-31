@@ -1,0 +1,18 @@
+sat
+(objectives
+ (gb 3)
+ ((+ i0 (* 2 i1)) (- 17))
+ ((+ r0 (to_real i2)) (+ (- 2) (* (- 1) epsilon)))
+)
+sat
+(objectives
+ (gb 3)
+ ((+ i0 (* 2 i1)) (- 17))
+ ((+ r0 (to_real i2)) (+ (- 2) (* (- 1) epsilon)))
+)
+sat
+(objectives
+ (gb 3)
+ ((+ i0 (* 2 i1)) (- 17))
+ ((+ r0 (to_real i2)) (+ (- 2) (* (- 1) epsilon)))
+)

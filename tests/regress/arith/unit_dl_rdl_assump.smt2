@@ -1,0 +1,11 @@
+; @args: -o diff-logic-fast=true
+(set-logic QF_RDL)
+(set-option :produce-unsat-assumptions true)
+(set-option :core.minimize true)
+(set-option :model-check-mode true)
+(declare-const a Real) (declare-const b Real) (declare-const c Real)
+(assert (< (- a b) 0.5))
+(assert (<= (- b c) 0.5))
+(check-sat-assuming ((>= (- a c) 1.0) (> c 0.0)))
+(get-unsat-assumptions)
+(check-sat-assuming ((> (- a c) 0.75) (< (- a c) 0.9)))

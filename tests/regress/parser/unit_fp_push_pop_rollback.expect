@@ -1,0 +1,5 @@
+@allow-error
+@contains sat
+@not-contains unsat
+@contains Unknown function symbol: Q
+@contains Unknown function symbol: y

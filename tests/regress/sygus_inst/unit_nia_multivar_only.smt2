@@ -1,0 +1,5 @@
+(set-logic NIA)
+(set-option :sygus-inst "only")
+(assert (forall ((x Int) (y Int)) (not (and (= (+ x y) 5) (= (* x y) 6)))))
+(set-info :status unsat)
+(check-sat)

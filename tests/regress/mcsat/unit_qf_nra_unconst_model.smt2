@@ -1,0 +1,7 @@
+(set-logic QF_NRA)
+(set-option :produce-models true)
+(set-option :model-check-mode true)
+(declare-const x Real)
+(declare-const b Bool)
+(check-sat)
+(get-model)

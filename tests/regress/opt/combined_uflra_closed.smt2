@@ -1,0 +1,8 @@
+(declare-fun f (Real) Real)
+(declare-const x Real)
+(assert (>= x 0.0))
+(assert (<= x 3.0))
+(assert (= (f x) 1.0))
+(maximize x)
+(check-sat)
+(get-objectives)

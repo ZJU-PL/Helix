@@ -1,0 +1,10 @@
+; @args: -t 400
+(set-logic UFLIA)
+(set-option :fo-sup-mode "only")
+(declare-const a Int)
+(declare-fun P (Int) Bool)
+(assert (forall ((x Int)) (P x)))
+(assert (< 3 5))
+(assert (= (+ a 1) (+ 1 a)))
+(set-info :status unknown)
+(check-sat)

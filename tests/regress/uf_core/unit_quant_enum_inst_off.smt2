@@ -1,0 +1,13 @@
+; @args: -o quant-enum-inst=false
+(set-logic UFLIA)
+(declare-const a Int)
+(declare-const b Int)
+(declare-const c Int)
+(declare-fun g (Int) Int)
+(assert (= a 2))
+(assert (= b 3))
+(assert (= c (g (g (g (g a))))))
+(assert (forall ((x Int) (y Int))
+    (or (< x 0) (< y 0) (not (= (+ x y) 5)))))
+(set-info :status unsat)
+(check-sat)

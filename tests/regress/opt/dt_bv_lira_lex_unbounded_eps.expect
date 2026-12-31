@@ -1,0 +1,7 @@
+sat
+(objectives
+ (x oo)
+ (z 4)
+ ((ite q (+ z 3) z) 7)
+ (r (+ (/ 5 2) (* (- 1) epsilon)))
+)

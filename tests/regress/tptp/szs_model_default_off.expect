@@ -1,0 +1,3 @@
+@contains % SZS status Satisfiable
+@not-contains FiniteModel
+@no-error

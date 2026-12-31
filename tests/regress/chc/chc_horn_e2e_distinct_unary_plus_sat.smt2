@@ -1,0 +1,6 @@
+(set-logic HORN)
+(set-info :status sat)
+(declare-fun P (Int) Bool)
+(assert (P (+ 0)))
+(assert (forall ((x Int)) (=> (and (P x) (= x 1)) (distinct (P x) true))))
+(check-sat)

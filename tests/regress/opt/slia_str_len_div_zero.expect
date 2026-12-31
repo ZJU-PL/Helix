@@ -1,0 +1,4 @@
+sat
+((n 2)
+ ((str.len s) 2)
+ ((div n y) 7))

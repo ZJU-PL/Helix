@@ -1,0 +1,11 @@
+; @args: chc.engine=spacer chc.preprocess=false chc.global_guidance=true
+(set-logic HORN)
+(set-info :status sat)
+(declare-fun rinv (Real Real) Bool)
+(assert (forall ((x Real) (y Real)) (=> (and (= x 0.0) (= y 500.5)) (rinv x y))))
+(assert (forall ((x Real) (y Real) (nx Real) (ny Real))
+  (=> (and (rinv x y) (= nx (+ x 0.5)) (= ny (ite (>= x 500.0) (+ y 0.5) y)))
+      (rinv nx ny))))
+(assert (forall ((x Real) (y Real))
+  (=> (and (rinv x y) (= x 1000.5) (or (< y x) (> y (+ x 0.5)))) false)))
+(check-sat)

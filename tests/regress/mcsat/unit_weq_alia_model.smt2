@@ -1,0 +1,12 @@
+; @args: -o mcsat=on
+(set-logic QF_ALIA)
+(set-option :produce-models true)
+(set-option :model-check-mode true)
+(declare-const a (Array Int Int))
+(declare-const b (Array Int Int))
+(declare-const i Int) (declare-const v Int)
+(assert (not (= a (store a i v))))
+(assert (not (= a b)))
+(assert (= (select (store a i v) i) 42))
+(check-sat)
+(get-model)

@@ -1,0 +1,8 @@
+(set-logic UFLIA)
+(set-option :produce-models true)
+(set-option :sygus-inference "on")
+(declare-fun g (Int Int) Int)
+(assert (forall ((x Int) (y Int)) (and (>= (g x y) x) (>= (g x y) y))))
+(check-sat)
+(get-model)
+(get-value ((>= (g 3 9) 9)))

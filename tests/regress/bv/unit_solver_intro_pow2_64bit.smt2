@@ -1,0 +1,8 @@
+(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(assert (= (bvand x (bvsub x (_ bv1 64))) (_ bv0 64)))
+(assert (bvugt x (_ bv0 64)))
+(assert (bvult x (_ bv32 64)))
+(assert (distinct x (_ bv1 64) (_ bv2 64) (_ bv4 64) (_ bv8 64) (_ bv16 64)))
+(set-info :status unsat)
+(check-sat)

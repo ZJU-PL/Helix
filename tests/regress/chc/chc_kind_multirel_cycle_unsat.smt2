@@ -1,0 +1,10 @@
+; @args: chc.engine=kind chc.preprocess=false
+(set-logic HORN)
+(set-info :status unsat)
+(declare-fun P2 (Int) Bool)
+(declare-fun Q2 (Int) Bool)
+(assert (P2 0))
+(assert (forall ((x Int)) (=> (P2 x) (Q2 (+ x 1)))))
+(assert (forall ((x Int)) (=> (Q2 x) (P2 (+ x 1)))))
+(assert (forall ((x Int)) (=> (and (Q2 x) (= x 5)) false)))
+(check-sat)

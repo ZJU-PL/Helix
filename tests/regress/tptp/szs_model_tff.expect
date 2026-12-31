@@ -1,0 +1,8 @@
+@contains % SZS status Satisfiable
+@contains % SZS output start FiniteModel for
+@contains % SZS output end FiniteModel for
+@contains tff(
+@contains fi_domain
+@contains fi_functors
+@contains fi_predicates
+@no-error

@@ -1,0 +1,7 @@
+(set-logic LIA)
+(declare-const a Int)
+(declare-const b Int)
+(assert (= b (+ a 10)))
+(assert (forall ((x Int)) (or (< x a) (> x b) (not (= x (+ a 5))))))
+(set-info :status unsat)
+(check-sat)

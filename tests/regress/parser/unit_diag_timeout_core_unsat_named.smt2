@@ -1,0 +1,7 @@
+(set-logic QF_LIA)
+(declare-const x Int)
+(declare-const y Int)
+(assert (! (> x 0) :named a1))
+(assert (! (< y 0) :named a2))
+(assert (! false :named a3))
+(get-timeout-core)

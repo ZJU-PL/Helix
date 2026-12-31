@@ -1,12 +1,20 @@
-// Lightweight SMT-LIB 2 and SyGuS-IF regression runner for Helix.
+// Lightweight SMT-LIB 2, SyGuS-IF, TPTP, WCNF, OPB, and LP regression runner for Helix.
 //
 // Usage:
-//   helix_run_regress <helix-binary> <test.(smt2|sy|sl)> [<extra-opt>...]
+//   helix_run_regress <helix-binary> <test-file> [<extra-opt>...]
+//
+// Optional header directives in leading comment lines (`;`, `%`, `c `, `* `, `\`):
+//   @args: <arg1> <arg2> ...  : extra CLI arguments passed to helix.
+//   @expect-exit: <N>         : expected exit code (default 0).
+//   @allow-stderr             : allow non-empty stderr output.
 //
 // Expected output resolution:
 //   1. If a sibling <stem>.expect file exists:
 //      - If no line starts with '@', stdout must match it verbatim
 //        (ignoring \r and leading/trailing whitespace).
+//      - Predicate mode (every line starts with `@contains `, `@not-contains `,
+//        `@no-error`, `@allow-error`, or `@nonempty-output`):
+//        checks every substring/error predicate against full stdout.
 //      - Sentinel directives for synthesis / abduction / find-synth outputs:
 //        `@synth-sat [N]`      : stdout starts with '(', ends with ')', contains >= N `(define-fun `
 //                                (default N=1), and contains no `(error`.
@@ -15,14 +23,15 @@
 //        `@nonempty-output`    : non-empty stdout without `(error` or `fail`.
 //        `@nonempty-lines N`   : >= N non-empty non-`fail` lines without `(error`.
 //        Multi-line `.expect` files may combine `@abduct-sat`, `@nonempty-output`, `@any-nonerror`,
-//        and literal lines matched line-by-line.
+//        `@contains <sub...>`, and literal lines matched line-by-line.
 //   2. Otherwise:
 //      - For `.sy`/`.sl` files, defaults to `@synth-sat` (solutions are independently verified
 //        when `--check-synth-sol` is passed).
 //      - For `.smt2` files, expected check-sat results are read in order from
 //        `(set-info :status sat|unsat|unknown)` directives.
 //
-// In all modes the solver must exit with status 0 and emit nothing on stderr.
+// In all modes (unless overridden by `@expect-exit` / `@allow-stderr`), the solver must
+// exit with status 0 and emit nothing on stderr.
 
 #include <cctype>
 #include <cerrno>
@@ -278,12 +287,108 @@ size_t count_substring(std::string_view haystack, std::string_view needle) {
     return count;
 }
 
+struct HeaderDirectives {
+    std::vector<std::string> extra_args;
+    int expected_exit = 0;
+    bool allow_stderr = false;
+};
+
+std::vector<std::string> split_cli_args(std::string_view s) {
+    std::vector<std::string> out;
+    size_t i = 0;
+    while (i < s.size()) {
+        while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+        if (i >= s.size()) break;
+        std::string tok;
+        if (s[i] == '"' || s[i] == '\'') {
+            char q = s[i++];
+            while (i < s.size() && s[i] != q) {
+                if (s[i] == '\\' && i + 1 < s.size()) ++i;
+                tok.push_back(s[i++]);
+            }
+            if (i < s.size()) ++i;
+        } else {
+            while (i < s.size() && !std::isspace(static_cast<unsigned char>(s[i]))) {
+                tok.push_back(s[i++]);
+            }
+        }
+        if (!tok.empty()) out.push_back(std::move(tok));
+    }
+    return out;
+}
+
+HeaderDirectives parse_header_directives(std::string_view text) {
+    HeaderDirectives hd;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t nl = text.find('\n', pos);
+        std::string_view raw = (nl == std::string_view::npos) ? text.substr(pos) : text.substr(pos, nl - pos);
+        std::string line = strip(raw);
+        if (!line.empty()) {
+            std::string_view body;
+            if (line.starts_with(";")) body = std::string_view(line).substr(1);
+            else if (line.starts_with("%")) body = std::string_view(line).substr(1);
+            else if (line.starts_with("\\")) body = std::string_view(line).substr(1);
+            else if (line.starts_with("c ") || line == "c") body = std::string_view(line).substr(1);
+            else if (line.starts_with("* ") || line == "*") body = std::string_view(line).substr(1);
+            else break; // Stop at first non-comment line.
+            std::string b = strip(body);
+            if (b.starts_with("@args:")) {
+                auto args = split_cli_args(std::string_view(b).substr(6));
+                hd.extra_args.insert(hd.extra_args.end(), args.begin(), args.end());
+            } else if (b.starts_with("@expect-exit:")) {
+                hd.expected_exit = std::stoi(strip(std::string_view(b).substr(13)));
+            } else if (b == "@allow-stderr") {
+                hd.allow_stderr = true;
+            }
+        }
+        if (nl == std::string_view::npos) break;
+        pos = nl + 1;
+    }
+    return hd;
+}
+
+bool is_predicate_directive(const std::string& d) {
+    return d.starts_with("@contains ") || d.starts_with("@not-contains ") ||
+           d == "@no-error" || d == "@allow-error" || d == "@nonempty-output";
+}
+
 bool check_sentinel_expect(const std::vector<std::string>& exp_lines,
                            const std::string& actual_out,
                            std::string& out_reason) {
-    if (actual_out.find("(error") != std::string::npos) {
+    bool allow_error = false;
+    bool all_predicate = !exp_lines.empty();
+    for (const auto& d : exp_lines) {
+        if (d == "@allow-error") allow_error = true;
+        if (!is_predicate_directive(d)) all_predicate = false;
+    }
+    if (!allow_error && actual_out.find("(error") != std::string::npos) {
         out_reason = "output contains solver error";
         return false;
+    }
+    if (all_predicate) {
+        for (const auto& d : exp_lines) {
+            if (d == "@no-error" || d == "@allow-error") continue;
+            if (d == "@nonempty-output") {
+                if (actual_out.empty()) {
+                    out_reason = "expected non-empty output";
+                    return false;
+                }
+            } else if (d.starts_with("@contains ")) {
+                std::string needle = d.substr(10);
+                if (actual_out.find(needle) == std::string::npos) {
+                    out_reason = "expected stdout to contain '" + needle + "'";
+                    return false;
+                }
+            } else if (d.starts_with("@not-contains ")) {
+                std::string needle = d.substr(14);
+                if (actual_out.find(needle) != std::string::npos) {
+                    out_reason = "expected stdout NOT to contain '" + needle + "'";
+                    return false;
+                }
+            }
+        }
+        return true;
     }
     if (exp_lines.size() == 1) {
         const std::string& d = exp_lines[0];
@@ -372,6 +477,13 @@ bool check_sentinel_expect(const std::vector<std::string>& exp_lines,
                 out_reason = "line " + std::to_string(i + 1) + ": expected non-empty output";
                 return false;
             }
+        } else if (e.starts_with("@contains ")) {
+            std::string needle = e.substr(10);
+            if (a.find(needle) == std::string::npos) {
+                out_reason = "line " + std::to_string(i + 1) + ": expected line containing '" +
+                             needle + "', got: " + a;
+                return false;
+            }
         } else if (a != e) {
             out_reason = "line " + std::to_string(i + 1) + ": expected '" + e + "', got '" + a + "'";
             return false;
@@ -392,10 +504,18 @@ int main(int argc, char** argv) {
     const std::filesystem::path test_file = argv[2];
     const std::string ext = test_file.extension().string();
     const bool is_sygus_ext = (ext == ".sy" || ext == ".sl");
+    const bool is_tptp_ext = (ext == ".p" || ext == ".tptp");
+    const bool is_wcnf_ext = (ext == ".wcnf");
+    const bool is_opb_ext = (ext == ".opb");
+    const bool is_lp_ext = (ext == ".lp");
+    const bool is_dimacs_ext = (ext == ".cnf" || ext == ".dimacs");
     std::filesystem::path expect_file = test_file;
     expect_file.replace_extension(".expect");
 
     try {
+        const std::string test_text = read_file(test_file);
+        const HeaderDirectives hdr = parse_header_directives(test_text);
+
         std::string expected;
         std::vector<std::string> sentinel_lines;
         bool use_sentinel = false;
@@ -416,7 +536,7 @@ int main(int argc, char** argv) {
             use_sentinel = true;
             sentinel_lines.push_back("@synth-sat");
         } else {
-            auto statuses = extract_expected_statuses(read_file(test_file));
+            auto statuses = extract_expected_statuses(test_text);
             if (statuses.empty()) {
                 std::cerr << "FAIL " << test_file.string()
                           << ": missing .expect file and no (set-info :status ...) found\n";
@@ -430,11 +550,26 @@ int main(int argc, char** argv) {
             }
         }
 
-        std::vector<std::string> cmd = {
-            binary.string(), "-no-success", is_sygus_ext ? "-sygus" : "-smt2", "-t", "10000"
-        };
+        std::string fmt_flag = "-smt2";
+        if (is_sygus_ext) fmt_flag = "-sygus";
+        else if (is_tptp_ext) fmt_flag = "-tptp";
+        else if (is_wcnf_ext) fmt_flag = "-wcnf";
+        else if (is_opb_ext) fmt_flag = "-opb";
+        else if (is_lp_ext) fmt_flag = "-lp";
+        else if (is_dimacs_ext) fmt_flag = "-dimacs";
+
+        std::vector<std::string> cmd = {binary.string()};
+        if (fmt_flag == "-smt2" || fmt_flag == "-sygus") {
+            cmd.push_back("-no-success");
+        }
+        cmd.push_back(fmt_flag);
+        cmd.push_back("-t");
+        cmd.push_back("10000");
         for (int i = 3; i < argc; ++i) {
             cmd.emplace_back(argv[i]);
+        }
+        for (const auto& a : hdr.extra_args) {
+            cmd.push_back(a);
         }
         cmd.push_back(test_file.string());
 
@@ -451,9 +586,10 @@ int main(int argc, char** argv) {
             }
             return 1;
         }
-        if (proc.exit_code != 0) {
+        if (proc.exit_code != hdr.expected_exit) {
             std::cerr << "FAIL " << test_file.string()
-                      << ": exit code " << proc.exit_code << "\n";
+                      << ": exit code " << proc.exit_code
+                      << " (expected " << hdr.expected_exit << ")\n";
             if (!actual_err.empty()) {
                 std::cerr << "stderr:\n" << actual_err << "\n";
             }
@@ -462,7 +598,7 @@ int main(int argc, char** argv) {
             }
             return 1;
         }
-        if (!actual_err.empty()) {
+        if (!hdr.allow_stderr && !actual_err.empty()) {
             std::cerr << "FAIL " << test_file.string()
                       << ": unexpected stderr:\n" << actual_err << "\n";
             return 1;

@@ -1,0 +1,6 @@
+@no-error
+@contains sat
+@not-contains unsat
+@contains (root-obj (+ (* x x) (- 2.0)) 2)
+@contains define-fun bv
+@contains define-fun u

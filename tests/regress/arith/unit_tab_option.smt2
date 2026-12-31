@@ -1,0 +1,6 @@
+(set-logic QF_LIA)
+(get-option :theory-aware-branching)
+(set-option :theory-aware-branching true)
+(get-option :theory-aware-branching)
+(set-option :theory-aware-branching false)
+(get-option :theory-aware-branching)

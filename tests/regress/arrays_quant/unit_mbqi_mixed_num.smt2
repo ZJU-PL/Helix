@@ -1,0 +1,7 @@
+(set-logic UFLIRA)
+(declare-fun f (Int) Int)
+(assert (is_int 1446.6803))
+(assert (forall ((x Int)) (> (f x) 0)))
+(assert (= (f 1) 2))
+(set-info :status unsat)
+(check-sat)

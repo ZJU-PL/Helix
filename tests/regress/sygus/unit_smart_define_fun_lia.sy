@@ -1,0 +1,9 @@
+; @args: --sygus-enum=smart
+(set-logic LIA)
+(define-fun inc ((y Int)) Int (+ y 1))
+(synth-fun f ((x Int)) Int
+  ((I Int))
+  ((I Int (x (inc I)))))
+(declare-var a Int)
+(constraint (= (f a) (inc a)))
+(check-synth)

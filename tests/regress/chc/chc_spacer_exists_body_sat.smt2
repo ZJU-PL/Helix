@@ -1,0 +1,11 @@
+; @args: chc.engine=spacer
+(set-logic HORN)
+(set-info :status sat)
+(declare-fun P (Int) Bool)
+(assert (P 0))
+(assert (forall ((x Int) (y Int))
+  (=> (and (P x) (exists ((k Int)) (and (>= k 0) (= y (+ x (* 2 k))))))
+      (P y))))
+(assert (forall ((x Int))
+  (=> (and (P x) (< x 0)) false)))
+(check-sat)

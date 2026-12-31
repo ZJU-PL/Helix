@@ -1,0 +1,8 @@
+(set-option :chc.engine bit-ic3)
+(set-logic HORN)
+(set-info :status sat)
+(declare-fun P ((_ BitVec 8)) Bool)
+(assert (P #x00))
+(assert (forall ((x (_ BitVec 8))) (=> (P x) (P (bvadd x #x02)))))
+(assert (forall ((x (_ BitVec 8))) (=> (and (P x) (= (bvand x #x01) #x01)) false)))
+(check-sat)

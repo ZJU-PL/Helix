@@ -1,0 +1,13 @@
+sat
+(objectives
+(y oo)
+(x 5)
+)
+@contains (define-fun x () Real
+@any-nonerror
+@contains (define-fun y () Real
+@any-nonerror
+(define-fun z () Real
+1.0)
+(define-fun b () Bool
+true))

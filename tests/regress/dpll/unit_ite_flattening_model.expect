@@ -1,0 +1,6 @@
+@no-error
+@contains sat
+@not-contains unsat
+@contains (a true)
+@contains (b false)
+@contains (x 20)

@@ -1,0 +1,8 @@
+(set-logic QF_BV)
+(declare-const x5451 (_ BitVec 32))
+(declare-const x5446 (_ BitVec 64))
+(declare-const z (_ BitVec 64))
+(define-const m64 (_ BitVec 64) (bvmul x5446 (bvand #x00000000ffffffff (concat (ite (= #b1 ((_ extract 31 31) x5451)) #xffffffff #x00000000) x5451))))
+(assert (not (= (bvadd z (bvand #x00000000ffffffff m64)) (bvadd z (concat #x00000000 (bvmul x5451 ((_ extract 31 0) x5446)))))))
+(set-info :status unsat)
+(check-sat)

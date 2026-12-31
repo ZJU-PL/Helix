@@ -1,0 +1,8 @@
+(declare-const x Real)
+(declare-const y Real)
+(assert (>= x 0.0))
+(assert (<= (+ x y) 10.0))
+(maximize x)
+(maximize y)
+(check-sat)
+(get-objectives)

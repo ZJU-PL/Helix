@@ -1,0 +1,9 @@
+@no-error
+@contains sat
+@not-contains unsat
+@contains (define-fun a 
+@contains (define-fun b 
+@contains (define-fun x 
+@contains (define-fun y 
+@contains (define-fun arr 
+@contains (define-fun f 

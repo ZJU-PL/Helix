@@ -1,0 +1,7 @@
+(set-logic BV)
+(set-option :sygus-inst "only")
+(set-option :sygus-inst-scope "both")
+(declare-const a (_ BitVec 8))
+(assert (forall ((x (_ BitVec 8))) (not (= (bvadd a x) (_ bv0 8)))))
+(set-info :status unsat)
+(check-sat)

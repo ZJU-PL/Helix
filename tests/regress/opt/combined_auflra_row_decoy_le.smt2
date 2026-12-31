@@ -1,0 +1,8 @@
+(declare-const a (Array Int Real))
+(declare-const x Real)
+(assert (>= x 0.0))
+(assert (<= x 10.0))
+(assert (<= (select (store a 0 x) 0) 3.5))
+(maximize x)
+(check-sat)
+(get-objectives)

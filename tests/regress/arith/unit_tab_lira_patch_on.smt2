@@ -1,0 +1,12 @@
+; @args: -o theory-aware-branching=true
+(set-logic QF_LIRA)
+(set-option :produce-models true)
+(set-option :model-check-mode true)
+(declare-const n Int) (declare-const m Int)
+(declare-const r Real)
+(assert (< 0.25 r)) (assert (< r 3.75))
+(assert (= (+ (* 2.0 (to_real n)) r) 5.5))
+(assert (<= 0 n)) (assert (<= n 5))
+(assert (<= m (+ n 1))) (assert (>= m (- n 1)))
+(assert (distinct n 1))
+(set-info :status sat) (check-sat)

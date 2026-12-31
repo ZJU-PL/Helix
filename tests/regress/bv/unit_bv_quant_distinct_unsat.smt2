@@ -1,0 +1,5 @@
+(set-logic BV)
+(declare-fun c () (_ BitVec 8))
+(assert (forall ((x (_ BitVec 8))) (distinct x c)))
+(set-info :status unsat)
+(check-sat)

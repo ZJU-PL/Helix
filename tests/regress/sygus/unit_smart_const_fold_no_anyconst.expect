@@ -1,0 +1,3 @@
+@contains (define-fun f ((x Int)) Int (+ 1 1))
+@not-contains infeasible
+@no-error

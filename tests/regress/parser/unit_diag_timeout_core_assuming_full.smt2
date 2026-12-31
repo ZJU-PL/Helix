@@ -1,0 +1,6 @@
+(set-option :print-cores-full true)
+(set-logic QF_UF)
+(declare-const A Bool)
+(declare-const B Bool)
+(assert A)
+(get-timeout-core-assuming (B (not A)))

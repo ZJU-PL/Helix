@@ -1,0 +1,13 @@
+sat
+(objectives
+ (v2 (- 13))
+)
+sat
+(objectives
+ (v2 (- 13))
+ (g1 4)
+)
+sat
+(objectives
+ (v2 (- 13))
+)

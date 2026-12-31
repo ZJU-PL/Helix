@@ -1,0 +1,8 @@
+sat
+(objectives
+ (x oo)
+ (y oo)
+ (b 6)
+ (g 4)
+ (r (+ 3 (* (- 1) epsilon)))
+)

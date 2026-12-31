@@ -1,0 +1,9 @@
+; @args: --sygus-enum=smart
+(set-logic ALIA)
+(synth-fun f ((a (Array Int Int)) (i Int)) Int
+  ((I Int))
+  ((I Int (i 0 1 (select a I) (+ I I)))))
+(declare-var arr (Array Int Int))
+(declare-var idx Int)
+(constraint (= (f arr idx) (+ (select arr idx) 1)))
+(check-synth)

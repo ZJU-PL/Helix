@@ -1,0 +1,10 @@
+; @args: chc.engine=spacer chc.bv_encoding=native
+(set-logic HORN)
+(set-info :status sat)
+(declare-fun BvInv ((_ BitVec 8) (_ BitVec 8)) Bool)
+(assert (BvInv #x00 #x00))
+(assert (forall ((x (_ BitVec 8)) (y (_ BitVec 8)))
+  (=> (BvInv x y) (BvInv (bvadd x #x01) (bvadd y #x01)))))
+(assert (forall ((x (_ BitVec 8)) (y (_ BitVec 8)))
+  (=> (and (BvInv x y) (distinct x y)) false)))
+(check-sat)

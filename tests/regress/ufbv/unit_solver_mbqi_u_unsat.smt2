@@ -1,0 +1,8 @@
+(set-logic UFBV)
+(declare-sort U 0)
+(declare-fun f (U) (_ BitVec 4))
+(declare-const u0 U)
+(assert (= (f u0) #x1))
+(assert (forall ((u U)) (distinct (f u) #x1)))
+(set-info :status unsat)
+(check-sat)

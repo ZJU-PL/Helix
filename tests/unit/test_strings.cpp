@@ -48,47 +48,6 @@ std::string trim(std::string s) {
     return s.substr(i);
 }
 
-// Strict runner: catches BOTH LOGLEVEL_FATAL and LOGLEVEL_ERROR (including model check failures!).
-std::string run_smt(const std::string& script, bool model_check = true) {
-    struct CaptureErrLog : LogProxy {
-        std::string errs;
-        void log(int level, const std::string& msg) override {
-            if (level <= LogProxy::LOGLEVEL_ERROR) errs += msg + "\n";
-        }
-    } log;
-    OptionMap opts(log);
-    if (model_check) {
-        opts.set(":produce-models", true);
-        opts.set(":model-check-mode", true);
-    }
-    HelixSolver solver(opts);
-    std::ostringstream out;
-    SMTLIB2Parser parser(solver, opts, out);
-    int rc = parser.parse_string(script);
-    chk_s(rc == 0 && log.errs.empty() && out.str().find("(error") == std::string::npos,
-          "run_smt error (rc=" + std::to_string(rc) + "): " + log.errs + " | out=" + out.str());
-    return out.str();
-}
-
-bool smt_rejects(const std::string& script) {
-    struct CaptureErrLog : LogProxy {
-        std::string errs;
-        void log(int level, const std::string& msg) override {
-            if (level <= LogProxy::LOGLEVEL_ERROR) errs += msg + "\n";
-        }
-    } log;
-    OptionMap opts(log);
-    HelixSolver solver(opts);
-    std::ostringstream out;
-    SMTLIB2Parser parser(solver, opts, out);
-    try {
-        int rc = parser.parse_string(script);
-        return rc != 0 || !log.errs.empty() || out.str().find("(error") != std::string::npos;
-    } catch (const std::exception&) {
-        return true;
-    }
-}
-
 // Simulate the SMT-LIB lexer unquoting a quoted string literal ("..." with "" -> ").
 std::string unquote_smtlib(std::string_view quoted) {
     chk_s(quoted.size() >= 2 && quoted.front() == '"' && quoted.back() == '"',
@@ -345,55 +304,7 @@ void test_phase0_smtlib_parsing_printing_and_logics() {
               std::string("logic should be supported: ") + lg);
     }
 
-    // 3. Parse all SMT-LIB 2.6 String & RegLan operators + indexed re.^/re.loop + legacy aliases (no check-sat yet)
-    {
-        std::string parse_script =
-            "(set-logic QF_SLIA)\n"
-            "(declare-const x String)\n"
-            "(declare-const y String)\n"
-            "(declare-const z String)\n"
-            "(declare-const n Int)\n"
-            "(declare-const r RegLan)\n"
-            "(assert (= x (str.++ \"abc\" \"\\u0041\\u{1f600}\\u{2ffff}\" y z)))\n"
-            "(assert (= (+ (str.len x) 1) n))\n"
-            "(assert (str.< x y z))\n"
-            "(assert (str.<= x y z))\n"
-            "(assert (= (str.at x 0) \"a\"))\n"
-            "(assert (= (str.substr x 0 n) y))\n"
-            "(assert (str.prefixof \"a\" x))\n"
-            "(assert (str.suffixof \"b\" x))\n"
-            "(assert (str.contains x y))\n"
-            "(assert (= (str.indexof x y 0) 0))\n"
-            "(assert (= (str.replace x \"a\" \"b\") y))\n"
-            "(assert (= (str.replace_all x \"a\" \"b\") y))\n"
-            "(assert (= (str.replace_re x (str.to_re \"a\") \"b\") y))\n"
-            "(assert (= (str.replace_re_all x (str.to_re \"a\") \"b\") y))\n"
-            "(assert (str.is_digit \"5\"))\n"
-            "(assert (= (str.to_code \"A\") 65))\n"
-            "(assert (= (str.from_code 65) \"A\"))\n"
-            "(assert (= (str.to_int \"42\") 42))\n"
-            "(assert (= (str.from_int 42) \"42\"))\n"
-            "(assert (str.in_re x (re.union re.none re.all re.allchar (str.to_re \"hi\"))))\n"
-            "(assert (str.in_re x (re.inter (re.++ (re.* (re.range \"a\" \"z\")) (re.+ (re.opt (re.comp (str.to_re \"0\")))))\n"
-            "                               (re.diff ((_ re.^ 3) re.allchar) ((_ re.loop 1 4) (re.range \"a\" \"f\"))))))\n"
-            "(assert (= r (re.++ (str.to.re \"legacy\") re.nostr)))\n"
-            "(assert (str.in.re x r))\n"
-            "(assert (= (str.to.int x) n))\n"
-            "(assert (= (int.to.str n) y))\n";
-        std::string out = run_smt(parse_script, false);
-        chk_s(trim(out).empty(), "QF_SLIA full SMT-LIB 2.6 parse should succeed cleanly, got: " + out);
-    }
-
-    // 4. Echo must NOT decode \u0041 (lexer stays raw; only String term literals decode)
-    {
-        std::string out = run_smt(
-            "(set-logic QF_S)\n"
-            "(echo \"\\u0041\")\n",
-            false);
-        chk_s(trim(out) == "\"\\u0041\"", "echo must preserve raw \\u0041, got: " + out);
-    }
-
-    // 5. Term literal decoding + print_term roundtrip via Theory
+    // 3. Term literal decoding + print_term roundtrip via Theory
     {
         Theory th(Logics::value_of("QF_S"));
         chk(th.string_sort()->is_string_sort(), "string_sort()");
@@ -408,38 +319,6 @@ void test_phase0_smtlib_parsing_printing_and_logics() {
         UString reparsed = decode_smtlib_string(unquote_smtlib(printed));
         UString expected(std::vector<uint32_t>{0x0, '"', '\\', 0x1F600, 0x2FFFF});
         chk_s(reparsed == expected, "print_term roundtrip failed: printed=" + printed);
-    }
-
-    // 6. Strict logic checks: QF_S allows String/RegLan/str.len/Int numerals, rejects arithmetic ops;
-    //    QF_LIA rejects String/RegLan.
-    {
-        // QF_S valid with str.len and integer literals
-        std::string ok_qfs = run_smt(
-            "(set-logic QF_S)\n"
-            "(declare-const x String)\n"
-            "(assert (= (str.at x 0) \"a\"))\n"
-            "(assert (= (str.len x) 3))\n",
-            false);
-        chk(trim(ok_qfs).empty(), "QF_S allows str.at/str.len with Int numerals");
-
-        // QF_S rejects arithmetic '+'
-        chk(smt_rejects(
-                "(set-logic QF_S)\n"
-                "(declare-const x String)\n"
-                "(assert (= (+ (str.len x) 1) 2))\n"),
-            "QF_S rejects arithmetic '+'");
-
-        // QF_LIA rejects String sort
-        chk(smt_rejects(
-                "(set-logic QF_LIA)\n"
-                "(declare-const x String)\n"),
-            "QF_LIA rejects String sort");
-
-        // QF_LIA rejects RegLan sort
-        chk(smt_rejects(
-                "(set-logic QF_LIA)\n"
-                "(declare-const r RegLan)\n"),
-            "QF_LIA rejects RegLan sort");
     }
 
     std::cout << "[PASS] test_phase0_smtlib_parsing_printing_and_logics\n";
@@ -922,107 +801,27 @@ void test_phase1_reductions() {
 }
 
 // =========================================================================
-// Phase 2: Core CDCL(T) Word Equations, Cycles, QF_SLIA Lengths,
-//          Disequalities, Cardinality, Push/Pop, Assumptions, Proof Guard,
-//          Parikh Refuter & --check-models
-// =========================================================================
-void test_phase2_core_word_eqs_and_slia() {
-    // 1. Basic word equations & prefix/suffix unification (QF_S + --check-models)
-    {
-    }
-    {
-        // Multi-variable Nielsen splitting
-    }
-    {
-        // a ++ b = c ++ d with len(a) = len(c) and a != c -> UNSAT
-    }
-
-    // 2. S-Cycle detection
-    {
-    }
-
-    // 3. QF_SLIA lengths, non-negativity, empty equivalence, cardinality
-
-    // 4. Disequalities & distinct length-1 strings (verified by --check-models)
-
-    // 5. Incremental push/pop and check-sat-assuming
-
-    // 6. Proof & interpolant mode guard (must reject cleanly without crash)
-    {
-        chk(smt_rejects(
-                "(set-option :produce-proofs true)\n"
-                "(set-logic QF_S)\n"
-                "(declare-const x String)\n"
-                "(assert (= x \"a\"))\n"
-                "(check-sat)\n"),
-            "produce-proofs with QF_S must be rejected cleanly");
-        chk(smt_rejects(
-                "(set-option :produce-interpolants true)\n"
-                "(set-logic QF_SLIA)\n"
-                "(declare-const x String)\n"
-                "(assert (= (str.len x) 1))\n"
-                "(check-sat)\n"),
-            "produce-interpolants with QF_SLIA must be rejected cleanly");
-    }
-
-    // 7. Parikh Refuter (unsat letter-count/parity contradictions + sound SAT non-refutation)
-
-    // 8. Empty assertion QF_S produces valid model
-    {
-        std::string res = run_smt(
-            "(set-logic QF_S)\n"
-            "(declare-const x String)\n"
-            "(check-sat)\n"
-            "(get-model)\n");
-        chk_s(res.find("sat\n") == 0 && res.find("define-fun x") != std::string::npos,
-              "empty assertion QF_S get-model, got: " + res);
-    }
-
-    std::cout << "[PASS] test_phase2_core_word_eqs_and_slia\n";
-}
-
-// =========================================================================
-// Phase 3: Extended Functions (ExtfSolver) & Ostrich PeriodicRewriter
+// Phase 3: Ostrich PeriodicRewriter unit checks
 // =========================================================================
 void test_phase3_extf_and_periodic() {
-    // 1. PeriodicRewriter::compute_primitive_root unit checks
-    {
-        chk(PeriodicRewriter::compute_primitive_root(UString{}) == UString{}, "root of empty");
-        chk(PeriodicRewriter::compute_primitive_root(UString::from_ascii("aaaa")) == UString::from_ascii("a"),
-            "root of aaaa == a");
-        chk(PeriodicRewriter::compute_primitive_root(UString::from_ascii("ababab")) == UString::from_ascii("ab"),
-            "root of ababab == ab");
-        chk(PeriodicRewriter::compute_primitive_root(UString::from_ascii("aba")) == UString::from_ascii("aba"),
-            "root of aba == aba");
-        chk(PeriodicRewriter::compute_primitive_root(UString::from_ascii("abcabc")) == UString::from_ascii("abc"),
-            "root of abcabc == abc");
-    }
-
-    // 2. Ostrich PeriodicRewriter end-to-end tests
-    {
-        // Fine-Wilf root conflict: x in (ab)* /\ x in (ba)* /\ x != "" -> UNSAT
-    }
-
-    // 3. str.contains / str.prefixof / str.suffixof
-
-    // 4. str.at / str.substr / str.indexof / str.replace / str.replace_all
-    {
-    }
-    {
-    }
-
-    // 5. str.< / str.<= / str.is_digit / str.to_code / str.from_code / str.to_int / str.from_int
-    {
-    }
+    chk(PeriodicRewriter::compute_primitive_root(UString{}) == UString{}, "root of empty");
+    chk(PeriodicRewriter::compute_primitive_root(UString::from_ascii("aaaa")) == UString::from_ascii("a"),
+        "root of aaaa == a");
+    chk(PeriodicRewriter::compute_primitive_root(UString::from_ascii("ababab")) == UString::from_ascii("ab"),
+        "root of ababab == ab");
+    chk(PeriodicRewriter::compute_primitive_root(UString::from_ascii("aba")) == UString::from_ascii("aba"),
+        "root of aba == aba");
+    chk(PeriodicRewriter::compute_primitive_root(UString::from_ascii("abcabc")) == UString::from_ascii("abc"),
+        "root of abcabc == abc");
 
     std::cout << "[PASS] test_phase3_extf_and_periodic\n";
 }
 
 // =========================================================================
-// Phase 4: Z3 SymbolicDerive, Ostrich RegexLengthAbs, cvc5 RegExpSolver
+// Phase 4: Z3 SymbolicDerive unit tests
 // =========================================================================
 void test_phase4_regex_symbolic_derive_and_len_abs() {
-    // 1. Direct SymbolicDerive unit tests (Z3 2026 symbolic derivatives)
+    // Direct SymbolicDerive unit tests (Z3 2026 symbolic derivatives)
     {
         SymbolicDerive sd;
         ReId r_az = sd.mk_range('a', 'z');
@@ -1068,289 +867,110 @@ void test_phase4_regex_symbolic_derive_and_len_abs() {
         chk(acc.is_full(), "transitions cover full [0, 0x2FFFF]");
     }
 
-    // 2. End-to-end SMT-LIB regex ops (re.inter, re.comp, re.diff, re.range, Unicode, re.^, re.loop)
-    {
-    }
-    {
-    }
-
-    // 3. Ostrich RegexLengthAbs (periodicity, min_len, max_len, narrow interval)
-
     std::cout << "[PASS] test_phase4_regex_symbolic_derive_and_len_abs\n";
 }
 
 // =========================================================================
-// Phase 5: Combined Logics (QF_UFSLIA, QF_AUFSLIA) & Feature Flag Sanity
+// Phase 5: C++ PortfolioDriver & KMP UTF-8 helper unit tests
 // =========================================================================
 void test_phase5_combined_logics_and_models() {
-    // 1. QF_UFSLIA (UF + Strings + Regex + LIA + --check-models)
-
-    // 2. QF_AUFSLIA (Arrays over String keys/values + UF + LIA + --check-models)
-
-    // 3. Regressions: compound NF negated regex (Norn/ChunkSplit), RegLan equality, feature-flag toggles
+    // C++ PortfolioDriver — dry-run, SAT+(get-model), UNSAT+(get-unsat-core),
+    // parallel max_jobs=2, and incremental push/pop auto-detection
     {
-        // Compound NF negated regex inclusion -> UNSAT (Norn/ChunkSplit regression)
-    }
-    {
-        // Ground RegLan equalities & disequalities with --check-models
-    }
-    {
-        // Feature-flag toggles (:strings-periodic, :strings-len-abs, :strings-parikh off)
-    }
+        auto run_port = [](const std::string& smt, PortfolioConfig pcfg, int64_t timeout_ms = 5000) {
+            NullLogger nlog;
+            OptionMap opts(nlog, true);
+            opts.set_from_string(smtlib::PRINT_SUCCESS, "false");
+            opts.set_from_string(smtlib::TIMEOUT, std::to_string(timeout_ms));
+            HelixSolver slv(opts);
+            slv.set_option(smtlib::PRINT_SUCCESS, opts.get(smtlib::PRINT_SUCCESS));
+            slv.set_option(smtlib::TIMEOUT, opts.get(smtlib::TIMEOUT));
+            opts.started();
+            std::ostringstream oss;
+            PortfolioDriver drv(slv, opts, oss, pcfg);
+            int rc = drv.run_script(smt, "<test>");
+            chk_s(rc == 0, "#64j PortfolioDriver non-zero rc");
+            return oss.str();
+        };
 
-    // 4. Regressions from cvc5 string regression suite (#51)
-    {
-        // #51.1: Comp(kReEps) inside re.comp(re.++ (re.* re.allchar) (re.range "a" "z"))
-
-        // #51.2: indexof with unconditional substr in condition (issue11890-eec-model)
-
-        // #51.3: RegLan equivalence congruence in UF and Datatypes
-
-        // #51.4: Huge unmaterializable string length (> 10^6) under --check-models
-
-        // #51.5: SMT-LIB 2.6 (_ char #xH) hex-indexed character literals
-
-        // #61: Incremental push/pop pending_len_intro_ & distinct model regressions (smtfuzz s101970, s102978)
-        std::string r6a = run_smt(
-            "(set-logic QF_S)\n"
-            "(declare-fun v0 () Bool)(declare-fun v1 () Bool)(declare-fun v5 () Bool)\n"
-            "(declare-fun str2 () String)(declare-fun str3 () String)(declare-fun str7 () String)\n"
-            "(declare-fun str8 () String)(declare-fun str13 () String)(declare-fun str16 () String)(declare-fun str17 () String)\n"
-            "(assert (distinct str7 str2 str13 str17 str8))\n"
-            "(assert (or (=> v1 (str.prefixof str3 str16)) v5 v0 v0 v0))\n"
-            "(push 1)(check-sat)(pop 1)\n"
-            "(check-sat)(check-sat)\n"
-            "(push 1)(pop 1)\n"
-            "(check-sat)\n");
-        chk_s(r6a == "sat\nsat\nsat\nsat\n", "#61a incremental push/pop distinct s101970, got: " + r6a);
-
-        // #62a: Soundness regression for emit_guarded_concl preserving all AND conjuncts on conflict
-        //       (previously dropped trailing conjuncts permanently after lemma_seen_ recorded them).
-
-        // #62b: Deeply nested (- (- ... (str.len x) 1) ... 1) affine cancellation soundness (> 32 deep)
+        // 1. Dry-run prints 6 two-round geometric stages for QF_SLIA
         {
-            std::string expr = "(str.len x)";
-            for (int k = 0; k < 40; ++k) expr = "(- " + expr + " 1)";
-            std::string r62b = run_smt(
+            PortfolioConfig cfg;
+            cfg.dry_run = true;
+            std::string dr = run_port("(set-logic QF_SLIA)\n(declare-fun x () String)\n(check-sat)\n", cfg);
+            chk_s(dr.find("strings-default-fast") != std::string::npos &&
+                  dr.find("strings-fmf-fast") != std::string::npos &&
+                  dr.find("strings-sat-bmc-fast") != std::string::npos &&
+                  dr.find("strings-fmf-deep") != std::string::npos &&
+                  dr.find("strings-sat-bmc-deep") != std::string::npos &&
+                  dr.find("strings-default-deep") != std::string::npos &&
+                  dr.find("cap_ms=15000") != std::string::npos,
+                  "#64j portfolio dry-run QF_SLIA 6-stage two-round schedule, got: " + dr);
+        }
+
+        // 2. SAT + trailing (get-model) forwarded cleanly from winning worker
+        {
+            PortfolioConfig cfg;
+            cfg.max_jobs = 1;
+            std::string out = run_port(
+                "(set-option :produce-models true)\n"
                 "(set-logic QF_SLIA)\n"
                 "(declare-fun x () String)\n"
-                "(assert (= " + expr + " 0))\n"
-                "(assert (= (str.len x) 40))\n"
-                "(check-sat)\n");
-            chk_s(trim(r62b) == "sat", "#62b deep nested minus SAT, got: " + r62b);
+                "(assert (= (str.++ x \"ab\") (str.++ \"ab\" x)))\n"
+                "(assert (= (str.len x) 4))\n"
+                "(check-sat)\n"
+                "(get-model)\n", cfg);
+            chk_s(out.find("sat\n") == 0 && out.find("define-fun x") != std::string::npos &&
+                  out.find("\"abab\"") != std::string::npos,
+                  "#64j portfolio SAT + get-model, got: " + out);
         }
 
-        // #62c: Large bounded regex loop (ReDoS attack template) with --check-models structural match
-
-        // #62d: Subsequence-intersection non-emptiness & re.all/re.allchar commutation
-
-        // #62e: Commuted (+) canonicalization & indexof/substr split collapse
-
-        // #63a: Wave 5A — Star(C) \cap .+ == C+, (C+)^{lo,hi} == C^{lo,lo} ++ C*, ReDoS loop 5000
-
-        // #63b: Wave 5B — str.at/substr/prefixof/contains rewrites & CharClass* -> to_code propagation
-
-        // #63c: Wave 5B — str.contains(const, str.at(x, i)) -> regex + nested substr collapse
-
-        // #63d: Wave 5B — str.to_int(x) > 0 <=> [0-9]* [1-9] [0-9]* + ite comparison push
-
-        // #63e: Wave 5B — str.replace_re_all(x, re.allchar, "") -> ""
-
-        // #63f: Wave 5B — leftmost str.replace collapse after str.indexof (Python .lower())
-
-        // #63g: Wave 5B — staged replace_all base-case polarity & singular-concat safe witness leaf
-
-        // #63h: Wave 5C — Parikh character-histogram refutation on balanced-var prefix (Kepler)
-
-        // #63i: Wave 5C — multi-component Star(CharClass) NF decomposition & linear-time large concat
+        // 3. UNSAT + trailing (get-unsat-core) forwarded cleanly from winning worker (max_jobs=2)
         {
-            std::string smt = "(set-logic QF_S)\n(declare-fun a () String)\n(assert (= a \"FFFFFFFFFF\"))\n(assert (str.contains (str.++ ";
-            for (int k = 0; k < 400; ++k) smt += "a ";
-            smt += "\"1\" a) (str.++ ";
-            for (int k = 0; k < 50; ++k) smt += "a ";
-            smt += "\"1\")))\n(check-sat)\n";
-            std::string r63i = run_smt(smt);
-            chk_s(trim(r63i) == "sat", "#63i Wave 5C large ground concat SAT, got: " + r63i);
+            PortfolioConfig cfg;
+            cfg.max_jobs = 2;
+            std::string out = run_port(
+                "(set-option :produce-unsat-cores true)\n"
+                "(set-logic QF_S)\n"
+                "(declare-fun x () String)\n"
+                "(assert (! (= x \"abc\") :named a1))\n"
+                "(assert (! (= x \"def\") :named a2))\n"
+                "(check-sat)\n"
+                "(get-unsat-core)\n", cfg);
+            chk_s(out.find("unsat\n") == 0 && out.find("a1") != std::string::npos &&
+                  out.find("a2") != std::string::npos,
+                  "#64j portfolio parallel UNSAT + get-unsat-core, got: " + out);
         }
 
-        // #64a: MorphismSolver — 1-char replace_all pre-image SAT (RNA-style 4-step chain)
-
-        // #64b: MorphismSolver — 1-char replace_all pre-image UNSAT (impossible contains)
-
-        // #64c: MorphismSolver — equal-length chain & str.at char-map projection (transducer-plus)
-
-        // #64d: MorphismSolver — PCP homomorphism equality SAT & M-gram UNSAT
+        // 4. Incremental push/pop auto-detected (runs single-process without forking)
         {
-            // Classic SAT PCP instance: 2->(1, 111), 3->(10111, 10), 4->(10, 0) => witness "3224"
-
-            // Infinite-state PCP(3,4) UNSAT instance (from pcp-3-4-hard) refuted by M-gram abstraction:
-            // 2->(1111, 111), 3->(0000, 110), 4->(00, 0000)
+            PortfolioConfig cfg;
+            cfg.max_jobs = 1;
+            std::string out = run_port(
+                "(set-logic QF_S)\n"
+                "(declare-fun x () String)\n"
+                "(push 1)\n"
+                "(assert (= x \"a\"))\n"
+                "(check-sat)\n"
+                "(pop 1)\n"
+                "(assert (and (= x \"a\") (= x \"b\")))\n"
+                "(check-sat)\n", cfg);
+            chk_s(trim(out) == "sat\nunsat", "#64j portfolio incremental auto-detect, got: " + out);
         }
+    }
 
-        // #64e: :strings-fmf Finite Model Finding SAT & UNSAT completeness
-
-        // #64f: CharClass* eager substring inheritance + C*++D++C* multi-component decomposition
-
-        // #64g: BoundedSatWeqSolver — quadratic Kepler word equation SAT
-
-        // #64h: BoundedSatWeqSolver — periodic single & joint pumping on large lower bounds
-
-        // #64i: Incremental push/pop safety across MorphismSolver, :strings-fmf, and :strings-sat-bmc
-
-        // #64j: C++ PortfolioDriver — dry-run, SAT+(get-model), UNSAT+(get-unsat-core),
-        //       parallel max_jobs=2, and incremental push/pop auto-detection
-        {
-            auto run_port = [](const std::string& smt, PortfolioConfig pcfg, int64_t timeout_ms = 5000) {
-                NullLogger nlog;
-                OptionMap opts(nlog, true);
-                opts.set_from_string(smtlib::PRINT_SUCCESS, "false");
-                opts.set_from_string(smtlib::TIMEOUT, std::to_string(timeout_ms));
-                HelixSolver slv(opts);
-                slv.set_option(smtlib::PRINT_SUCCESS, opts.get(smtlib::PRINT_SUCCESS));
-                slv.set_option(smtlib::TIMEOUT, opts.get(smtlib::TIMEOUT));
-                opts.started();
-                std::ostringstream oss;
-                PortfolioDriver drv(slv, opts, oss, pcfg);
-                int rc = drv.run_script(smt, "<test>");
-                chk_s(rc == 0, "#64j PortfolioDriver non-zero rc");
-                return oss.str();
-            };
-
-            // 1. Dry-run prints 6 two-round geometric stages for QF_SLIA
-            {
-                PortfolioConfig cfg;
-                cfg.dry_run = true;
-                std::string dr = run_port("(set-logic QF_SLIA)\n(declare-fun x () String)\n(check-sat)\n", cfg);
-                chk_s(dr.find("strings-default-fast") != std::string::npos &&
-                      dr.find("strings-fmf-fast") != std::string::npos &&
-                      dr.find("strings-sat-bmc-fast") != std::string::npos &&
-                      dr.find("strings-fmf-deep") != std::string::npos &&
-                      dr.find("strings-sat-bmc-deep") != std::string::npos &&
-                      dr.find("strings-default-deep") != std::string::npos &&
-                      dr.find("cap_ms=15000") != std::string::npos,
-                      "#64j portfolio dry-run QF_SLIA 6-stage two-round schedule, got: " + dr);
-            }
-
-            // 2. SAT + trailing (get-model) forwarded cleanly from winning worker
-            {
-                PortfolioConfig cfg;
-                cfg.max_jobs = 1;
-                std::string out = run_port(
-                    "(set-option :produce-models true)\n"
-                    "(set-logic QF_SLIA)\n"
-                    "(declare-fun x () String)\n"
-                    "(assert (= (str.++ x \"ab\") (str.++ \"ab\" x)))\n"
-                    "(assert (= (str.len x) 4))\n"
-                    "(check-sat)\n"
-                    "(get-model)\n", cfg);
-                chk_s(out.find("sat\n") == 0 && out.find("define-fun x") != std::string::npos &&
-                      out.find("\"abab\"") != std::string::npos,
-                      "#64j portfolio SAT + get-model, got: " + out);
-            }
-
-            // 3. UNSAT + trailing (get-unsat-core) forwarded cleanly from winning worker (max_jobs=2)
-            {
-                PortfolioConfig cfg;
-                cfg.max_jobs = 2;
-                std::string out = run_port(
-                    "(set-option :produce-unsat-cores true)\n"
-                    "(set-logic QF_S)\n"
-                    "(declare-fun x () String)\n"
-                    "(assert (! (= x \"abc\") :named a1))\n"
-                    "(assert (! (= x \"def\") :named a2))\n"
-                    "(check-sat)\n"
-                    "(get-unsat-core)\n", cfg);
-                chk_s(out.find("unsat\n") == 0 && out.find("a1") != std::string::npos &&
-                      out.find("a2") != std::string::npos,
-                      "#64j portfolio parallel UNSAT + get-unsat-core, got: " + out);
-            }
-
-            // 4. Incremental push/pop auto-detected (runs single-process without forking)
-            {
-                PortfolioConfig cfg;
-                cfg.max_jobs = 1;
-                std::string out = run_port(
-                    "(set-logic QF_S)\n"
-                    "(declare-fun x () String)\n"
-                    "(push 1)\n"
-                    "(assert (= x \"a\"))\n"
-                    "(check-sat)\n"
-                    "(pop 1)\n"
-                    "(assert (and (= x \"a\") (= x \"b\")))\n"
-                    "(check-sat)\n", cfg);
-                chk_s(trim(out) == "sat\nunsat", "#64j portfolio incremental auto-detect, got: " + out);
-            }
-        }
-
-        // #64k: RegExpSolver finite-language disjunction inside concat (webapp/str-rep pattern)
-
-        // #64l: RegExpSolver mandatory literal prefix/suffix extraction inside concat
-
-        // #64m: substr(s, i, 1) -> str.at(s, i) + eager str.to_int & str.substr LIA length bounds
-
-        // #64n: 0-ary Bool equality Clausifier non-CC-pollution & UF congruence soundness
-
-        // #64o: Multi-alias concat class & backtrackable 2WL asserting lemma soundness
-
-        // #64p: Unary-projection word-equation solver (exponential doubling chain, woorpje-style)
-
-        // #64q: KMP byte-level UTF-8 search, zero-alloc utf8_codepoint_len, and signed linear substr folding
-        {
-            using namespace helix::strings;
-            std::string hay(5000, 'a');
-            hay.push_back('b');
-            std::string pat(2500, 'a');
-            pat.push_back('b');
-            chk_s(find_utf8_kmp(hay, pat, 0) == 2500, "#64q find_utf8_kmp repetitive match");
-            chk_s(find_utf8_kmp(hay, pat, 2501) == std::string_view::npos, "#64q find_utf8_kmp miss");
-            // Multi-byte UTF-8: "中" (3 bytes), "😀" (4 bytes), "é" (2 bytes)
-            std::string u8 = "a\xC3\xA9\xE4\xB8\xAD\xF0\x9F\x98\x80z";
-            chk_s(StringState::utf8_codepoint_len(u8) == 5, "#64q utf8_codepoint_len multibyte");
-            chk_s(find_utf8_kmp(u8, "\xE4\xB8\xAD", 0) == 3, "#64q find_utf8_kmp multibyte");
-        }
-
-        // #64r: RegExpSolver character-avoidance tautology split & R_pos ∩ R_neg == ∅ subsumption (SAT + UNSAT)
-        {
-            // Forced-character fallback: every char in ".sock" IS present somewhere, yet ".sock" is avoided!
-        }
-
-        // #64s: Early level-0 ground extf chain folding (indexof + substr + replace)
-
-        // #64t: CoreSolver forward & reverse constant-loop conflict and rotation reduction (A ++ X ++ c = B ++ X)
-        {
-            // Reverse loop UNSAT: "ab" ++ x ++ ";/" = y ++ "cd" ++ x (no rotation of ";/" ends with "d")
-
-            // Reverse loop SAT with non-trivial rotation: "a" ++ x ++ ";/" = y ++ "/;" ++ x (x = "/;/")
-
-            // Forward loop UNSAT: ";/" ++ x ++ "ab" = x ++ "cd" ++ y
-        }
-
-        // #64u: Incremental check-sat-assuming soundness & re_ps_mid Skolem key isolation
-        {
-            // Exact minimal reproducer from QF_SLIA abduction incremental check-sat-assuming bug:
-            // previously returned spurious `unsat` on final `(check-sat-assuming (a13))` due to
-            // `re_ps_mid` Skolem key collision between `s in (.* "ba")` and `s in (.* "a")`.
-
-            // Non-incremental re_ps_mid Skolem collision checks (same mid_re, different prefix/suffix):
-            // 1) Two suffixes ("ba" vs "a") sharing `[a-z]*`
-
-            // 2) Prefix ("a" ++ [a-z]*) + Suffix ([a-z]* ++ "a") sharing `[a-z]*`:
-            //    `s = "aba"` satisfies both (must NOT force `s = "a"*`!).
-
-            // 3) Two prefixes ("a" vs "ab") sharing `[a-z]*`
-        }
-
-        // #64v: Incremental check-sat-assuming & push/pop soundness across extf/regex polarity flips
-        {
-            // Symbolic regex polarity flip: positive in query 1 must NOT mask negative in query 2!
-
-            // Mixed prefixof / suffixof / contains / concat / len incremental check-sat-assuming + push/pop
-
-            // Incremental check-sat-assuming with indexof / substr / replace + get-unsat-assumptions
-
-            // ExtfSolver branch_guards push/pop isolation: guarded recursive subterm created inside
-            // push 1 (where guard was false) must NOT stay dead after pop 1 + push 1!
-        }
+    // KMP byte-level UTF-8 search & zero-alloc utf8_codepoint_len
+    {
+        using namespace helix::strings;
+        std::string hay(5000, 'a');
+        hay.push_back('b');
+        std::string pat(2500, 'a');
+        pat.push_back('b');
+        chk_s(find_utf8_kmp(hay, pat, 0) == 2500, "#64q find_utf8_kmp repetitive match");
+        chk_s(find_utf8_kmp(hay, pat, 2501) == std::string_view::npos, "#64q find_utf8_kmp miss");
+        std::string u8 = "a\xC3\xA9\xE4\xB8\xAD\xF0\x9F\x98\x80z";
+        chk_s(StringState::utf8_codepoint_len(u8) == 5, "#64q utf8_codepoint_len multibyte");
+        chk_s(find_utf8_kmp(u8, "\xE4\xB8\xAD", 0) == 3, "#64q find_utf8_kmp multibyte");
     }
 
     std::cout << "[PASS] test_phase5_combined_logics_and_models\n";
@@ -1364,7 +984,6 @@ int run_strings_tests() {
     test_phase1_ground_eval();
     test_phase1_algebraic_and_regex_rewrites();
     test_phase1_reductions();
-    test_phase2_core_word_eqs_and_slia();
     test_phase3_extf_and_periodic();
     test_phase4_regex_symbolic_derive_and_len_abs();
     test_phase5_combined_logics_and_models();

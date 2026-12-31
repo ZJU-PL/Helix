@@ -1,0 +1,6 @@
+@contains % SZS status Theorem
+@contains % SZS output start Proof for
+@contains % SZS output end Proof for
+@contains $false
+@contains inference(
+@no-error

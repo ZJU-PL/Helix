@@ -1,0 +1,5 @@
+sat
+(objectives
+ (x oo)
+ (y (+ 5 (* (- 1) epsilon)))
+)

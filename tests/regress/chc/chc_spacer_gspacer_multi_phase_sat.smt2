@@ -1,0 +1,12 @@
+; @args: chc.engine=spacer chc.preprocess=false chc.global_guidance=true
+(set-logic HORN)
+(set-info :status sat)
+(declare-fun inv (Int Int) Bool)
+(declare-fun fail () Bool)
+(assert (forall ((a Int) (b Int)) (=> (and (= a 0) (= b 5000)) (inv a b))))
+(assert (forall ((a Int) (b Int) (c Int) (d Int))
+  (=> (and (inv a b) (= c (+ a 1)) (= d (ite (>= a 5000) (+ b 1) b))) (inv c d))))
+(assert (forall ((a Int) (b Int))
+  (=> (and (inv a b) (= a 10000) (not (= a b))) fail)))
+(assert (=> fail false))
+(check-sat)

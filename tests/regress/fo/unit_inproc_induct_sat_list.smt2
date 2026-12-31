@@ -1,0 +1,13 @@
+; @args: -t 600
+(set-logic UFDT)
+(set-option :fo-sup-mode "only")
+(declare-sort E 0)
+(declare-datatype List ((nil) (cons (hd E) (tl List))))
+(declare-fun app (List List) List)
+(declare-const e0 E)
+(declare-const sk List)
+(assert (forall ((y List)) (= (app nil y) y)))
+(assert (forall ((h E) (t List) (y List)) (= (app (cons h t) y) (cons h (app t y)))))
+(assert (not (= (app sk nil) (cons e0 sk))))
+(set-info :status unknown)
+(check-sat)

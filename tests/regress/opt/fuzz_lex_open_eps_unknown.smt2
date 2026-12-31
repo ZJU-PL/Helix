@@ -1,0 +1,7 @@
+(set-logic QF_LRA)
+(set-option :opt.priority lex)
+(declare-const x Real)
+(assert (< x 5.0))
+(maximize x)
+(minimize x)
+(check-sat)

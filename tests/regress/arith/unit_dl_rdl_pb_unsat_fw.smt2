@@ -1,0 +1,10 @@
+; @args: -o diff-logic-fast=true
+(set-logic QF_RDL)
+(declare-const x Real) (declare-const y Real) (declare-const z Real)
+(declare-const p Bool) (declare-const q Bool) (declare-const r Bool)
+(assert (= p (< x y)))
+(assert (= q (< y z)))
+(assert (= r (< z x)))
+(assert ((_ pbeq 3 1 1 1) p q r))
+(set-info :status unsat)
+(check-sat)

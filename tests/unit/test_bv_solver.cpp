@@ -46,14 +46,8 @@ void test_bv_intro_pow2() {
     auto chk = [](bool cond, const char* msg) {
         if (!cond) { std::cerr << "FAIL [bv_intro_pow2]: " << msg << "\n"; std::abort(); }
     };
-    struct ErrLog : LogProxy {
-        std::string errs;
-        void log(int level, const std::string& msg) override {
-            if (level <= LOGLEVEL_ERROR) errs += msg + "\n";
-        }
-    };
 
-    // 1. Direct BvPreproc::apply_intro_pow2 checks
+    // Direct BvPreproc::apply_intro_pow2 checks
     {
         Theory th(Logics::value_of("QF_BV"));
         bv::BvRewriter rw(th);
@@ -95,52 +89,6 @@ void test_bv_intro_pow2() {
 
         std::vector<Term*> as_w1{w1};
         chk(!bv::BvPreproc::apply_intro_pow2(th, rw, as_w1, {}), "1-bit BV must NOT be rewritten");
-    }
-
-    // 2. Exhaustive 4-bit equivalence check + no @bvpow2 leakage in get-model
-    for (int k = 0; k < 16; ++k) {
-        ErrLog log;
-        OptionMap opts(log, false);
-        opts.set(":print-success", false);
-        opts.set(":produce-models", true);
-        opts.set(":model-check-mode", true);
-        std::ostringstream out;
-        HelixSolver solver(opts);
-        SMTLIB2Parser parser(solver, opts, out);
-        std::string smt = "(set-logic QF_BV)(declare-const x (_ BitVec 4))"
-                          "(assert (= (bvand x (bvsub x (_ bv1 4))) (_ bv0 4)))"
-                          "(assert (= x (_ bv" + std::to_string(k) + " 4)))"
-                          "(check-sat)(get-model)";
-        parser.parse_string(smt);
-        chk(log.errs.empty(), log.errs.c_str());
-        bool expect_sat = (k == 0) || ((k & (k - 1)) == 0);
-        if (expect_sat) {
-            chk(out.str().rfind("sat\n", 0) == 0, "4-bit pow2 expected sat");
-            chk(out.str().find("@bvpow2") == std::string::npos, "get-model leaked @bvpow2");
-        } else {
-            chk(out.str().rfind("unsat\n", 0) == 0, "4-bit pow2 expected unsat");
-        }
-    }
-
-    // 3. 64-bit UNSAT check via pow2 encoding
-    {
-        ErrLog log;
-        OptionMap opts(log, false);
-        opts.set(":print-success", false);
-        std::ostringstream out;
-        HelixSolver solver(opts);
-        SMTLIB2Parser parser(solver, opts, out);
-        parser.parse_string(R"(
-            (set-logic QF_BV)
-            (declare-const x (_ BitVec 64))
-            (assert (= (bvand x (bvsub x (_ bv1 64))) (_ bv0 64)))
-            (assert (bvugt x (_ bv0 64)))
-            (assert (bvult x (_ bv32 64)))
-            (assert (distinct x (_ bv1 64) (_ bv2 64) (_ bv4 64) (_ bv8 64) (_ bv16 64)))
-            (check-sat)
-        )");
-        chk(log.errs.empty(), log.errs.c_str());
-        chk(out.str() == "unsat\n", ("64-bit pow2 got: " + out.str()).c_str());
     }
 
     std::cout << "[PASS] test_bv_intro_pow2\n";
@@ -436,36 +384,6 @@ void test_bv_phase2_normalize_and_subst() {
         if (rw.extract_linear_bv_substitution(eq_both, {}, lv2, lr2)) {
             chk(lv2 != x, "linear subst rejects var appearing on both sides");
         }
-        // End-to-end model check with linear BV substitution & inequality tightening (no @bvtight leak)
-        struct CaptureErrLog : LogProxy {
-            std::string errs;
-            void log(int level, const std::string& msg) override {
-                if (level <= LOGLEVEL_ERROR) errs += msg + "\n";
-            }
-        } log;
-        OptionMap opts(log, false);
-        opts.set(":print-success", false);
-        opts.set(":produce-models", true);
-        opts.set(":model-check-mode", true);
-        std::ostringstream out;
-        HelixSolver solver(opts);
-        SMTLIB2Parser parser(solver, opts, out);
-        parser.parse_string(R"(
-            (set-logic QF_BV)
-            (declare-const a (_ BitVec 8))
-            (declare-const b (_ BitVec 8))
-            (declare-const c (_ BitVec 8))
-            (assert (= (bvadd (bvmul (_ bv3 8) a) b) (_ bv10 8)))
-            (assert (bvult a (_ bv16 8)))
-            (assert (bvuge b (_ bv240 8)))
-            (assert (not (bvult c (_ bv224 8))))
-            (assert (= (bvadd a b) c))
-            (check-sat)
-            (get-model)
-        )");
-        chk(log.errs.empty(), log.errs.c_str());
-        chk(out.str().rfind("sat\n", 0) == 0, "linear subst + ineq tighten model check sat");
-        chk(out.str().find("@bvtight") == std::string::npos, "get-model must not leak @bvtight");
     }
 
     // 5. extract_bv_ineq_tightening unit coverage (unsigned, signed, negated)
@@ -609,44 +527,6 @@ void test_bv_phase3_abstraction_lemmas() {
         chk(rounds < 64, "emitted_mask terminates and deduplicates word lemmas");
     }
 
-    // 4. End-to-end wide 128-bit squaring & division check
-    {
-        struct CaptureErrLog : LogProxy {
-            std::string errs;
-            void log(int level, const std::string& msg) override {
-                if (level <= LOGLEVEL_ERROR) errs += msg + "\n";
-            }
-        } log;
-        OptionMap opts(log, false);
-        opts.set(":print-success", false);
-        opts.set(":produce-models", true);
-        opts.set(":model-check-mode", true);
-        std::ostringstream out;
-        HelixSolver solver(opts);
-        SMTLIB2Parser parser(solver, opts, out);
-        parser.parse_string(R"(
-            (set-logic QF_BV)
-            (declare-const x (_ BitVec 128))
-            (declare-const y (_ BitVec 128))
-            (push 1)
-            (assert (= (bvand (bvmul x x) (_ bv1 128)) (_ bv1 128)))
-            (assert (= (bvand x (_ bv1 128)) (_ bv0 128)))
-            (check-sat)
-            (pop 1)
-            (push 1)
-            (assert (= y (bvudiv x (_ bv3 128))))
-            (assert (bvugt y x))
-            (check-sat)
-            (pop 1)
-            (assert (= x (_ bv11 128)))
-            (assert (= y (bvmul x x)))
-            (check-sat)
-            (get-model)
-        )");
-        chk(log.errs.empty(), log.errs.c_str());
-        chk(out.str().rfind("unsat\nunsat\nsat\n", 0) == 0, "wide 128-bit sq/udiv end-to-end");
-    }
-
     std::cout << "[PASS] test_bv_phase3_abstraction_lemmas\n";
 }
 
@@ -654,14 +534,8 @@ void test_bv_phase4_qe_and_arrays() {
     auto chk = [](bool cond, const char* msg) {
         if (!cond) { std::cerr << "FAIL [bv_phase4]: " << msg << "\n"; std::abort(); }
     };
-    struct CaptureErrLog : LogProxy {
-        std::string errs;
-        void log(int level, const std::string& msg) override {
-            if (level <= LOGLEVEL_ERROR) errs += msg + "\n";
-        }
-    };
 
-    // 1. Array rewrite rules: (store A i (select A i)) -> A and (= (store A i v) A) <=> (= (select A i) v)
+    // Array rewrite rules: (store A i (select A i)) -> A and (= (store A i v) A) <=> (= (select A i) v)
     {
         Theory th(Logics::value_of("QF_ABV"));
         bv::BvRewriter rw(th);
@@ -682,32 +556,10 @@ void test_bv_phase4_qe_and_arrays() {
             "(= A (store A i v)) -> (= (select A i) v)");
     }
 
-    // 2. Existential store-chain elimination (including aliasing indices!)
-
-    // 3. Existential shifted-slice equality elimination & extract over bvneg/n-ary bvadd
-
-    // 4. Compound equality-to-constant substitution inside quantifier AND-conjuncts & OR-disjuncts
-
     std::cout << "[PASS] test_bv_phase4_qe_and_arrays\n";
 }
 
 void test_bv_step2_preproc_and_gauss() {
-    auto run_smt = [](const char* smt, std::string& errs) -> std::string {
-        struct CaptureErrLog : LogProxy {
-            std::string& e;
-            explicit CaptureErrLog(std::string& err_ref) : e(err_ref) {}
-            void log(int level, const std::string& msg) override {
-                if (level <= 1) e += msg + "\n";
-            }
-        } log(errs);
-        OptionMap opts(log, false);
-        opts.set(":print-success", false);
-        std::ostringstream out;
-        HelixSolver solver(opts);
-        SMTLIB2Parser parser(solver, opts, out);
-        parser.parse_string(smt);
-        return out.str();
-    };
     auto chk = [](bool ok, const char* msg) {
         if (!ok) {
             std::cerr << "[FAIL] test_bv_step2_preproc_and_gauss: " << msg << "\n";
@@ -715,160 +567,7 @@ void test_bv_step2_preproc_and_gauss() {
         }
     };
 
-    // 1. Multi-equation mod-2^w Gaussian elimination (unique SAT solution + model check)
-    {
-        std::string errs;
-        std::string out = run_smt(R"(
-            (set-option :produce-models true)
-            (set-option :model-check-mode true)
-            (set-logic QF_BV)
-            (declare-const x (_ BitVec 8))
-            (declare-const y (_ BitVec 8))
-            (declare-const z (_ BitVec 8))
-            (assert (= (bvadd x (bvmul (_ bv2 8) y)) (_ bv11 8)))
-            (assert (= (bvadd (bvmul (_ bv3 8) y) z) (_ bv20 8)))
-            (assert (= (bvadd x z) (_ bv15 8)))
-            (check-sat)
-            (get-model)
-        )", errs);
-        chk(errs.empty(), errs.c_str());
-        chk(out.find("sat\n") == 0, ("gauss sat got: " + out).c_str());
-    }
-    // 2. 2-adic parity contradiction: 2x + 4y = 1 (mod 2^8) -> UNSAT
-    {
-        std::string errs;
-        std::string out = run_smt(R"(
-            (set-logic QF_BV)
-            (declare-const x (_ BitVec 8))
-            (declare-const y (_ BitVec 8))
-            (assert (= (bvadd (bvmul (_ bv2 8) x) (bvmul (_ bv4 8) y)) (_ bv1 8)))
-            (check-sat)
-        )", errs);
-        chk(errs.empty(), errs.c_str());
-        chk(out == "unsat\n", ("parity unsat got: " + out).c_str());
-    }
-    // 3. Concat / slice substitution & overlapping constant slice conflict
-    {
-        std::string errs;
-        std::string out = run_smt(R"(
-            (set-option :produce-models true)
-            (set-option :model-check-mode true)
-            (set-logic QF_BV)
-            (declare-const x (_ BitVec 8))
-            (declare-const y (_ BitVec 8))
-            (declare-const z (_ BitVec 16))
-            (assert (= (concat x y) #xabcd))
-            (assert (= ((_ extract 15 8) z) x))
-            (assert (= ((_ extract 7 0) z) y))
-            (assert (= z #xabcd))
-            (check-sat)
-        )", errs);
-        chk(errs.empty(), errs.c_str());
-        chk(out == "sat\n", ("concat/slice sat got: " + out).c_str());
-
-        errs.clear();
-        out = run_smt(R"(
-            (set-logic QF_BV)
-            (declare-const w (_ BitVec 16))
-            (assert (= ((_ extract 11 4) w) #xab))
-            (assert (= ((_ extract 7 0) w) #xcd))
-            (check-sat)
-        )", errs);
-        chk(errs.empty(), errs.c_str());
-        chk(out == "unsat\n", ("slice overlap conflict got: " + out).c_str());
-
-        errs.clear();
-        out = run_smt(R"(
-            (set-logic QF_BV)
-            (declare-const b (_ BitVec 8))
-            (assert (= ((_ zero_extend 8) b) #x0102))
-            (check-sat)
-        )", errs);
-        chk(errs.empty(), errs.c_str());
-        chk(out == "unsat\n", ("zext upper bits unsat got: " + out).c_str());
-    }
-    // 4. norm_diseq on 1-bit BV + additive cancellation on wider BV disequality
-    {
-        std::string errs;
-        std::string out = run_smt(R"(
-            (set-logic QF_BV)
-            (declare-const a (_ BitVec 1))
-            (declare-const b (_ BitVec 1))
-            (declare-const x (_ BitVec 16))
-            (declare-const y (_ BitVec 16))
-            (assert (distinct a b))
-            (assert (= a #b0))
-            (assert (= b #b0))
-            (check-sat)
-        )", errs);
-        chk(errs.empty(), errs.c_str());
-        chk(out == "unsat\n", ("norm_diseq 1-bit got: " + out).c_str());
-
-        errs.clear();
-        out = run_smt(R"(
-            (set-logic QF_BV)
-            (declare-const x (_ BitVec 16))
-            (declare-const y (_ BitVec 16))
-            (assert (distinct (bvadd x y) (bvadd y x)))
-            (check-sat)
-        )", errs);
-        chk(errs.empty(), errs.c_str());
-        chk(out == "unsat\n", ("norm_diseq cancel got: " + out).c_str());
-    }
-    // 5. normalize_bv_mul (square grouping + constant fold) & normalize_bv_and (complement)
-    {
-        std::string errs;
-        std::string out = run_smt(R"(
-            (set-logic QF_BV)
-            (declare-const x (_ BitVec 8))
-            (declare-const y (_ BitVec 8))
-            (assert (distinct (bvmul (bvmul x (_ bv3 8)) (bvmul (_ bv5 8) x))
-                              (bvmul (bvmul x x) (_ bv15 8))))
-            (check-sat)
-        )", errs);
-        chk(errs.empty(), errs.c_str());
-        chk(out == "unsat\n", ("normalize_bv_mul got: " + out).c_str());
-
-        errs.clear();
-        out = run_smt(R"(
-            (set-logic QF_BV)
-            (declare-const x (_ BitVec 8))
-            (declare-const y (_ BitVec 8))
-            (assert (distinct (bvand (bvand x y) (bvnot x)) #x00))
-            (check-sat)
-        )", errs);
-        chk(errs.empty(), errs.c_str());
-        chk(out == "unsat\n", ("normalize_bv_and got: " + out).c_str());
-    }
-    // 6. Opt-in :pp-elim-bvudiv (including division-by-zero semantics)
-    {
-        std::string errs;
-        std::string out = run_smt(R"(
-            (set-option :pp-elim-bvudiv true)
-            (set-option :produce-models true)
-            (set-option :model-check-mode true)
-            (set-logic QF_BV)
-            (declare-const a (_ BitVec 8))
-            (declare-const b (_ BitVec 8))
-            (assert (= a (_ bv17 8)))
-            (assert (= b (_ bv5 8)))
-            (assert (= (bvudiv a b) (_ bv3 8)))
-            (assert (= (bvurem a b) (_ bv2 8)))
-            (check-sat)
-            (push 1)
-            (assert (= (bvudiv a (_ bv0 8)) (_ bv255 8)))
-            (assert (= (bvurem a (_ bv0 8)) a))
-            (check-sat)
-            (pop 1)
-            (push 1)
-            (assert (distinct (bvudiv a (_ bv0 8)) (_ bv255 8)))
-            (check-sat)
-            (pop 1)
-        )", errs);
-        chk(errs.empty(), errs.c_str());
-        chk(out == "sat\nsat\nunsat\n", ("elim_bvudiv got: " + out).c_str());
-    }
-    // 7. Direct unit tests for BvNormalize & BvPreproc::apply_elim_lambda
+    // Direct unit tests for BvNormalize & BvPreproc::apply_elim_lambda
     {
         Theory th(Logics::value_of("QF_ABV"));
         std::string_view idx8[1] = {"8"};
@@ -924,36 +623,7 @@ void test_bv_step3_aig_abstract_and_sls() {
         chk(!bv::aig_is_const(xr) && !bv::aig_is_const(it), "xor/ite preserved");
     }
 
-    // 2. Adaptive lazy multiplication + square multiplier path on wide BVs
-    {
-        struct CaptureErrLog : LogProxy {
-            std::string errs;
-            void log(int level, const std::string& msg) override {
-                if (level <= 1) errs += msg + "\n";
-            }
-        } log;
-        OptionMap opts(log, false);
-        opts.set(":print-success", false);
-        std::ostringstream out;
-        HelixSolver solver(opts);
-        SMTLIB2Parser parser(solver, opts, out);
-        parser.parse_string(R"(
-            (set-option :produce-models true)
-            (set-option :model-check-mode true)
-            (set-logic QF_BV)
-            (declare-const a (_ BitVec 64))
-            (declare-const b (_ BitVec 64))
-            (assert (= a b))
-            (assert (= (bvmul a b) (_ bv144 64)))
-            (assert (bvugt a (_ bv0 64)))
-            (assert (bvult a (_ bv100 64)))
-            (check-sat)
-        )");
-        chk(log.errs.empty(), log.errs.c_str());
-        chk(out.str() == "sat\n", ("wide sq mul got: " + out.str()).c_str());
-    }
-
-    // 3. Direct BvSls test covering extended ops (bvsdiv, bvsrem, bvsmod, repeat, overflow, bvashr, n-ary)
+    // 2. Direct BvSls test covering extended ops (bvsdiv, bvsrem, bvsmod, repeat, overflow, bvashr, n-ary)
     {
         Theory th(Logics::value_of("QF_BV"));
         std::string_view idx8[1] = {"8"};
@@ -986,268 +656,6 @@ void test_bv_step3_aig_abstract_and_sls() {
     std::cout << "[PASS] test_bv_step3_aig_abstract_and_sls\n";
 }
 
-void test_bv_step4_quant_mbqi() {
-    auto run_smt = [](const char* smt, std::string& errs) -> std::string {
-        struct CaptureErrLog : LogProxy {
-            std::string& e;
-            explicit CaptureErrLog(std::string& err_ref) : e(err_ref) {}
-            void log(int level, const std::string& msg) override {
-                if (level <= 1) e += msg + "\n";
-            }
-        } log(errs);
-        OptionMap opts(log, false);
-        opts.set(":print-success", false);
-        std::ostringstream out;
-        HelixSolver solver(opts);
-        SMTLIB2Parser parser(solver, opts, out);
-        parser.parse_string(smt);
-        return out.str();
-    };
-    auto chk = [](bool ok, const char* msg) {
-        if (!ok) {
-            std::cerr << "[FAIL] test_bv_step4_quant_mbqi: " << msg << "\n";
-            std::exit(1);
-        }
-    };
-
-    // 1. Array-sorted bound variable MBQI proving SAT cleanly
-    {
-        std::string errs;
-        std::string out = run_smt(R"(
-            (set-logic ABV)
-            (declare-const c (_ BitVec 8))
-            (declare-const a (Array (_ BitVec 8) (_ BitVec 8)))
-            (assert (= a ((as const (Array (_ BitVec 8) (_ BitVec 8))) #x00)))
-            (assert (= c #x05))
-            (assert (forall ((b (Array (_ BitVec 8) (_ BitVec 8))) (i (_ BitVec 8)))
-              (or (distinct b a) (= (select b i) #x00))))
-            (check-sat)
-        )", errs);
-        chk(errs.empty(), errs.c_str());
-        chk(out == "sat\n", ("array bound var MBQI sat got: " + out).c_str());
-    }
-    // 2. Array-sorted bound variable MBQI proving UNSAT cleanly
-    {
-        std::string errs;
-        std::string out = run_smt(R"(
-            (set-logic ABV)
-            (assert (forall ((b (Array (_ BitVec 8) (_ BitVec 8))))
-              (= (select b #x00) #x00)))
-            (check-sat)
-        )", errs);
-        chk(errs.empty(), errs.c_str());
-        chk(out == "unsat\n", ("array bound var MBQI unsat got: " + out).c_str());
-    }
-    // 3. U-sorted bound variable MBQI (both SAT and UNSAT)
-    {
-        std::string errs;
-        std::string out = run_smt(R"(
-            (set-logic UFBV)
-            (declare-sort U 0)
-            (declare-fun p (U) Bool)
-            (declare-const x U)
-            (assert (p x))
-            (assert (forall ((u U)) (or (not (p u)) (p u))))
-            (check-sat)
-        )", errs);
-        chk(errs.empty(), errs.c_str());
-        chk(out == "sat\n", ("U bound var MBQI sat got: " + out).c_str());
-
-        errs.clear();
-        out = run_smt(R"(
-            (set-logic UFBV)
-            (declare-sort U 0)
-            (declare-fun f (U) (_ BitVec 4))
-            (declare-const u0 U)
-            (assert (= (f u0) #x1))
-            (assert (forall ((u U)) (distinct (f u) #x1)))
-            (check-sat)
-        )", errs);
-        chk(errs.empty(), errs.c_str());
-        chk(out == "unsat\n", ("U bound var MBQI unsat got: " + out).c_str());
-    }
-    // 4. ABV/316834-style nested array store/select quantifier
-    {
-        std::string errs;
-        std::string out = run_smt(R"(
-            (set-logic ABV)
-            (declare-fun x9 () (_ BitVec 64))
-            (declare-fun x11 () (Array (_ BitVec 64) (_ BitVec 1)))
-            (declare-fun x12 () (_ BitVec 64))
-            (declare-fun x14 () (_ BitVec 64))
-            (declare-fun x15 () (Array (_ BitVec 64) (Array (_ BitVec 64) (_ BitVec 64))))
-            (declare-fun x5 () (_ BitVec 64))
-            (assert (= (_ bv0 64) (select (select x15 x5) (bvadd (_ bv4 64) x14))))
-            (assert (= x11 ((as const (Array (_ BitVec 64) (_ BitVec 1))) (_ bv1 1))))
-            (assert (forall ((x3 (Array (_ BitVec 64) (_ BitVec 64))) (x7 (_ BitVec 64)))
-              (or (not (= (_ bv0 1) (select x11 x7)))
-                  (not (= (select x3 (_ bv4 64)) x9))
-                  (not (= (select (select (store x15 x7 x3) x9) (bvadd (_ bv4 64) x12)) (_ bv0 64))))))
-            (check-sat)
-        )", errs);
-        chk(errs.empty(), errs.c_str());
-        chk(out == "sat\n", ("nested array quant MBQI sat got: " + out).c_str());
-    }
-    // 5. Acyclic array DER chain
-    {
-        std::string errs;
-        std::string out = run_smt(R"(
-            (set-logic ABV)
-            (declare-const target (Array (_ BitVec 8) (Array (_ BitVec 8) (_ BitVec 8))))
-            (assert (forall ((a (Array (_ BitVec 8) (_ BitVec 8))) (b (_ BitVec 8)))
-              (=> (and (= a (select target #x01)) (= b (select a #x02)))
-                  (= b (select (select target #x01) #x02)))))
-            (check-sat)
-        )", errs);
-        chk(errs.empty(), errs.c_str());
-        chk(out == "sat\n", ("acyclic array DER got: " + out).c_str());
-    }
-
-    std::cout << "[PASS] test_bv_step4_quant_mbqi\n";
-}
-
-void test_bv_step5_distinct_n_ite_and_ipasir_up() {
-    auto run_smt = [](const char* smt, std::string& errs) -> std::string {
-        struct CaptureErrLog : LogProxy {
-            std::string& e;
-            explicit CaptureErrLog(std::string& err_ref) : e(err_ref) {}
-            void log(int level, const std::string& msg) override {
-                if (level <= 1) e += msg + "\n";
-            }
-        } log(errs);
-        OptionMap opts(log, false);
-        opts.set(":print-success", false);
-        std::ostringstream out;
-        HelixSolver solver(opts);
-        SMTLIB2Parser parser(solver, opts, out);
-        parser.parse_string(smt);
-        return out.str();
-    };
-    auto chk = [](bool ok, const char* msg) {
-        if (!ok) {
-            std::cerr << "[FAIL] test_bv_step5_distinct_n_ite_and_ipasir_up: " << msg << "\n";
-            std::exit(1);
-        }
-    };
-
-    // 1. Const-array store chain covering full 2-bit domain (SAT when all 4 indices distinct)
-    {
-        std::string errs;
-        std::string out = run_smt(R"(
-            (set-option :produce-models true)
-            (set-option :model-check-mode true)
-            (set-logic QF_ABV)
-            (declare-const i0 (_ BitVec 2))
-            (declare-const i1 (_ BitVec 2))
-            (declare-const i2 (_ BitVec 2))
-            (declare-const i3 (_ BitVec 2))
-            (assert (= (store (store (store (store
-                         ((as const (Array (_ BitVec 2) (_ BitVec 4))) #x0)
-                         i0 #x1) i1 #x1) i2 #x1) i3 #x1)
-                       ((as const (Array (_ BitVec 2) (_ BitVec 4))) #x1)))
-            (check-sat)
-        )", errs);
-        chk(errs.empty(), errs.c_str());
-        chk(out == "sat\n", ("distinct-n 2-bit sat got: " + out).c_str());
-    }
-    // 2. Const-array store chain with 4 indices forced to collide -> missing witness -> UNSAT
-    {
-        std::string errs;
-        std::string out = run_smt(R"(
-            (set-logic QF_ABV)
-            (declare-const i0 (_ BitVec 2))
-            (declare-const i1 (_ BitVec 2))
-            (declare-const i2 (_ BitVec 2))
-            (declare-const i3 (_ BitVec 2))
-            (assert (= i0 i1))
-            (assert (= (store (store (store (store
-                         ((as const (Array (_ BitVec 2) (_ BitVec 4))) #x0)
-                         i0 #x1) i1 #x1) i2 #x1) i3 #x1)
-                       ((as const (Array (_ BitVec 2) (_ BitVec 4))) #x1)))
-            (check-sat)
-        )", errs);
-        chk(errs.empty(), errs.c_str());
-        chk(out == "unsat\n", ("distinct-n collision unsat got: " + out).c_str());
-    }
-    // 3. Native opaque ITE edge in UF congruence (no artificial ite=branch equalities)
-    {
-        std::string errs;
-        std::string out = run_smt(R"(
-            (set-logic QF_UFBV)
-            (declare-sort U 0)
-            (declare-fun f (U) U)
-            (declare-const c Bool)
-            (declare-const a U)
-            (declare-const b U)
-            (assert c)
-            (assert (distinct (f (ite c a b)) (f a)))
-            (check-sat)
-        )", errs);
-        chk(errs.empty(), errs.c_str());
-        chk(out == "unsat\n", ("native opaque ITE UF congruence got: " + out).c_str());
-    }
-    // 4. IPASIR-UP transitivity + UF congruence chain on uninterpreted sort
-    {
-        std::string errs;
-        std::string out = run_smt(R"(
-            (set-logic QF_UFBV)
-            (declare-sort U 0)
-            (declare-fun g (U) U)
-            (declare-const u0 U)
-            (declare-const u1 U)
-            (declare-const u2 U)
-            (declare-const u3 U)
-            (assert (= u0 u1))
-            (assert (= u1 u2))
-            (assert (= (g u0) u3))
-            (assert (distinct (g u2) u3))
-            (check-sat)
-        )", errs);
-        chk(errs.empty(), errs.c_str());
-        chk(out == "unsat\n", ("IPASIR-UP trans+cong unsat got: " + out).c_str());
-    }
-    // 5. Incremental pure-BV check-sat followed by opaque array assertion must not call
-    //    CaDiCaL add_observed_var() on previously eliminated (non-clean) variables.
-    {
-        std::string errs;
-        std::string out = run_smt(R"(
-            (set-option :produce-models true)
-            (set-option :model-check-mode true)
-            (set-logic QF_AUFBV)
-            (declare-const b1 Bool)
-            (declare-const b2 Bool)
-            (declare-const b3 Bool)
-            (declare-const x3_4 (_ BitVec 3))
-            (declare-const x7_6 (_ BitVec 7))
-            (declare-const x7_7 (_ BitVec 7))
-            (declare-const x1_8 (_ BitVec 1))
-            (declare-const a9 (Array (_ BitVec 7) (_ BitVec 1)))
-            (declare-const a10 (Array (_ BitVec 7) (_ BitVec 1)))
-            (declare-const a12 (Array (_ BitVec 7) Bool))
-            (declare-const a13 (Array (_ BitVec 7) Bool))
-            (assert (bvuge #b1 x1_8))
-            (assert b3)
-            (check-sat)
-            (push 1)
-            (assert (not b1))
-            (check-sat)
-            (push 1)
-            (assert (= (bvudiv x7_6 x7_6) (concat x3_4 (_ bv0 4)) (bvshl x7_6 x7_7)))
-            (check-sat)
-            (pop 1)
-            (assert b2)
-            (check-sat)
-            (pop 1)
-            (assert (=> (distinct a13 a12) (distinct a10 a9)))
-            (check-sat)
-        )", errs);
-        chk(errs.empty(), errs.c_str());
-        chk(out == "sat\nsat\nunsat\nsat\nsat\n", ("incremental BV->AUFBV IPASIR-UP got: " + out).c_str());
-    }
-
-    std::cout << "[PASS] test_bv_step5_distinct_n_ite_and_ipasir_up\n";
-}
-
 void test_bv_step6_sat_profiles_and_factory() {
     auto chk = [](bool ok, const char* msg) {
         if (!ok) {
@@ -1255,48 +663,11 @@ void test_bv_step6_sat_profiles_and_factory() {
             std::exit(1);
         }
     };
-    auto run_smt = [](const char* smt, std::string& errs) -> std::string {
-        struct CaptureErrLog : LogProxy {
-            std::string& e;
-            explicit CaptureErrLog(std::string& err_ref) : e(err_ref) {}
-            void log(int level, const std::string& msg) override {
-                if (level <= 1) e += msg + "\n";
-            }
-        } log(errs);
-        OptionMap opts(log, false);
-        opts.set(":print-success", false);
-        std::ostringstream out;
-        HelixSolver solver(opts);
-        SMTLIB2Parser parser(solver, opts, out);
-        parser.parse_string(smt);
-        return out.str();
-    };
 
     // Query backend availability flags safely.
     (void)has_kissat_backend();
     (void)has_cms_backend();
     chk(has_cadical_backend(), "CaDiCaL backend expected in this build");
-
-    // Verify :sat-profile sat / unsat / default produce correct answers.
-    for (const char* prof : {"default", "sat", "unsat"}) {
-        std::string errs;
-        std::string smt = std::string("(set-option :sat-profile ") + prof + R"()
-            (set-logic QF_BV)
-            (declare-const x (_ BitVec 8))
-            (declare-const y (_ BitVec 8))
-            (assert (= (bvadd x y) #x2a))
-            (assert (bvult x #x10))
-            (check-sat)
-            (push 1)
-            (assert (= x #x01))
-            (assert (= y #x01))
-            (check-sat)
-            (pop 1)
-        )";
-        std::string out = run_smt(smt.c_str(), errs);
-        chk(errs.empty(), errs.c_str());
-        chk(out == "sat\nunsat\n", ("profile " + std::string(prof) + " got: " + out).c_str());
-    }
 
     // Invalid backend throws SMTLIBException cleanly.
     {
@@ -1444,19 +815,6 @@ void test_bv_to_int_model_reconstruction() {
             std::exit(1);
         }
     };
-    auto solve_with_log = [](const std::string& script, std::string& out_err) -> std::string {
-        std::ostringstream out, err;
-        DefaultLogger logger;
-        logger.set_loglevel(LogProxy::LOGLEVEL_ERROR);
-        OptionMap opts(logger, false);
-        HelixSolver solver(opts);
-        SMTLIB2Parser parser(solver, opts, out);
-        std::istringstream in(script);
-        // Capture any error messages from solver by inspecting solver output / checking separately.
-        parser.parse_stream(in);
-        out_err = err.str();
-        return out.str();
-    };
     auto check_model_has_no_placeholder = [&](const std::string& output, const char* name) {
         chk(output.find("(as @") == std::string::npos, (std::string(name) + " leaked placeholder: " + output).c_str());
         chk(output.find("@bv") == std::string::npos, (std::string(name) + " leaked internal @bv symbol: " + output).c_str());
@@ -1489,30 +847,7 @@ void test_bv_to_int_model_reconstruction() {
         }
     };
 
-    // 1. QF_BV with proofs + interpolants (forces bv_to_int fallback)
-    {
-        std::string err;
-        std::string out = solve_with_log(
-            "(set-option :produce-proofs true)\n"
-            "(set-option :produce-interpolants true)\n"
-            "(set-option :produce-models true)\n"
-            "(set-option :model-check-mode true)\n"
-            "(set-logic QF_BV)\n"
-            "(declare-const a (_ BitVec 16))\n"
-            "(declare-const b (_ BitVec 16))\n"
-            "(assert (= a #x0064))\n"
-            "(assert (= (bvadd a b) #x00b1))\n"
-            "(assert (not (bvuaddo a b)))\n"
-            "(check-sat)\n"
-            "(get-value (a b (bvadd a b) (bvuaddo a b) (bv2nat b)))\n"
-            "(get-model)\n",
-            err);
-        check_model_has_no_placeholder(out, "qfbv-bv2int-basic");
-        chk(out.find("sat") != std::string::npos, "qfbv-bv2int-basic sat");
-        chk(out.find("77") != std::string::npos, ("qfbv-bv2int-basic missing 77: " + out).c_str());
-    }
-
-    // 2. Comprehensive BV operators + conversions + overflow predicates + w=1
+    // 1. Comprehensive BV operators + conversions + overflow predicates + w=1
     check_assertions_via_api(
         "QF_BV",
         "(declare-const x (_ BitVec 8))\n"
@@ -1685,27 +1020,7 @@ void test_bv_to_int_model_reconstruction() {
         },
         "qfaufbv-bv2int-uf");
 
-    // 6. Nested BV-array UNSAT soundness check under bv_to_int (regression for lift_array SELECT)
-    {
-        DefaultLogger logger;
-        logger.set_loglevel(LogProxy::LOGLEVEL_ERROR);
-        OptionMap opts(logger, false);
-        opts.set(":produce-proofs", true);
-        opts.set(":produce-interpolants", true);
-        HelixSolver solver(opts);
-        SMTLIB2Parser parser(solver, opts, std::cerr);
-        solver.set_logic("QF_ABV");
-        std::istringstream in(
-            "(declare-const arr2 (Array (_ BitVec 4) (Array (_ BitVec 4) (_ BitVec 8))))\n"
-            "(declare-const inner (Array (_ BitVec 4) (_ BitVec 8)))\n"
-            "(assert (= (select (select arr2 #x2) #x3) #x77))\n"
-            "(assert (= (select arr2 #x2) inner))\n"
-            "(assert (not (= (select inner #x3) #x77)))\n");
-        parser.parse_stream(in);
-        chk(solver.check_sat() == LBool::UNSAT, "qfabv-nested-select-unsat");
-    }
-
-    // 7. Randomized QF_BV with proofs + interpolants + model-check-mode
+    // 6. Randomized QF_BV with proofs + interpolants + model-check-mode
     {
         std::mt19937 rng(0xBADC0DEu);
         for (int trial = 0; trial < 20; ++trial) {

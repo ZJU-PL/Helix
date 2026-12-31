@@ -1,0 +1,12 @@
+; @args: chc.engine=tpa chc.preprocess=false
+(set-logic HORN)
+(set-info :status sat)
+(declare-fun P (Int) Bool)
+(declare-fun Q (Int) Bool)
+(declare-fun fail () Bool)
+(assert (P 0))
+(assert (forall ((x Int)) (=> (P x) (Q (+ x 1)))))
+(assert (forall ((x Int)) (=> (Q x) (P (+ x 1)))))
+(assert (forall ((x Int)) (=> (and (Q x) (<= x 0)) fail)))
+(assert (=> fail false))
+(check-sat)

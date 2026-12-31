@@ -1,0 +1,5 @@
+(set-logic FP)
+(set-option :sygus-inst "auto")
+(assert (forall ((x Float16)) (fp.eq x x)))
+(set-info :status unsat)
+(check-sat)

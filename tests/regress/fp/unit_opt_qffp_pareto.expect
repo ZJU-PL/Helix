@@ -1,0 +1,6 @@
+@no-error
+@contains (c1 0)
+@contains (c2 5)
+@contains (c1 3)
+@contains (c2 0)
+@contains unsat

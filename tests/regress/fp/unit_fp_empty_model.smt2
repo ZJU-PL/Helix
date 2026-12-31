@@ -1,0 +1,6 @@
+(set-option :produce-models true)
+(set-option :model-check-mode true)
+(set-logic QF_FP)
+(declare-const x Float16)
+(check-sat)
+(get-model)

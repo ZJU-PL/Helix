@@ -1,0 +1,10 @@
+; @args: chc.engine=kind chc.preprocess=false
+(set-logic HORN)
+(set-info :status sat)
+(declare-fun InvBv2 ((_ BitVec 8) (_ BitVec 8)) Bool)
+(assert (InvBv2 (_ bv0 8) (_ bv0 8)))
+(assert (forall ((s (_ BitVec 8)) (x (_ BitVec 8)))
+  (=> (InvBv2 s x) (InvBv2 (_ bv1 8) s))))
+(assert (forall ((s (_ BitVec 8)) (x (_ BitVec 8)))
+  (=> (and (InvBv2 s x) (= x (_ bv255 8))) false)))
+(check-sat)

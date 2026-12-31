@@ -1,0 +1,5 @@
+(set-logic ABV)
+(assert (forall ((b (Array (_ BitVec 8) (_ BitVec 8))))
+  (= (select b #x00) #x00)))
+(set-info :status unsat)
+(check-sat)

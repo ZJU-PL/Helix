@@ -1,0 +1,11 @@
+; @args: chc.engine=ice chc.preprocess=false
+(set-logic HORN)
+(set-info :status sat)
+(declare-fun A (Int Int) Bool)
+(declare-fun B (Int Int) Bool)
+(assert (A 0 0))
+(assert (forall ((x Int) (y Int)) (=> (and (A x y) (< x 10)) (A (+ x 1) (+ y 1)))))
+(assert (forall ((x Int) (y Int)) (=> (and (A x y) (>= x 10)) (B x y))))
+(assert (forall ((x Int) (y Int)) (=> (and (B x y) (> y 0)) (B (- x 1) (- y 1)))))
+(assert (forall ((x Int) (y Int)) (=> (and (B x y) (= y 0) (distinct x 0)) false)))
+(check-sat)

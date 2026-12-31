@@ -1,0 +1,13 @@
+; @args: chc.engine=quic3 chc.preprocess=false
+(set-logic HORN)
+(set-info :status sat)
+(declare-fun max_loop (Int (Array Int Int) Int Int Int) Bool)
+(assert (forall ((a (Array Int Int)) (n Int))
+  (=> (> n 0) (max_loop 0 a (select a 0) 0 n))))
+(assert (forall ((l Int) (a (Array Int Int)) (m Int) (i Int) (n Int))
+  (=> (and (max_loop l a m i n) (< i n))
+      (max_loop l a (ite (> (select a (+ l i)) m) (select a (+ l i)) m) (+ i 1) n))))
+(assert (forall ((l Int) (a (Array Int Int)) (m Int) (i Int) (n Int) (k Int))
+  (=> (and (max_loop l a m i n) (>= i n) (<= 0 k) (< k n) (> (select a (+ l k)) m))
+      false)))
+(check-sat)

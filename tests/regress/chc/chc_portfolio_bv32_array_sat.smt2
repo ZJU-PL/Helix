@@ -1,0 +1,13 @@
+; @args: chc.engine=portfolio -t 5000
+(set-logic HORN)
+(set-info :status sat)
+(declare-fun Pal ((Array (_ BitVec 32) (_ BitVec 32)) (_ BitVec 32) (_ BitVec 32)) Bool)
+(assert (forall ((a (Array (_ BitVec 32) (_ BitVec 32))) (n (_ BitVec 32)))
+  (=> (and (bvule n #x00000064) (= (select a #x00000000) #x0000002a))
+      (Pal a #x00000001 n))))
+(assert (forall ((a (Array (_ BitVec 32) (_ BitVec 32))) (i (_ BitVec 32)) (n (_ BitVec 32)))
+  (=> (and (Pal a i n) (bvult i n))
+      (Pal (store a i #x00000007) (bvadd i #x00000001) n))))
+(assert (forall ((a (Array (_ BitVec 32) (_ BitVec 32))) (i (_ BitVec 32)) (n (_ BitVec 32)))
+  (=> (and (Pal a i n) (distinct (select a #x00000000) #x0000002a)) false)))
+(check-sat)

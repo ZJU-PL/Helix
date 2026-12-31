@@ -1,0 +1,6 @@
+@no-error
+@contains unsat
+@contains k1
+@contains k2
+@contains k3
+@contains k4

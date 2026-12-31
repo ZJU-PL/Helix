@@ -1,0 +1,8 @@
+(set-option :produce-models true)
+(set-option :continue-on-error true)
+(set-logic QF_LIA)
+(declare-const x Int)
+(assert (= x 0))
+(check-sat)
+(block-model :values)
+(get-value (x))

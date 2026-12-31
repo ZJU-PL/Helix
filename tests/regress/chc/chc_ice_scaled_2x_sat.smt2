@@ -1,0 +1,10 @@
+; @args: chc.engine=ice chc.preprocess=false
+(set-logic HORN)
+(set-info :status sat)
+(declare-fun Loop (Int Int) Bool)
+(assert (Loop 0 0))
+(assert (forall ((x Int) (y Int))
+  (=> (Loop x y) (Loop (+ x 1) (+ y 2)))))
+(assert (forall ((x Int) (y Int))
+  (=> (and (Loop x y) (distinct y (* 2 x))) false)))
+(check-sat)

@@ -1,0 +1,8 @@
+(set-logic QF_LIA)
+(declare-const x Int)
+(declare-const y Int)
+(assert (>= x 0))
+(get-abduct A_res (>= (+ x y) 0)
+  ((Start Bool) (I Int))
+  ((Start Bool ((>= I I)))
+   (I Int (x y 0))))

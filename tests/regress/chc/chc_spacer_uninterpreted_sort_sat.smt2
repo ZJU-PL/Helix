@@ -1,0 +1,10 @@
+; @args: chc.engine=spacer chc.preprocess=false
+(set-logic HORN)
+(set-info :status sat)
+(declare-sort S 0)
+(declare-fun c () S)
+(declare-fun P (S) Bool)
+(assert (P c))
+(assert (forall ((x S)) (=> (P x) (P x))))
+(assert (forall ((x S)) (=> (and (P x) (distinct x c)) false)))
+(check-sat)

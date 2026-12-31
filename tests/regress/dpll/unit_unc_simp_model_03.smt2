@@ -1,0 +1,12 @@
+(set-option :produce-models true)
+(set-option :model-check-mode true)
+
+(set-logic QF_ALIA)
+(declare-fun A () (Array Int Int)) (declare-fun B () (Array Int Int))
+(declare-fun C () (Array Int Int)) (declare-fun v () Int) (declare-fun k () Int)
+(assert (= k 7))
+(assert (= (select A k) 123))
+(assert (= (store B k v) C))
+(assert (distinct C ((as const (Array Int Int)) 0)))
+(check-sat)
+(get-model)

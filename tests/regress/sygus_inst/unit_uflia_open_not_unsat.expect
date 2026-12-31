@@ -1,0 +1,3 @@
+@not-contains unsat
+@nonempty-output
+@no-error
