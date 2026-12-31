@@ -1,0 +1,147 @@
+name: Publish to PyPI
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-wheel:
+    name: Build wheel (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-latest
+          - platform: macos-arm64
+            os: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify tag matches package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          tag_ver="${GITHUB_REF_NAME#v}"
+          pkg_ver="$(python3 -c 'import re; s=open("src/api/python/pyproject.toml").read(); print(re.search(r"^version\s*=\s*\"([^\"]+)\"", s, re.M).group(1))')"
+          echo "tag=${tag_ver}, pyproject=${pkg_ver}"
+          test "${tag_ver}" = "${pkg_ver}"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install dependencies (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          # CaDiCaL 3.1.1 and LibPoly 0.2.1 are fetched and built automatically by CMake.
+          sudo apt-get install -y ninja-build libgmp-dev libmpfr-dev pkg-config ccache patchelf
+
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install ninja gmp mpfr pkg-config ccache cadical
+
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: pypi-${{ matrix.os }}
+          max-size: 2G
+
+      - name: Configure and build libhelix
+        run: |
+          cmake --preset release \
+            -DHELIX_BUILD_TESTS=OFF \
+            -DHELIX_BUILD_CLI=OFF \
+            -DHELIX_BUILD_PROOFCHECK=OFF \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build --preset release --parallel --target helix_shared
+
+      - name: Stage libhelix inside Python package
+        shell: bash
+        run: |
+          mkdir -p src/api/python/helix/lib
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            cp -L build/release/src/libhelix.so src/api/python/helix/lib/libhelix.so
+          else
+            cp -L build/release/src/libhelix.dylib src/api/python/helix/lib/libhelix.dylib
+          fi
+
+      - name: Build and repair wheel (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          python -m pip install --upgrade pip
+          pip install build wheel auditwheel
+          python -m build --wheel src/api/python --outdir raw_dist
+          wheel tags --remove --platform-tag linux_x86_64 raw_dist/*.whl
+          auditwheel repair raw_dist/*.whl -w dist
+
+      - name: Build and repair wheel (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          python -m pip install --upgrade pip
+          pip install build wheel delocate
+          plat="$(python -c 'import sysconfig; print(sysconfig.get_platform().replace("-", "_").replace(".", "_"))')"
+          echo "Detected platform tag: ${plat}"
+          python -m build --wheel src/api/python --outdir raw_dist
+          wheel tags --remove --platform-tag "${plat}" raw_dist/*.whl
+          delocate-wheel -w dist -v raw_dist/*.whl
+
+      - name: Smoke test installed wheel
+        shell: bash
+        run: |
+          python -m venv /tmp/helix-wheel-test
+          source /tmp/helix-wheel-test/bin/activate
+          pip install dist/*.whl
+          cd /tmp
+          python -c '
+          import helix as hx
+          print("Loaded lib:", hx.helixcore.lib_path())
+          x = hx.Int("x")
+          s = hx.Solver()
+          s.add(x > 0, x < 5)
+          assert s.check() == hx.sat
+          print("Model:", s.model())
+          '
+
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.platform }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  publish:
+    name: Publish to PyPI
+    needs: build-wheel
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/helix-solver
+    permissions:
+      id-token: write  # required for PyPI Trusted Publishing (OIDC)
+
+    steps:
+      - name: Download wheel artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1

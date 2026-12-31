@@ -1,0 +1,128 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            os: ubuntu-latest
+          - platform: macos-arm64
+            os: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          # CaDiCaL 3.1.1 and LibPoly 0.2.1 are fetched and built automatically by CMake.
+          sudo apt-get install -y ninja-build libgmp-dev libmpfr-dev pkg-config ccache
+
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install ninja gmp mpfr pkg-config ccache cadical
+
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: release-${{ matrix.os }}
+          max-size: 2G
+
+      - name: Configure
+        run: >
+          cmake --preset release
+          -DHELIX_BUILD_TESTS=OFF
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+
+      - name: Build
+        run: cmake --build --preset release --parallel
+
+      - name: Smoke test
+        shell: bash
+        run: |
+          ./build/release/src/helix --version
+          out="$(printf '(set-logic QF_LIA)\n(declare-const x Int)\n(assert (> x 0))\n(check-sat)\n' | ./build/release/src/helix -q)"
+          test "$out" = "sat"
+
+      - name: Package release archive
+        shell: bash
+        run: |
+          pkg="helix-${GITHUB_REF_NAME}-${{ matrix.platform }}"
+          stage="dist/${pkg}"
+          mkdir -p "${stage}"
+          cmake --install build/release --prefix "${stage}"
+          cp LICENSE COPYING COPYING.LESSER NOTICE README.md "${stage}/"
+          mkdir -p artifacts
+          tar -czf "artifacts/${pkg}.tar.gz" -C dist "${pkg}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd artifacts && sha256sum "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256")
+          else
+            (cd artifacts && shasum -a 256 "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256")
+          fi
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: artifacts/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository (with tags)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Extract annotated tag message
+        id: notes
+        shell: bash
+        run: |
+          git tag -l --format='%(contents)' "${GITHUB_REF_NAME}" > RELEASE_NOTES.md
+          if [ -s RELEASE_NOTES.md ]; then
+            echo "has_notes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_notes=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: Helix ${{ github.ref_name }}
+          body_path: ${{ steps.notes.outputs.has_notes == 'true' && 'RELEASE_NOTES.md' || '' }}
+          generate_release_notes: ${{ steps.notes.outputs.has_notes != 'true' }}
+          files: dist/*
