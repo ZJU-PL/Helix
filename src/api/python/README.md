@@ -12,7 +12,7 @@ pip install helix-solver
 
 Supported prebuilt wheel platforms:
 
-- **Linux `x86_64`** (`manylinux_2_28`, glibc ≥ 2.28)
+- **Linux `x86_64` / `aarch64`** (`manylinux_2_28`, glibc ≥ 2.28)
 - **macOS `arm64`** (macOS 15+)
 
 Requires Python ≥ 3.9.

@@ -12,10 +12,22 @@ concurrency:
 
 jobs:
   build-linux:
-    name: Build wheel (manylinux_2_28_x86_64)
-    runs-on: ubuntu-latest
+    name: Build wheel (${{ matrix.plat }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            plat: manylinux_2_28_x86_64
+            os: ubuntu-latest
+            image: quay.io/pypa/manylinux_2_28_x86_64
+          - arch: aarch64
+            plat: manylinux_2_28_aarch64
+            os: ubuntu-24.04-arm
+            image: quay.io/pypa/manylinux_2_28_aarch64
     container:
-      image: quay.io/pypa/manylinux_2_28_x86_64
+      image: ${{ matrix.image }}
     timeout-minutes: 90
 
     steps:
@@ -55,8 +67,8 @@ jobs:
           mkdir -p src/api/python/helix/lib
           cp -L build/release/src/libhelix.so src/api/python/helix/lib/libhelix.so
           python -m build --wheel src/api/python --outdir raw_dist
-          wheel tags --remove --platform-tag linux_x86_64 raw_dist/*.whl
-          auditwheel repair --plat manylinux_2_28_x86_64 raw_dist/*.whl -w dist
+          wheel tags --remove --platform-tag "linux_${{ matrix.arch }}" raw_dist/*.whl
+          auditwheel repair --plat "${{ matrix.plat }}" raw_dist/*.whl -w dist
           ls -lh dist/
 
       - name: Smoke test installed wheel
@@ -78,7 +90,7 @@ jobs:
       - name: Upload wheel artifact
         uses: actions/upload-artifact@v4
         with:
-          name: wheel-linux-x86_64
+          name: wheel-linux-${{ matrix.arch }}
           path: dist/*.whl
           if-no-files-found: error
 
