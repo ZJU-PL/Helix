@@ -4,6 +4,7 @@
 # Build directories
 build/
 build-*/
+docs/_build/
 CMakeUserPresets.json
 
 .coverage

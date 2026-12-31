@@ -15,7 +15,7 @@ Running CHC Benchmarks
    ./build/release/src/helix -horn input.smt2
 
 Select an engine explicitly with ``-o chc.engine=<engine>`` or ``(set-option :chc.engine <engine>)``:
-``auto`` (default), ``portfolio``, ``cegar``, ``spacer``, ``symex``, ``kind``, ``tpa``, ``bit-ic3`` (alias: ``bit_ic3``), ``quic3``, ``ice``.
+``auto`` (default), ``portfolio``, ``cegar``, ``spacer``, ``symex``, ``kind``, ``tpa``, ``bit-ic3`` (alias: ``bit_ic3``), ``quic3``, ``ice``, ``symabs``.
 
 Engines & Techniques (``src/chc/``)
 -----------------------------------
@@ -46,6 +46,8 @@ Engines & Techniques (``src/chc/``)
      - QuIC3 quantified array IC3 (``:chc.quic3``, ``:chc.array-split``)
    * - ``engines/ice/``
      - HoIce-style ICE-DT learning engine for linear/non-linear CHCs over Int, Real, Bool, and ADTs (``:chc.ice``)
+   * - ``engines/symabs/``
+     - Symbolic abstraction engine using cutpoint LBE, Bourdoncle WTO widening/narrowing, SymBA/OMT abstraction over Interval/Zone/Octagon/Poly domains, demand-driven guard partitioning, and bidirectional concrete witness ``unsat`` probing (``:chc.symabs``, default ``false`` in portfolio; ``:chc.symabs-domain``, ``:chc.symabs-lbe``, ``:chc.symabs-widening-delay``, ``:chc.symabs-narrowing-iters``, ``:chc.symabs-max-oct-cluster``, ``:chc.symabs-partition-bits``)
    * - ``engines/symex/``
      - Bounded forward symbolic execution / BMC for fast counterexamples (``:chc.symex-max-depth``, ``:chc.symex-timeout-ms``)
 
@@ -72,4 +74,4 @@ Helix supports Z3/CHC-COMP commands:
 Key Options
 -----------
 
-See :doc:`Options Reference </options>` for all 17 ``:chc.*`` options.
+See :doc:`Options Reference </options>` for all 26 ``:chc.*`` options.

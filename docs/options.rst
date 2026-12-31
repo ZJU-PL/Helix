@@ -137,7 +137,7 @@ Production, Verification & Interactive Modes
    * - ``:core.minimize``
      - bool
      - ``false``
-     - Minimize returned unsat cores
+     - Minimize returned unsat cores to subset-minimal cores (aliases: ``core_minimize``, ``core-minimize``, ``opt.core_minimize``)
    * - ``:produce-unsat-assumptions``
      - bool
      - ``false``
@@ -511,6 +511,10 @@ Optimization (MaxSMT & OMT)
      - bool
      - ``false``
      - Disable destructive preprocessing/hardening for incremental callbacks (``push``/``pop`` worker reuse is always active)
+   * - ``:opt.validate``
+     - bool
+     - ``false``
+     - Validate models, objective bounds, box witnesses, and Pareto non-domination after ``optimize()``
 
 Constrained Horn Clauses (CHC / Horn)
 -------------------------------------
@@ -525,7 +529,7 @@ Constrained Horn Clauses (CHC / Horn)
    * - ``:chc.engine``
      - enum
      - ``"auto"``
-     - CHC engine: ``auto``, ``portfolio``, ``cegar``, ``spacer``, ``symex``, ``kind``, ``tpa``, ``bit-ic3`` (alias: ``bit_ic3``), ``quic3``, ``ice``
+     - CHC engine: ``auto``, ``portfolio``, ``cegar``, ``spacer``, ``symex``, ``kind``, ``tpa``, ``bit-ic3`` (alias: ``bit_ic3``), ``quic3``, ``ice``, ``symabs``
    * - ``:chc.preprocess``
      - bool
      - ``true``
@@ -590,6 +594,34 @@ Constrained Horn Clauses (CHC / Horn)
      - bool
      - ``true``
      - Enable ICE-DT learning engine in portfolio
+   * - ``:chc.symabs``
+     - bool
+     - ``false``
+     - Enable symbolic abstraction (``symabs``) engine in CHC portfolio
+   * - ``:chc.symabs-domain``
+     - enum
+     - ``"auto"``
+     - Symbolic abstraction domain: ``auto``, ``interval``, ``zone``, ``octagon``, or ``poly``
+   * - ``:chc.symabs-lbe``
+     - bool
+     - ``true``
+     - Enable cutpoint large-block encoding in ``symabs``
+   * - ``:chc.symabs-widening-delay``
+     - int
+     - ``2``
+     - Join iterations before widening in ``symabs`` (≥ 0)
+   * - ``:chc.symabs-narrowing-iters``
+     - int
+     - ``4``
+     - Descending narrowing passes in ``symabs`` (≥ 0)
+   * - ``:chc.symabs-max-oct-cluster``
+     - int
+     - ``8``
+     - Maximum numeric variables per Zone/Octagon cluster in ``symabs`` (≥ 1)
+   * - ``:chc.symabs-partition-bits``
+     - int
+     - ``3``
+     - Maximum state-partitioning bits (Bool params + demand-driven guards) in ``symabs`` (``0``..``6``, ``0`` = off)
    * - ``:chc.share-hints``
      - bool
      - ``true``
