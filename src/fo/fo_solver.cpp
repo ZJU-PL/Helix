@@ -350,6 +350,7 @@ void SaturationEngine::record_seen_clause(uint32_t cid) {
 void SaturationEngine::sync_sym_tables() {
     const size_t nsyms = arena_.num_syms();
     if (nsyms <= active_by_sym_.size()) return;
+    multi_fv_idx_.ensure_syms(nsyms);
     active_multi_by_sym_.resize(nsyms);
     active_by_sym_.resize(nsyms);
     unit_pred_by_sym_.resize(nsyms);

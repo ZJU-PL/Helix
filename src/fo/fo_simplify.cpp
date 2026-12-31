@@ -635,33 +635,66 @@ bool SaturationEngine::forward_simplify(FoClause& cl, bool& out_taut, bool& out_
         cl.proof_id = proof_->record_step("unit_resolution", fs_ur_pids_, cl.lits);
     }
 
-    // 3. Feature-Vector & Rarest-Symbol Indexed Multi-Literal Forward Subsumption (lengths 2..6).
-    if (cl.lits.size() >= 2 && cl.lits.size() <= 6 &&
-        (has_active_multi_ || !active_multi_nosym_.empty())) {
-        const ClauseFV target_fv =
+    // 3. Inline Feature-Vector & Rarest-Symbol Indexed Multi-Literal Forward Subsumption
+    //    and Subsumption Resolution (lengths 2..16), using exact CaDiCaL SATSubsumption
+    //    for wide clauses where bounded backtracking is incomplete.
+    if (cl.lits.size() >= 2 && cl.lits.size() <= 16 && multi_fv_idx_.has_entries()) {
+        ClauseFV target_fv =
             (!any_changed && cl.fv.num_lits == cl.lits.size())
                 ? cl.fv
                 : compute_clause_fv(arena_, cl.lits);
         size_t sub_checks = 0;
-        constexpr size_t kMaxSubChecks = 24;
-        auto scan_bucket = [&](const std::vector<uint32_t>& bucket) -> bool {
-            const size_t n = bucket.size();
-            const size_t limit = std::min<size_t>(n, 192);
-            for (size_t idx = 0; idx < limit; ++idx) {
-                uint32_t aid = bucket[n - 1 - idx];
-                if (aid == cl.id) continue;
-                const FoClause* ac = clauses_[aid].get();
-                if (!ac || ac->is_dead || !ac->is_active || ac->is_frozen) continue;
-                if (!fv_subsumes_possible(ac->fv, target_fv)) continue;
-                if (!splits_subset(ac->splits, cl.splits)) continue;
-                if (++sub_checks > kMaxSubChecks) return false;
-                if (clause_subsumes(arena_, *ac, cl)) {
-                    ++stats_.subsumptions;
-                    out_subsumed = true;
+        constexpr size_t kMaxSubChecks = 32;
+        auto check_sub = [&](const FoClause& pat, const FoClause& tgt) -> bool {
+            if (cfg_.enable_sat_subsumption && (pat.lits.size() >= 4 || tgt.lits.size() >= 5)) {
+                if (fo_sat_subsumes(arena_, pat.lits, tgt.lits)) {
+                    ++stats_.sat_subsumptions;
                     return true;
                 }
+                return false;
             }
-            return false;
+            return clause_subsumes(arena_, pat, tgt);
+        };
+        auto scan_fv_bucket = [&](const std::vector<ClauseFVIndex::Entry>& bucket) -> int {
+            const size_t n = bucket.size();
+            const size_t limit = std::min<size_t>(n, 256);
+            for (size_t idx = 0; idx < limit; ++idx) {
+                const ClauseFVIndex::Entry& e = bucket[n - 1 - idx];
+                if (e.cid == cl.id) continue;
+                const bool can_sub = fv_subsumes_possible(e.fv, target_fv);
+                const bool can_res = cfg_.enable_subsumption_resolution &&
+                                     !can_sub &&
+                                     fv_sub_res_possible(e.fv, target_fv);
+                if (!can_sub && !can_res) continue;
+                const FoClause* ac = clauses_[e.cid].get();
+                if (!ac || ac->is_dead || !ac->is_active || ac->is_frozen) continue;
+                if (!splits_subset(ac->splits, cl.splits)) continue;
+                if (++sub_checks > kMaxSubChecks) return 0;
+                if (can_sub && check_sub(*ac, cl)) {
+                    ++stats_.subsumptions;
+                    out_subsumed = true;
+                    return 1;
+                }
+                if (can_res) {
+                    size_t rem_idx = cl.lits.size();
+                    if (fo_sat_subsumption_resolve(arena_, ac->lits, cl.lits, rem_idx) &&
+                        rem_idx < cl.lits.size()) {
+                        ++stats_.subsumption_resolutions;
+                        cl.lits.erase(cl.lits.begin() + static_cast<std::ptrdiff_t>(rem_idx));
+                        cl.origins = merge_origins(cl.origins, ac->origins);
+                        if (proof_) {
+                            std::vector<uint32_t> sr_pids;
+                            if (cl.proof_id != kNoProofStep) sr_pids.push_back(cl.proof_id);
+                            if (ac->proof_id != kNoProofStep) sr_pids.push_back(ac->proof_id);
+                            cl.proof_id = proof_->record_step("subsumption_resolution", sr_pids, cl.lits);
+                        }
+                        any_changed = true;
+                        target_fv = compute_clause_fv(arena_, cl.lits);
+                        return 2;
+                    }
+                }
+            }
+            return 0;
         };
 
         std::array<FoSymId, 24> cl_syms{};
@@ -684,14 +717,32 @@ bool SaturationEngine::forward_simplify(FoClause& cl, bool& out_taut, bool& out_
             collect_fast(collect_fast, l.lhs);
             if (l.is_eq) collect_fast(collect_fast, l.rhs);
         }
+        bool resolved_in_fwd = false;
         for (size_t si = 0; si < n_syms; ++si) {
             if (sub_checks >= kMaxSubChecks) break;
-            const auto& b = active_multi_by_sym_[cl_syms[si]];
-            if (!b.empty() && scan_bucket(b)) return any_changed;
+            const auto& b = multi_fv_idx_.bucket_for_sym(cl_syms[si]);
+            if (b.empty()) continue;
+            int rc = scan_fv_bucket(b);
+            if (rc == 1) return any_changed;
+            if (rc == 2) { resolved_in_fwd = true; break; }
         }
-        if (sub_checks < kMaxSubChecks && !active_multi_nosym_.empty()) {
-            if (scan_bucket(active_multi_nosym_)) return any_changed;
+        if (!resolved_in_fwd && sub_checks < kMaxSubChecks && !multi_fv_idx_.nosym_bucket().empty()) {
+            int rc = scan_fv_bucket(multi_fv_idx_.nosym_bucket());
+            if (rc == 1) return any_changed;
+            if (rc == 2) resolved_in_fwd = true;
         }
+        // Targeted opposite-polarity predicate lookup for multi-literal forward subsumption resolution.
+        if (!resolved_in_fwd && cfg_.enable_subsumption_resolution && sub_checks < kMaxSubChecks) {
+            for (const FoLit& l : cl.lits) {
+                if (l.is_eq || sub_checks >= kMaxSubChecks) continue;
+                const auto& pb = multi_fv_idx_.pred_bucket(arena_.sym_of(l.lhs), !l.positive);
+                if (pb.empty()) continue;
+                int rc = scan_fv_bucket(pb);
+                if (rc == 1) return any_changed;
+                if (rc == 2) break;
+            }
+        }
+        if (cl.lits.empty()) return true;
     }
 
     if (any_changed) {
@@ -747,7 +798,9 @@ FoTermId SaturationEngine::rewrite_term_with_rule(FoTermId t, FoTermId g_lhs, Fo
 
 void SaturationEngine::backward_simplify(const FoClause& given, std::vector<GenClause>& requeue) {
     const bool is_unit = (given.lits.size() == 1);
-    const bool can_bwd_sub = (given.lits.size() <= 4);
+    const bool can_bwd_sub = (given.lits.size() <= 12);
+    const bool can_bwd_sub_res = cfg_.enable_subsumption_resolution &&
+                                 given.lits.size() >= 2 && given.lits.size() <= 8;
     const bool can_bwd_demod_l =
         is_unit && given.lits[0].is_eq && given.lits[0].positive && !is_var(given.lits[0].lhs);
     const bool can_bwd_demod_r =
@@ -765,17 +818,49 @@ void SaturationEngine::backward_simplify(const FoClause& given, std::vector<GenC
     const bool unit_pos = is_unit ? given.lits[0].positive : false;
     const bool unit_eq = is_unit ? given.lits[0].is_eq : false;
 
+    auto bwd_check_sub = [&](const FoClause& pat, const FoClause& tgt) -> bool {
+        if (cfg_.enable_sat_subsumption && (pat.lits.size() >= 4 || tgt.lits.size() >= 5)) {
+            if (fo_sat_subsumes(arena_, pat.lits, tgt.lits)) {
+                ++stats_.sat_subsumptions;
+                return true;
+            }
+            return false;
+        }
+        return clause_subsumes(arena_, pat, tgt);
+    };
+
     auto process_candidate = [&](uint32_t aid) {
         FoClause* ac = clauses_[aid].get();
         if (!ac || ac->is_dead || !ac->is_active || ac->is_frozen) return;
         if (!splits_subset(given.splits, ac->splits)) return;
 
         if (can_bwd_sub && fv_subsumes_possible(given.fv, ac->fv) &&
-            clause_subsumes(arena_, given, *ac)) {
+            bwd_check_sub(given, *ac)) {
             ++stats_.subsumptions;
             ac->is_dead = true;
             ac->is_active = false;
             return;
+        }
+        if (can_bwd_sub_res && ac->lits.size() >= given.lits.size() &&
+            fv_sub_res_possible(given.fv, ac->fv)) {
+            size_t rem_idx = ac->lits.size();
+            if (fo_sat_subsumption_resolve(arena_, given.lits, ac->lits, rem_idx) &&
+                rem_idx < ac->lits.size()) {
+                ++stats_.subsumption_resolutions;
+                bwd_kept_.clear();
+                for (size_t li = 0; li < ac->lits.size(); ++li) {
+                    if (li != rem_idx) bwd_kept_.push_back(ac->lits[li]);
+                }
+                ac->is_dead = true;
+                ac->is_active = false;
+                std::vector<uint32_t> pp;
+                if (proof_) pp = {ac->proof_id, given.proof_id};
+                requeue.push_back(GenClause{
+                    std::vector<FoLit>(bwd_kept_.begin(), bwd_kept_.end()),
+                    ac->splits, merge_origins(ac->origins, given.origins),
+                    "subsumption_resolution", std::move(pp)});
+                return;
+            }
         }
         if (is_unit && ac->lits.size() >= 2) {
             // Fast FV pre-filter before scanning literals for backward unit resolution!
@@ -918,6 +1003,7 @@ void SaturationEngine::compact_dead_indices(uint32_t protected_gid) {
     sweep_ids(active_clauses_, is_live);
     sweep_ids(active_multi_nosym_, is_live);
     sweep_ids(unit_eq_var_, is_live_unit);
+    multi_fv_idx_.compact(is_live);
     for (auto& v : active_by_sym_) sweep_ids(v, is_live);
     for (auto& v : active_multi_by_sym_) sweep_ids(v, is_live);
     for (auto& v : unit_pred_by_sym_) sweep_ids(v, is_live_unit);

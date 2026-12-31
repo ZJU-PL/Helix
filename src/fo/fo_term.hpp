@@ -140,6 +140,17 @@ public:
         ++size_;
     }
 
+    template <typename Fn>
+    void for_each(Fn&& fn) const {
+        const size_t n_in = size_ < kInlineCap ? size_ : kInlineCap;
+        for (size_t i = 0; i < n_in; ++i) {
+            fn(inline_buf_[i].first, inline_buf_[i].second);
+        }
+        for (const auto& kv : overflow_) {
+            fn(kv.first, kv.second);
+        }
+    }
+
 private:
     std::array<std::pair<FoTermId, FoTermId>, kInlineCap> inline_buf_{};
     std::vector<std::pair<FoTermId, FoTermId>> overflow_;

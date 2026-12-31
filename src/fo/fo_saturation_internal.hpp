@@ -2,6 +2,7 @@
 
 #include "fo/fo_arith.hpp"
 #include "fo/fo_index.hpp"
+#include "fo/fo_sat_subsumption.hpp"
 #include "fo/fo_solver.hpp"
 
 #include <chrono>
@@ -267,6 +268,7 @@ private:
     bool hit_step_cap_ = false;
 
     // Flat O(1) FoSymId-indexed tables.
+    ClauseFVIndex multi_fv_idx_;
     std::vector<std::vector<uint32_t>> active_multi_by_sym_;
     std::vector<std::vector<uint32_t>> active_by_sym_;
     std::vector<std::vector<uint32_t>> unit_pred_by_sym_;

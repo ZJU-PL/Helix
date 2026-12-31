@@ -9,6 +9,7 @@ target_sources(helix_fo PRIVATE
     fo_sine.cpp
     fo_avatar.cpp
     fo_index.cpp
+    fo_sat_subsumption.cpp
     fo_simplify.cpp
     fo_infer.cpp
     fo_inproc_induct.cpp

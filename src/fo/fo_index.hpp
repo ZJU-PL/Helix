@@ -334,6 +334,98 @@ struct NegEqEntry {
     uint32_t lit_idx = 0;
 };
 
+// Compact Feature-Vector & Head-Symbol Clause Index (Vampire FV-index / CodeTree-inspired)
+// for multi-literal forward/backward subsumption and subsumption resolution.
+// Stores `ClauseFV` inline right beside `cid` to reject non-matching clauses with zero
+// pointer chasing into `clauses_[cid]`.
+class ClauseFVIndex {
+public:
+    struct Entry {
+        uint32_t cid = 0;
+        ClauseFV fv;
+    };
+
+    void ensure_syms(size_t n_syms) {
+        if (n_syms > by_sym_.size()) by_sym_.resize(n_syms);
+        if (n_syms > pos_pred_.size()) pos_pred_.resize(n_syms);
+        if (n_syms > neg_pred_.size()) neg_pred_.resize(n_syms);
+    }
+
+    bool has_entries() const noexcept { return has_any_ || !nosym_.empty(); }
+
+    void insert(const FoTermArena& arena,
+                const FoClause& c,
+                const std::vector<FoSymId>& clause_syms) {
+        Entry e{c.id, c.fv};
+        if (clause_syms.empty()) {
+            nosym_.push_back(e);
+        } else {
+            FoSymId rarest = clause_syms[0];
+            uint32_t min_f = arena.sym_info(rarest).freq;
+            for (size_t i = 1; i < clause_syms.size(); ++i) {
+                uint32_t f = arena.sym_info(clause_syms[i]).freq;
+                if (f < min_f) {
+                    min_f = f;
+                    rarest = clause_syms[i];
+                }
+            }
+            if (rarest >= by_sym_.size()) by_sym_.resize(static_cast<size_t>(rarest) + 1);
+            by_sym_[rarest].push_back(e);
+            has_any_ = true;
+        }
+        // Index predicate heads by polarity for fast multi-literal subsumption resolution lookup.
+        for (const FoLit& l : c.lits) {
+            if (l.is_eq) continue;
+            const FoSymId psym = arena.sym_of(l.lhs);
+            auto& tbl = l.positive ? pos_pred_ : neg_pred_;
+            if (psym >= tbl.size()) tbl.resize(static_cast<size_t>(psym) + 1);
+            if (tbl[psym].empty() || tbl[psym].back().cid != c.id) {
+                tbl[psym].push_back(e);
+            }
+        }
+    }
+
+    const std::vector<Entry>& bucket_for_sym(FoSymId s) const noexcept {
+        static const std::vector<Entry> kEmpty;
+        return (s < by_sym_.size()) ? by_sym_[s] : kEmpty;
+    }
+
+    const std::vector<Entry>& nosym_bucket() const noexcept { return nosym_; }
+
+    // Clauses containing predicate `psym` with polarity `want_positive`.
+    const std::vector<Entry>& pred_bucket(FoSymId psym, bool want_positive) const noexcept {
+        static const std::vector<Entry> kEmpty;
+        const auto& tbl = want_positive ? pos_pred_ : neg_pred_;
+        return (psym < tbl.size()) ? tbl[psym] : kEmpty;
+    }
+
+    template <typename Pred>
+    void compact(Pred&& is_live_cid) {
+        auto sweep = [&](std::vector<Entry>& v) -> bool {
+            if (v.empty()) return false;
+            v.erase(std::remove_if(v.begin(), v.end(),
+                                   [&](const Entry& e) { return !is_live_cid(e.cid); }),
+                    v.end());
+            return !v.empty();
+        };
+        bool any = false;
+        for (auto& v : by_sym_) {
+            if (sweep(v)) any = true;
+        }
+        sweep(nosym_);
+        for (auto& v : pos_pred_) sweep(v);
+        for (auto& v : neg_pred_) sweep(v);
+        has_any_ = any;
+    }
+
+private:
+    std::vector<std::vector<Entry>> by_sym_;
+    std::vector<Entry> nosym_;
+    std::vector<std::vector<Entry>> pos_pred_;
+    std::vector<std::vector<Entry>> neg_pred_;
+    bool has_any_ = false;
+};
+
 struct GenClause {
     std::vector<FoLit> lits;
     std::vector<uint32_t> splits;

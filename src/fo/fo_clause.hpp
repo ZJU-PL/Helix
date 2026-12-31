@@ -45,6 +45,12 @@ inline bool fv_subsumes_possible(const ClauseFV& pat, const ClauseFV& tgt) noexc
            (pat.sym_bloom & ~tgt.sym_bloom) == 0ULL;
 }
 
+inline bool fv_sub_res_possible(const ClauseFV& pat, const ClauseFV& tgt) noexcept {
+    return pat.num_lits >= 2 &&
+           pat.num_lits <= tgt.num_lits &&
+           (pat.sym_bloom & ~tgt.sym_bloom) == 0ULL;
+}
+
 struct FoClause {
     uint32_t id = 0;
     uint32_t age = 0;

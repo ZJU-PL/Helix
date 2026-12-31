@@ -64,6 +64,10 @@ void SaturationEngine::activate_clause(uint32_t cid) {
             index_unit_clause(cid);
         }
     } else {
+        if (c->lits.size() <= 16) {
+            multi_fv_idx_.insert(arena_, *c, act_csyms_);
+            has_active_multi_ = true;
+        }
         if (c->lits.size() <= 8) {
             if (act_csyms_.empty()) {
                 active_multi_nosym_.push_back(cid);

@@ -1,6 +1,7 @@
 #include "fo/fo_clause.hpp"
 
 #include "fo/fo_arith.hpp"
+#include "fo/fo_sat_subsumption.hpp"
 
 #include <algorithm>
 #include <array>
@@ -183,6 +184,11 @@ void condense_clause_lits(FoTermArena& arena, std::vector<FoLit>& lits) {
                 }
             }
         }
+    }
+    // Full multi-literal condensation fallback (handles simultaneous multi-literal matches
+    // that pairwise single-match condensation cannot detect).
+    if (lits.size() >= 3 && lits.size() <= 12) {
+        (void)detail::fo_sat_condense(arena, lits, 12);
     }
 }
 

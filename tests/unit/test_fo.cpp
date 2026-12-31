@@ -1,6 +1,7 @@
 #include "test_helpers.hpp"
 
 #include "fo/fo_clausifier.hpp"
+#include "fo/fo_sat_subsumption.hpp"
 #include "fo/fo_solver.hpp"
 #include "fo/fo_term.hpp"
 #include "tptp/tptp_parser.hpp"
@@ -1401,6 +1402,163 @@ static void test_fo_memory_watermark_and_compaction() {
     ++g_passed;
 }
 
+static void test_fo_sat_subsumption_res_and_condensation() {
+    fo::FoTermArena arena;
+    fo::FoSortId sU = arena.add_sort("U");
+    fo::FoSymId a = arena.add_sym("a", {}, sU, false, false, false);
+    fo::FoSymId b = arena.add_sym("b", {}, sU, false, false, false);
+    fo::FoSymId c = arena.add_sym("c", {}, sU, false, false, false);
+    fo::FoSymId d = arena.add_sym("d", {}, sU, false, false, false);
+    fo::FoSymId P = arena.add_sym("P", {sU, sU}, sU, true, false, false);
+    fo::FoSymId Q = arena.add_sym("Q", {sU}, sU, true, false, false);
+    fo::FoSymId R = arena.add_sym("R", {sU}, sU, true, false, false);
+
+    fo::FoTermId ca = arena.mk_const(a);
+    fo::FoTermId cb = arena.mk_const(b);
+    fo::FoTermId cc = arena.mk_const(c);
+    fo::FoTermId cd = arena.mk_const(d);
+    fo::FoTermId x = fo::make_var(sU, 0);
+    fo::FoTermId y = fo::make_var(sU, 1);
+    fo::FoTermId z = fo::make_var(sU, 2);
+    fo::FoTermId w = fo::make_var(sU, 3);
+
+    auto litP = [&](bool pos, fo::FoTermId u, fo::FoTermId v) {
+        const fo::FoTermId args[2] = {u, v};
+        return fo::FoLit{pos, false, arena.mk_app(P, args), fo::kNullTerm};
+    };
+    auto litQ = [&](bool pos, fo::FoTermId u) {
+        const fo::FoTermId args[1] = {u};
+        return fo::FoLit{pos, false, arena.mk_app(Q, args), fo::kNullTerm};
+    };
+    auto litR = [&](bool pos, fo::FoTermId u) {
+        const fo::FoTermId args[1] = {u};
+        return fo::FoLit{pos, false, arena.mk_app(R, args), fo::kNullTerm};
+    };
+    auto litEq = [&](bool pos, fo::FoTermId u, fo::FoTermId v) {
+        return fo::FoLit{pos, true, u, v};
+    };
+
+    // 1. Exact SAT subsumption (including equality symmetry & wide clause match)
+    {
+        std::vector<fo::FoLit> pat{
+            litP(true, x, y),
+            litP(true, y, z),
+            litP(true, z, w),
+            litEq(true, x, w),
+        };
+        std::vector<fo::FoLit> tgt_ok{
+            litP(true, ca, cb),
+            litP(true, cb, cc),
+            litP(true, cc, cd),
+            litEq(true, cd, ca), // swapped orientation!
+            litQ(true, ca),
+        };
+        std::vector<fo::FoLit> tgt_bad{
+            litP(true, ca, cb),
+            litP(true, cb, cc),
+            litP(true, cc, cd),
+            litEq(true, cc, ca), // inconsistent w: cc != cd
+            litQ(true, ca),
+        };
+        fo::FoClause pc, tc_ok, tc_bad;
+        pc.lits = pat;
+        tc_ok.lits = tgt_ok;
+        tc_bad.lits = tgt_bad;
+        CHECK(fo::detail::fo_sat_subsumes(arena, pat, tgt_ok));
+        CHECK(fo::clause_subsumes(arena, pc, tc_ok));
+        CHECK(!fo::detail::fo_sat_subsumes(arena, pat, tgt_bad));
+        CHECK(!fo::clause_subsumes(arena, pc, tc_bad));
+    }
+
+    // 2. Multi-literal SAT Subsumption Resolution (predicate + equality symmetry + conflict reject)
+    {
+        // pat: P(x, a) | Q(x)
+        // tgt: ~P(b, a) | Q(b) | R(b)  ==> removes ~P(b, a) (idx 0)
+        std::vector<fo::FoLit> pat{litP(true, x, ca), litQ(true, x)};
+        std::vector<fo::FoLit> tgt{litP(false, cb, ca), litQ(true, cb), litR(true, cb)};
+        size_t rem = tgt.size();
+        CHECK(fo::detail::fo_sat_subsumption_resolve(arena, pat, tgt, rem));
+        CHECK(rem == 0);
+
+        // Conflicting variable binding: ~P(b, a) | Q(c) | R(b) => MUST return false
+        std::vector<fo::FoLit> tgt_conflict{litP(false, cb, ca), litQ(true, cc), litR(true, cb)};
+        CHECK(!fo::detail::fo_sat_subsumption_resolve(arena, pat, tgt_conflict, rem));
+
+        // Equality-symmetry resolution: (x = a | Q(x)) vs (a != b | Q(b) | R(b)) => removes a != b (idx 0)
+        std::vector<fo::FoLit> epat{litEq(true, x, ca), litQ(true, x)};
+        std::vector<fo::FoLit> etgt{litEq(false, ca, cb), litQ(true, cb), litR(true, cb)};
+        CHECK(fo::detail::fo_sat_subsumption_resolve(arena, epat, etgt, rem));
+        CHECK(rem == 0);
+
+        // Negative collapse: (~P(x, a) | ~P(y, a) | Q(x)) vs (P(b, a) | Q(b) | R(c)) => removes P(b, a) (idx 0)
+        std::vector<fo::FoLit> npat{litP(false, x, ca), litP(false, y, ca), litQ(true, x)};
+        std::vector<fo::FoLit> ntgt{litP(true, cb, ca), litQ(true, cb), litR(true, cc)};
+        CHECK(fo::detail::fo_sat_subsumption_resolve(arena, npat, ntgt, rem));
+        CHECK(rem == 0);
+    }
+
+    // 3. Full multi-literal condensation (removes redundant literal while preserving non-redundant clauses)
+    {
+        std::vector<fo::FoLit> cond{
+            litP(true, x, y),
+            litP(true, y, x),
+            litP(true, x, x),
+        };
+        CHECK(fo::detail::fo_sat_condense(arena, cond));
+        CHECK(cond.size() == 1);
+        CHECK(cond[0] == litP(true, x, x));
+
+        std::vector<fo::FoLit> irred{
+            litP(true, x, y),
+            litQ(true, x),
+            litR(true, y),
+        };
+        CHECK(!fo::detail::fo_sat_condense(arena, irred));
+        CHECK(irred.size() == 3);
+    }
+
+    // 4. End-to-end FoSolver with proof trace + UNSAT core exercising subsumption resolution
+    {
+        helix_test::SilentLogger log;
+        OptionMap opts(log, false);
+        opts.set(":print-success", false);
+        opts.set(":produce-assertions", true);
+        HelixSolver hs(opts);
+        std::ostringstream out;
+        SMTLIB2Parser parser(hs, opts, out);
+        parser.parse_string(R"(
+            (set-logic UF)
+            (declare-sort U 0)
+            (declare-fun P (U U) Bool)
+            (declare-fun Q (U) Bool)
+            (declare-fun R (U) Bool)
+            (declare-fun Noise (U) Bool)
+            (declare-const a U) (declare-const b U)
+            (assert (Noise a))                                                       ; 0: noise
+            (assert (forall ((x U)) (or (P x a) (Q x))))                             ; 1: needed
+            (assert (or (not (P b a)) (Q b) (R b)))                                  ; 2: needed (sub-res -> Q(b)|R(b))
+            (assert (not (Q b)))                                                     ; 3: needed
+            (assert (not (R b)))                                                     ; 4: needed
+        )");
+        fo::FoConfig cfg;
+        cfg.enable_sat_subsumption = true;
+        cfg.enable_subsumption_resolution = true;
+        cfg.enable_proof_trace = true;
+        fo::FoSolver fo(cfg);
+        TimeoutHandler to;
+        to.set_timeout_ms(1500);
+        CHECK(fo.solve(hs.theory(), hs.get_assertions(), false, &to) == LBool::UNSAT);
+        const auto& core = fo.used_assertion_indices();
+        CHECK(std::find(core.begin(), core.end(), 0u) == core.end());
+        CHECK(fo.has_proof_trace());
+        std::string tstp = fo.format_tstp_proof("sat_sub_res_test");
+        validate_tstp_proof_dag(tstp);
+    }
+
+    std::cout << "[PASS] test_fo_sat_subsumption_res_and_condensation\n";
+    ++g_passed;
+}
+
 int run_fo_tests() {
     g_passed = 0;
     test_fo_kbo_and_unification();
@@ -1420,6 +1578,7 @@ int run_fo_tests() {
     test_fo_epr_cnf_unsat_and_multislice();
     test_fo_ine_int_real_boundary_and_soundness();
     test_fo_memory_watermark_and_compaction();
+    test_fo_sat_subsumption_res_and_condensation();
     std::cout << "All " << g_passed << " fo unit tests passed!\n";
     return 0;
 }

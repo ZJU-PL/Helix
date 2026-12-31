@@ -33,6 +33,8 @@ struct FoConfig {
     bool otter_passive_units = false; // Otter-like immediate demodulation/subsumption from passive units
     bool enable_gve = true;           // Gaussian Variable Elimination on linear Int/Real disequalities
     bool enable_ine = true;           // Bounded Linear Inequality Elimination (Fourier-Motzkin)
+    bool enable_sat_subsumption = true; // Exact CaDiCaL-backed multi-literal subsumption (wide clauses)
+    bool enable_subsumption_resolution = true; // Multi-literal forward/backward subsumption resolution
     bool enable_subterm_abstraction = true; // Bounded subterm abstraction on mixed UF + arithmetic
     bool enable_inproc_induct = true; // In-processing induction on derived ground ADT/Int goals
     bool enable_proof_trace = false;  // Lightweight derivation DAG / TSTP proof recording (OFF by default)
@@ -49,6 +51,8 @@ struct FoStats {
     uint64_t generated_clauses = 0;
     uint64_t demodulations = 0;
     uint64_t subsumptions = 0;
+    uint64_t sat_subsumptions = 0;
+    uint64_t subsumption_resolutions = 0;
     uint64_t duplicates_dropped = 0;
     uint64_t ur_resolutions = 0;
     uint64_t ext_resolutions = 0;
