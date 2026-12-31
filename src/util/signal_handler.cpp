@@ -9,6 +9,19 @@
 #define HELIX_HAS_POSIX_SIGNALS 0
 #endif
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#define HELIX_HAS_WIN32_SIGNALS 1
+#else
+#define HELIX_HAS_WIN32_SIGNALS 0
+#endif
+
 namespace helix {
 
 namespace {
@@ -57,6 +70,28 @@ void helix_signal_trampoline(int signum) noexcept {
             break;
     }
 }
+#elif HELIX_HAS_WIN32_SIGNALS
+bool g_win_installed = false;
+
+BOOL WINAPI helix_console_ctrl_handler(DWORD ctrl_type) noexcept {
+    switch (ctrl_type) {
+        case CTRL_C_EVENT:
+        case CTRL_BREAK_EVENT:
+        case CTRL_CLOSE_EVENT:
+        case CTRL_LOGOFF_EVENT:
+        case CTRL_SHUTDOWN_EVENT: {
+            if (g_signal_count > 0) {
+                return FALSE;
+            }
+            g_signal_count = 1;
+            g_signal_received = SIGINT;
+            g_cancel_flag = 1;
+            return TRUE;
+        }
+        default:
+            return FALSE;
+    }
+}
 #endif
 
 } // namespace
@@ -69,6 +104,12 @@ int SignalHandler::canonical_exit_code(int signum) noexcept {
         case SIGINT:  return EXIT_SIGINT;
         case SIGTERM: return EXIT_SIGTERM;
         default:      return 128 + signum;
+    }
+#elif HELIX_HAS_WIN32_SIGNALS
+    switch (signum) {
+        case SIGINT:  return EXIT_SIGINT;
+        case SIGTERM: return EXIT_SIGTERM;
+        default:      return signum ? (128 + signum) : 0;
     }
 #else
     return signum ? (128 + signum) : 0;
@@ -92,6 +133,12 @@ void SignalHandler::install() noexcept {
     ::sigaction(SIGALRM, &sa, &g_prev_alrm);
     ::sigaction(SIGXCPU, &sa, &g_prev_xcpu);
     g_installed = true;
+#elif HELIX_HAS_WIN32_SIGNALS
+    if (g_win_installed) return;
+    reset_flags();
+    if (SetConsoleCtrlHandler(helix_console_ctrl_handler, TRUE)) {
+        g_win_installed = true;
+    }
 #endif
 }
 
@@ -103,6 +150,10 @@ void SignalHandler::restore() noexcept {
     ::sigaction(SIGALRM, &g_prev_alrm, nullptr);
     ::sigaction(SIGXCPU, &g_prev_xcpu, nullptr);
     g_installed = false;
+#elif HELIX_HAS_WIN32_SIGNALS
+    if (!g_win_installed) return;
+    SetConsoleCtrlHandler(helix_console_ctrl_handler, FALSE);
+    g_win_installed = false;
 #endif
 }
 

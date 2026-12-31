@@ -950,7 +950,14 @@ bool PortfolioDriver::run_pool(const PortfolioStrategy& strategy,
                                const std::function<void()>& continue_trailing,
                                uint64_t remaining_budget_ms) {
 #ifndef HELIX_HAS_POSIX_FORK
-    (void)strategy;
+    // Non-POSIX platforms (e.g., Windows) fall back cleanly to single-process execution
+    // using the highest-priority strategy stage.
+    if (!strategy.stages.empty()) {
+        for (const auto& [k, v] : strategy.stages[0].options) {
+            options_.set_from_string(k, v);
+            solver_.set_option(k, options_.get(k));
+        }
+    }
     (void)continue_trailing;
     (void)remaining_budget_ms;
     return false;

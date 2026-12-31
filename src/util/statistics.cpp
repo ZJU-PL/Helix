@@ -15,10 +15,12 @@ namespace helix {
 
 namespace {
 
+#if HELIX_HAS_RUSAGE
 int64_t timeval_to_ns(const struct timeval& tv) noexcept {
     return static_cast<int64_t>(tv.tv_sec) * 1000000000LL +
            static_cast<int64_t>(tv.tv_usec) * 1000LL;
 }
+#endif
 
 std::string to_smtlib_key(std::string_view name) {
     std::string out;

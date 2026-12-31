@@ -87,12 +87,15 @@ if(HELIX_BUILD_SHARED)
             helix_core
             helix_warnings
     )
+    if(WIN32)
+        set_target_properties(helix_shared PROPERTIES PREFIX "")
+    endif()
     if(APPLE)
         target_link_options(helix_shared PRIVATE
             "LINKER:-exported_symbol,_Helix_*"
             "LINKER:-exported_symbol,_helix_version_string"
         )
-    elseif(UNIX)
+    elseif(UNIX OR MINGW)
         target_link_options(helix_shared PRIVATE "LINKER:--exclude-libs,ALL")
     endif()
     helix_apply_std_pch(helix_shared)
