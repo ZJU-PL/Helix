@@ -417,6 +417,56 @@ static void test_tidy_quantifiers() {
     ++g_passed;
 }
 
+static void test_dpll_timeout_during_final_check() {
+    struct TriggerTermReq final : TerminationRequest {
+        bool expired = false;
+        bool cancelled = false;
+        bool is_termination_requested() const override { return expired || cancelled; }
+        bool is_cancelled() const noexcept override { return cancelled; }
+    };
+    struct AbortingFinalTheory final : ITheory {
+        TriggerTermReq& req;
+        bool set_cancel = false;
+        explicit AbortingFinalTheory(TriggerTermReq& r, bool cancel) : req(r), set_cancel(cancel) {}
+        Clause* set_literal(Literal) override { return nullptr; }
+        void backtrack_literal(Literal) override {}
+        Clause* final_check() override {
+            if (set_cancel) req.cancelled = true;
+            else req.expired = true;
+            return nullptr; // Simulates LinArSolve/CClosure aborting early on termination request
+        }
+    };
+
+    // Timeout during final_check() must never declare COMPLETE (SAT).
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        DefaultLogger logger;
+        TriggerTermReq req;
+        DPLLEngine eng(th, logger, &req);
+        AbortingFinalTheory mock_th(req, /*cancel=*/false);
+        eng.add_theory(&mock_th);
+        CHECK(eng.solve());
+        CHECK(eng.get_completeness() == DPLLEngine::INCOMPLETE_TIMEOUT);
+    }
+
+    // Cancellation during final_check() must report INCOMPLETE_CANCELLED.
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        DefaultLogger logger;
+        TriggerTermReq req;
+        DPLLEngine eng(th, logger, &req);
+        AbortingFinalTheory mock_th(req, /*cancel=*/true);
+        eng.add_theory(&mock_th);
+        CHECK(eng.solve());
+        CHECK(eng.get_completeness() == DPLLEngine::INCOMPLETE_CANCELLED);
+    }
+
+    std::cout << "[PASS] test_dpll_timeout_during_final_check\n";
+    ++g_passed;
+}
+
 int run_dpll_preproc_tests() {
     test_truth_table3();
     test_dpll_binary_watches_and_pop();
@@ -425,6 +475,7 @@ int run_dpll_preproc_tests() {
     test_nia_bv_under_approx();
     test_deep_implication_clause_minimization();
     test_tidy_quantifiers();
+    test_dpll_timeout_during_final_check();
     std::cout << "All " << g_passed << " dpll/preproc tests passed!\n";
     return 0;
 }

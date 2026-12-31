@@ -1132,8 +1132,16 @@ Clause* CClosure::process_merge_queue() {
     size_t head = 0;
     while (head < merge_queue_.size()) {
         if ((head & 255u) == 0 && engine_.is_termination_requested()) {
-            merge_queue_.clear();
-            pending_ext_arena_.clear();
+            if (engine_.get_decide_level() == 0) {
+                // Preserve unprocessed level-0 merges so a later check-sat resumes them cleanly.
+                if (head > 0) {
+                    merge_queue_.erase(merge_queue_.begin(),
+                                       merge_queue_.begin() + static_cast<ptrdiff_t>(head));
+                }
+            } else {
+                merge_queue_.clear();
+                pending_ext_arena_.clear();
+            }
             return nullptr;
         }
         const PendingMerge pm = merge_queue_[head++];

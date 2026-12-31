@@ -2068,15 +2068,18 @@ bool DPLLEngine::solve() {
     }
 
     // 5. Main CDCL(T) loop
+    auto abort_on_termination = [&]() -> bool {
+        if (!is_termination_requested()) [[likely]] return false;
+        const bool cancelled = stop_requested_ || (term_req_ && term_req_->is_cancelled());
+        completeness_ = cancelled ? INCOMPLETE_CANCELLED : INCOMPLETE_TIMEOUT;
+        for (ITheory* th : theories_) th->end_check();
+        return true;
+    };
+
     Clause* pending_conflict = nullptr;
     while (true) {
         ++resource_used_;
-        if (is_termination_requested()) [[unlikely]] {
-            const bool cancelled = stop_requested_ || (term_req_ && term_req_->is_cancelled());
-            completeness_ = cancelled ? INCOMPLETE_CANCELLED : INCOMPLETE_TIMEOUT;
-            for (ITheory* th : theories_) th->end_check();
-            return true;
-        }
+        if (abort_on_termination()) [[unlikely]] return true;
 
         Clause* conflict = pending_conflict;
         pending_conflict = nullptr;
@@ -2096,6 +2099,7 @@ bool DPLLEngine::solve() {
                 }
             }
         }
+        if (!conflict && abort_on_termination()) [[unlikely]] return true;
 
         if (conflict) {
             int bt = -1;
@@ -2157,6 +2161,7 @@ bool DPLLEngine::solve() {
             final_conflict = conflict_clause_;
             conflict_clause_ = nullptr;
         }
+        if (!final_conflict && abort_on_termination()) [[unlikely]] return true;
         if (final_conflict) {
             int bt = -1;
             Clause* learnt = analyze_conflict(final_conflict, bt);
@@ -2226,6 +2231,10 @@ bool DPLLEngine::solve() {
             }
         }
         if (more) continue;
+
+        // Absolute soundness barrier: never declare SAT if termination (timeout/cancel/rlimit)
+        // fired during final theory checks, since theories abort early returning nullptr.
+        if (abort_on_termination()) [[unlikely]] return true;
 
         // Satisfiable (or incomplete)!
         int comp = COMPLETE;
