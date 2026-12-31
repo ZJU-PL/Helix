@@ -1,0 +1,11 @@
+; @args: chc.engine=symabs chc.symabs_domain=zone chc.preprocess=false
+(set-logic HORN)
+(declare-fun Inv (Int Int Int) Bool)
+(assert (forall ((n Int)) (=> (>= n 0) (Inv 0 0 n))))
+(assert (forall ((i Int) (j Int) (n Int))
+    (=> (and (Inv i j n) (< j n)) (Inv (+ i 1) (+ j 1) n))))
+(assert (forall ((i Int) (j Int) (n Int))
+    (=> (and (Inv i j n) (< j n)) (Inv i (+ j 1) n))))
+(assert (forall ((i Int) (j Int) (n Int))
+    (=> (and (Inv i j n) (or (< i 0) (> i j) (> j n))) false)))
+(check-sat)

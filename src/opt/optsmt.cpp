@@ -368,7 +368,8 @@ OptSmtResult optimize_int_max_search(HelixSolver& s, Term* obj, const OptSmtConf
     bool have_model = false;
     ScopedOptBudget budget(s, cfg.timeout_ms);
 
-    const bool simplex_ok = pure_linear_safe || is_simplex_linear_problem(s.get_assertions(), obj);
+    const bool simplex_ok = pure_linear_safe ||
+                            (s.options().produce_assertions() && is_simplex_linear_problem(s.get_assertions(), obj));
     const bool needs_vertex_check = !pure_linear_safe;
 
     auto verify_combined_unbounded_int = [&](BigInt& cur_best) -> bool {
@@ -680,7 +681,8 @@ OptSmtResult optimize_real_max(HelixSolver& s, Term* obj, const OptSmtConfig& cf
         return vals;
     };
 
-    const bool simplex_ok = pure_linear_safe || is_simplex_linear_problem(s.get_assertions(), obj);
+    const bool simplex_ok = pure_linear_safe ||
+                            (s.options().produce_assertions() && is_simplex_linear_problem(s.get_assertions(), obj));
     const bool needs_vertex_check = !pure_linear_safe;
 
     enum class SliceStatus : uint8_t { FAILED = 0, OPTIMAL = 1, UNBOUNDED = 2, INTERRUPTED = 3 };
@@ -1577,7 +1579,9 @@ OptSmtResult optimize_objective(HelixSolver& s,
     Term* max_obj = is_max ? obj : mk_neg_term(th, obj);
     OptSmtResult raw;
     std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_asserts;
-    for (Term* a : s.get_assertions()) seen_asserts.insert(a);
+    if (s.options().produce_assertions()) {
+        for (Term* a : s.get_assertions()) seen_asserts.insert(a);
+    }
     while (true) {
         std::vector<Term*> extra;
         if (is_bv) {
@@ -1598,7 +1602,8 @@ OptSmtResult optimize_objective(HelixSolver& s,
             }
         }
         if (added_new) {
-            pure_linear_safe = is_pure_linear_problem(s.get_assertions(), obj);
+            pure_linear_safe =
+                s.options().produce_assertions() && is_pure_linear_problem(s.get_assertions(), obj);
             continue;
         }
         break;

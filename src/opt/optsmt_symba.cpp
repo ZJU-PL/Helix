@@ -31,6 +31,7 @@ SymbaBoxResult optimize_box_symba(HelixSolver& s,
         bool pure_lin = false;
         bool closed = false;
         bool force_fallback = false;
+        bool has_initial_bound = false;
         OptValue best = OptValue::neg_inf();
         uint32_t stagnant_steps = 0;
         uint32_t global_iters = 0;
@@ -39,6 +40,23 @@ SymbaBoxResult optimize_box_symba(HelixSolver& s,
     std::vector<SymbaItem> items(n);
     std::vector<size_t> arith_idxs;
     static uint64_t symba_ctr = 0;
+    auto finalize_item = [&](size_t i, LBool st, const OptValue& raw_lo, const OptValue& raw_hi,
+                             const std::string& reason = "") {
+        auto& it = items[i];
+        it.closed = true;
+        out.results[i].status = st;
+        out.results[i].reason_unknown = reason;
+        OptValue lo = adjust_result_val(raw_lo, it.is_max, it.is_bv, it.bv_width);
+        OptValue hi = adjust_result_val(raw_hi, it.is_max, it.is_bv, it.bv_width);
+        if (!it.is_max) std::swap(lo, hi);
+        out.results[i].lower = std::move(lo);
+        out.results[i].upper = std::move(hi);
+        if (st == LBool::UNKNOWN && out.overall == LBool::SAT) {
+            out.overall = LBool::UNKNOWN;
+            out.reason_unknown = reason;
+        }
+    };
+
     for (size_t i = 0; i < n; ++i) {
         auto& it = items[i];
         it.orig = specs[i].term;
@@ -59,15 +77,47 @@ SymbaBoxResult optimize_box_symba(HelixSolver& s,
         it.pure_lin = specs[i].pure_linear_safe && (it.is_real || it.is_int);
         it.max_obj = it.is_max ? it.orig : mk_neg_term(th, it.orig);
         if (it.is_real || it.is_int) {
+            if (specs[i].initial_bound.has_value()) {
+                OptValue raw_init = it.is_max ? *specs[i].initial_bound
+                                              : specs[i].initial_bound->negate();
+                if (raw_init.is_pos_inf()) {
+                    it.best = OptValue::pos_inf();
+                    it.has_initial_bound = true;
+                    finalize_item(i, LBool::SAT, OptValue::pos_inf(), OptValue::pos_inf());
+                    continue;
+                }
+                if (raw_init.is_finite()) {
+                    if (it.is_int) {
+                        if (raw_init.eps_coeff < 0) {
+                            raw_init = OptValue::from_rational(
+                                raw_init.finite.ceil().sub(Rational::one()), 0);
+                        } else if (!raw_init.finite.is_integral()) {
+                            raw_init = OptValue::from_rational(raw_init.finite.floor(), 0);
+                        } else {
+                            raw_init.eps_coeff = 0;
+                        }
+                    }
+                    it.best = std::move(raw_init);
+                    it.has_initial_bound = true;
+                }
+            }
             if (it.pure_lin) {
-                std::string nm = "@symba_" + std::to_string(symba_ctr++);
-                it.proxy_var = th.term(th.get_or_create_fresh_aux_fun(nm, {}, rs));
+                if (it.is_max && it.orig->is_application() &&
+                    it.orig->as_app()->num_params() == 0 &&
+                    it.orig->as_app()->function()->is_uninterpreted()) {
+                    // Direct 0-ary uninterpreted constant is already a native Simplex variable!
+                    it.proxy_var = it.orig;
+                } else {
+                    std::string nm = "@symba_" + std::to_string(symba_ctr++);
+                    it.proxy_var = th.term(th.get_or_create_fresh_aux_fun(nm, {}, rs));
+                }
             }
             arith_idxs.push_back(i);
         }
     }
 
     auto capture_out_model = [&]() {
+        if (!cfg.capture_models && !cfg.on_model) return;
         out.have_model = true;
         capture_solver_model(s, out.const_model, out.model_string,
                              out.func_interps, out.sort_universes, out.div_zero_interps,
@@ -87,24 +137,8 @@ SymbaBoxResult optimize_box_symba(HelixSolver& s,
     };
 
     auto capture_item_model = [&](size_t i) {
+        if (!cfg.capture_models) return;
         out.results[i].model = capture_solver_model_snapshot(s);
-    };
-
-    auto finalize_item = [&](size_t i, LBool st, const OptValue& raw_lo, const OptValue& raw_hi,
-                             const std::string& reason = "") {
-        auto& it = items[i];
-        it.closed = true;
-        out.results[i].status = st;
-        out.results[i].reason_unknown = reason;
-        OptValue lo = adjust_result_val(raw_lo, it.is_max, it.is_bv, it.bv_width);
-        OptValue hi = adjust_result_val(raw_hi, it.is_max, it.is_bv, it.bv_width);
-        if (!it.is_max) std::swap(lo, hi);
-        out.results[i].lower = std::move(lo);
-        out.results[i].upper = std::move(hi);
-        if (st == LBool::UNKNOWN && out.overall == LBool::SAT) {
-            out.overall = LBool::UNKNOWN;
-            out.reason_unknown = reason;
-        }
     };
 
     auto eval_and_update = [&](size_t i, bool& improved_any) {
@@ -121,48 +155,26 @@ SymbaBoxResult optimize_box_symba(HelixSolver& s,
         }
     };
 
-    ScopedOptBudget budget(s, cfg.timeout_ms);
+    ScopedOptBudget budget(s, cfg.timeout_ms, cfg.rlimit);
+    auto checked_sat = [&]() -> LBool {
+        LBool r = s.check_sat();
+        const uint64_t ticks = 8ULL + s.last_resource_used();
+        budget.charge(ticks);
+        out.resource_used += ticks;
+        return r;
+    };
 
     if (!arith_idxs.empty()) {
         ScopedPop sc(s);
+        bool all_have_finite_init = true;
         for (size_t i : arith_idxs) {
-            if (items[i].proxy_var) {
+            if (!items[i].has_initial_bound) all_have_finite_init = false;
+            if (items[i].proxy_var && items[i].proxy_var != items[i].max_obj) {
                 s.assert_term(th.mk_eq(items[i].proxy_var, items[i].max_obj));
             }
         }
 
-        if (budget.expired_or_clamp()) {
-            out.overall = LBool::UNKNOWN;
-            out.reason_unknown = "timeout";
-            for (size_t i = 0; i < n; ++i) {
-                out.results[i].status = LBool::UNKNOWN;
-                out.results[i].reason_unknown = "timeout";
-            }
-            return out;
-        }
-        // Initial check initializes EVERY arithmetic objective simultaneously!
-        LBool r0 = s.check_sat();
-        if (r0 == LBool::UNSAT) {
-            out.overall = LBool::UNSAT;
-            for (size_t i = 0; i < n; ++i) out.results[i].status = LBool::UNSAT;
-            return out;
-        }
-        if (r0 == LBool::UNKNOWN) {
-            std::string rs = opt_reason_str(s.reason_unknown());
-            out.overall = LBool::UNKNOWN;
-            out.reason_unknown = rs;
-            for (size_t i = 0; i < n; ++i) {
-                out.results[i].status = LBool::UNKNOWN;
-                out.results[i].reason_unknown = rs;
-            }
-            return out;
-        }
-
-        bool init_imp = false;
-        for (size_t i : arith_idxs) eval_and_update(i, init_imp);
-        capture_out_model();
-
-        // Cooperative Simplex vertex/ray jumps on the initial Boolean branch.
+        // Cooperative Simplex vertex/ray jumps on the current SAT Boolean branch.
         auto probe_simplex_on_branch = [&](size_t i) {
             auto& it = items[i];
             if (it.closed || !it.proxy_var || !s.has_simplex_model()) return;
@@ -179,9 +191,10 @@ SymbaBoxResult optimize_box_symba(HelixSolver& s,
                 if (it.is_real && (s.linar()->has_fractional_or_eps_int_var() ||
                                    (s.linar()->has_int_vars() && violated_diseq))) {
                     // Mixed-LIRA fractional Int relaxation or Int+diseq open boundary:
-                    // delegate to `optimize_objective`'s exact fixed-Int-slice optimizer
-                    // to prevent Zeno rational convergence toward an open supremum.
-                    it.force_fallback = true;
+                    // do not accept the relaxed vertex; let the cooperative advancing
+                    // disjunction try to close in 1 UNSAT call first, and if progress
+                    // stagnates (`stagnant_steps >= 4 || global_iters >= 16`), fall back
+                    // to `optimize_objective`'s exact fixed-Int-slice optimizer.
                     return;
                 }
                 if (it.is_real) {
@@ -191,7 +204,7 @@ SymbaBoxResult optimize_box_symba(HelixSolver& s,
                     if (eps == 0 && violated_diseq) {
                         s.push(1);
                         s.assert_term(th.mk_eq(it.proxy_var, th.constant(rval, th.real_sort())));
-                        LBool eqr = s.check_sat();
+                        LBool eqr = checked_sat();
                         if (eqr == LBool::UNSAT) {
                             s.pop(1);
                             cand = OptValue::from_rational(rval, -1);
@@ -215,21 +228,66 @@ SymbaBoxResult optimize_box_symba(HelixSolver& s,
                             capture_item_model(i);
                         }
                     }
+                } else if (it.is_int && !violated_diseq &&
+                           !s.linar()->has_fractional_or_eps_int_var() &&
+                           opt_r.value.eps().is_zero() && opt_r.value.real().is_integral()) {
+                    OptValue cand = OptValue::from_rational(opt_r.value.real(), 0);
+                    if (cand > it.best) {
+                        it.best = cand;
+                        capture_out_model();
+                        capture_item_model(i);
+                    }
                 }
             }
         };
 
-        // Probe Real objectives before Int objectives so an Int LP relaxation pivot never
-        // leaves a fractional Int assignment before Real vertices are queried on this branch.
-        for (size_t i : arith_idxs) {
-            if (items[i].is_real) probe_simplex_on_branch(i);
-        }
-        for (size_t i : arith_idxs) {
-            if (!items[i].is_real) probe_simplex_on_branch(i);
+        if (!all_have_finite_init) {
+            if (budget.expired_or_clamp()) {
+                out.overall = LBool::UNKNOWN;
+                out.reason_unknown = "timeout";
+                for (size_t i = 0; i < n; ++i) {
+                    if (!items[i].closed) {
+                        finalize_item(i, LBool::UNKNOWN, items[i].best, OptValue::pos_inf(), "timeout");
+                    }
+                }
+                return out;
+            }
+            // Initial check initializes EVERY arithmetic objective simultaneously!
+            LBool r0 = checked_sat();
+            if (r0 == LBool::UNSAT) {
+                out.overall = LBool::UNSAT;
+                for (size_t i = 0; i < n; ++i) out.results[i].status = LBool::UNSAT;
+                return out;
+            }
+            if (r0 == LBool::UNKNOWN) {
+                std::string rs = opt_reason_str(s.reason_unknown());
+                out.overall = LBool::UNKNOWN;
+                out.reason_unknown = rs;
+                for (size_t i = 0; i < n; ++i) {
+                    if (!items[i].closed) {
+                        finalize_item(i, LBool::UNKNOWN, items[i].best, OptValue::pos_inf(), rs);
+                    }
+                }
+                return out;
+            }
+
+            bool init_imp = false;
+            for (size_t i : arith_idxs) eval_and_update(i, init_imp);
+            capture_out_model();
+
+            // Probe Real objectives before Int objectives so an Int LP relaxation pivot never
+            // leaves a fractional Int assignment before Real vertices are queried on this branch.
+            for (size_t i : arith_idxs) {
+                if (items[i].is_real) probe_simplex_on_branch(i);
+            }
+            for (size_t i : arith_idxs) {
+                if (!items[i].is_real) probe_simplex_on_branch(i);
+            }
         }
 
         // Global-Push loop: assert OR_{i in U} strict_better(obj_i, best_i).
         // A single UNSAT simultaneously closes EVERY remaining unclosed objective!
+        bool need_init_disj_probe = all_have_finite_init;
         while (true) {
             std::vector<size_t> unclosed;
             for (size_t i : arith_idxs) {
@@ -247,49 +305,91 @@ SymbaBoxResult optimize_box_symba(HelixSolver& s,
             // If any objective is non-linear, hit mixed-LIRA fractional/diseq relaxation,
             // stagnated, or exceeded cooperative iterations, close it exactly via
             // `optimize_objective` on the same shared worker.
+            // When `all_have_finite_init` is true, run the advancing disjunction once FIRST
+            // so even non-linear objectives close in a single UNSAT SMT call when unchanged!
             bool handled_fallback = false;
-            for (size_t i : unclosed) {
-                auto& it = items[i];
-                if (!it.pure_lin || it.force_fallback || it.stagnant_steps >= 4 || it.global_iters >= 16) {
-                    auto single = optimize_objective(s, it.orig, it.is_max, cfg, false, it.pure_lin);
-                    out.results[i].status = single.status;
-                    out.results[i].lower = single.lower;
-                    out.results[i].upper = single.upper;
-                    out.results[i].reason_unknown = single.reason_unknown;
-                    it.closed = true;
-                    if (single.have_model) {
-                        out.results[i].model.available = true;
-                        out.results[i].model.const_interps = single.const_model;
-                        out.results[i].model.model_string = single.model_string;
-                        out.results[i].model.func_interps = single.func_interps;
-                        out.results[i].model.sort_universes = single.sort_universes;
-                        out.results[i].model.div_zero_interps = single.div_zero_interps;
-                        out.results[i].model.fp_partial_interps = single.fp_partial_interps;
-                        out.results[i].model.unmaterialized_strings = single.unmaterialized_strings;
-                        if (!out.have_model || single.status == LBool::SAT) {
-                            out.have_model = true;
-                            out.const_model = std::move(single.const_model);
-                            out.model_string = std::move(single.model_string);
-                            out.func_interps = std::move(single.func_interps);
-                            out.sort_universes = std::move(single.sort_universes);
-                            out.div_zero_interps = std::move(single.div_zero_interps);
-                            out.fp_partial_interps = std::move(single.fp_partial_interps);
-                            out.unmaterialized_strings = std::move(single.unmaterialized_strings);
+            if (!need_init_disj_probe) {
+                for (size_t i : unclosed) {
+                    auto& it = items[i];
+                    if (!it.pure_lin || it.force_fallback || it.stagnant_steps >= 4 || it.global_iters >= 16) {
+                        OptSmtConfig sub_cfg = cfg;
+                        if (cfg.rlimit > 0) sub_cfg.rlimit = budget.remaining_rlimit();
+                        OptSmtResult single;
+                        if (it.has_initial_bound && it.best.is_finite()) {
+                            Sort* rs = it.is_real ? th.real_sort() : th.int_sort();
+                            Term* lhs = it.proxy_var ? it.proxy_var : it.max_obj;
+                            std::string_view cmp_op =
+                                (it.best.eps_coeff < 0) ? smtlib::GEQ : smtlib::GT;
+                            s.push(1);
+                            s.assert_term(mk_cmp(th, cmp_op, lhs, th.constant(it.best.finite, rs)));
+                            single = optimize_objective(s, it.orig, it.is_max, sub_cfg, false, it.pure_lin);
+                            s.pop(1);
+                            const uint64_t sub_ticks = 8ULL + s.last_resource_used();
+                            budget.charge(sub_ticks);
+                            out.resource_used += sub_ticks;
+                            if (single.status == LBool::UNSAT) {
+                                // No solution beats `it.best`: `it.best` is exact!
+                                finalize_item(i, LBool::SAT, it.best, it.best);
+                                handled_fallback = true;
+                                break;
+                            }
+                            if (single.status == LBool::UNKNOWN) {
+                                OptValue raw_lo = it.best;
+                                OptValue raw_hi = OptValue::pos_inf();
+                                OptValue s_hi = it.is_max ? single.upper : single.lower.negate();
+                                if (s_hi.is_finite()) raw_hi = std::max(it.best, s_hi);
+                                OptValue s_lo = it.is_max ? single.lower : single.upper.negate();
+                                if (s_lo > raw_lo) raw_lo = s_lo;
+                                finalize_item(i, LBool::UNKNOWN, raw_lo, raw_hi, single.reason_unknown);
+                                handled_fallback = true;
+                                break;
+                            }
+                        } else {
+                            single = optimize_objective(s, it.orig, it.is_max, sub_cfg, false, it.pure_lin);
+                            const uint64_t sub_ticks = 8ULL + s.last_resource_used();
+                            budget.charge(sub_ticks);
+                            out.resource_used += sub_ticks;
                         }
+                        out.results[i].status = single.status;
+                        out.results[i].lower = single.lower;
+                        out.results[i].upper = single.upper;
+                        out.results[i].reason_unknown = single.reason_unknown;
+                        it.closed = true;
+                        if (single.have_model) {
+                            out.results[i].model.available = true;
+                            out.results[i].model.const_interps = single.const_model;
+                            out.results[i].model.model_string = single.model_string;
+                            out.results[i].model.func_interps = single.func_interps;
+                            out.results[i].model.sort_universes = single.sort_universes;
+                            out.results[i].model.div_zero_interps = single.div_zero_interps;
+                            out.results[i].model.fp_partial_interps = single.fp_partial_interps;
+                            out.results[i].model.unmaterialized_strings = single.unmaterialized_strings;
+                            if (!out.have_model || single.status == LBool::SAT) {
+                                out.have_model = true;
+                                out.const_model = std::move(single.const_model);
+                                out.model_string = std::move(single.model_string);
+                                out.func_interps = std::move(single.func_interps);
+                                out.sort_universes = std::move(single.sort_universes);
+                                out.div_zero_interps = std::move(single.div_zero_interps);
+                                out.fp_partial_interps = std::move(single.fp_partial_interps);
+                                out.unmaterialized_strings = std::move(single.unmaterialized_strings);
+                            }
+                        }
+                        if (single.status == LBool::UNSAT) {
+                            out.overall = LBool::UNSAT;
+                            return out;
+                        }
+                        if (single.status == LBool::UNKNOWN && out.overall == LBool::SAT) {
+                            out.overall = LBool::UNKNOWN;
+                            out.reason_unknown = single.reason_unknown;
+                        }
+                        handled_fallback = true;
+                        break;
                     }
-                    if (single.status == LBool::UNSAT) {
-                        out.overall = LBool::UNSAT;
-                        return out;
-                    }
-                    if (single.status == LBool::UNKNOWN && out.overall == LBool::SAT) {
-                        out.overall = LBool::UNKNOWN;
-                        out.reason_unknown = single.reason_unknown;
-                    }
-                    handled_fallback = true;
-                    break;
                 }
             }
             if (handled_fallback) continue;
+            need_init_disj_probe = false;
 
             std::vector<Term*> disj;
             disj.reserve(unclosed.size());
@@ -303,7 +403,7 @@ SymbaBoxResult optimize_box_symba(HelixSolver& s,
 
             s.push(1);
             s.assert_term(disj.size() == 1 ? disj[0] : th.mk_or(disj));
-            LBool mr = s.check_sat();
+            LBool mr = checked_sat();
             if (mr == LBool::UNSAT) {
                 s.pop(1);
                 // Simultaneous optimality proof for ALL remaining unclosed objectives!

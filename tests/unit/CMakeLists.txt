@@ -19,6 +19,7 @@ add_executable(helix_unit_tests
     test_chc_engines.cpp
     test_chc_tpa_spacer.cpp
     test_chc_ice.cpp
+    test_chc_symabs.cpp
     test_chc_sessions_proofs.cpp
     test_sygus_wave1_infra.cpp
     test_sygus_grammar_enum.cpp

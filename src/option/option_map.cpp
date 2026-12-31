@@ -132,6 +132,13 @@ void OptionMap::init_defaults() {
     chc_tpa_ = true;
     chc_kind_ = true;
     chc_ice_ = true;
+    chc_symabs_ = false;
+    chc_symabs_domain_ = "auto";
+    chc_symabs_lbe_ = true;
+    chc_symabs_widening_delay_ = 2;
+    chc_symabs_narrowing_iters_ = 2;
+    chc_symabs_max_oct_cluster_ = 8;
+    chc_symabs_bool_partition_ = 3;
     chc_share_hints_ = true;
     chc_portfolio_max_rounds_ = 6;
     strings_exp_ = true;
@@ -513,9 +520,9 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
         if (l == "bit_ic3") l = "bit-ic3";
         if (l != "auto" && l != "cegar" && l != "symex" && l != "spacer" &&
             l != "portfolio" && l != "kind" && l != "tpa" &&
-            l != "bit-ic3" && l != "quic3" && l != "ice") {
+            l != "bit-ic3" && l != "quic3" && l != "ice" && l != "symabs") {
             throw SMTLIBException("Invalid chc.engine: " + l +
-                                  " (expected auto, portfolio, cegar, spacer, symex, kind, tpa, bit-ic3, quic3, or ice)");
+                                  " (expected auto, portfolio, cegar, spacer, symex, kind, tpa, bit-ic3, quic3, ice, or symabs)");
         }
         chc_engine_ = l;
         return;
@@ -559,6 +566,41 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
     if (key == ":chc.tpa") { chc_tpa_ = as_bool(); return; }
     if (key == ":chc.kind") { chc_kind_ = as_bool(); return; }
     if (key == ":chc.ice") { chc_ice_ = as_bool(); return; }
+    if (key == ":chc.symabs") { chc_symabs_ = as_bool(); return; }
+    if (key == ":chc.symabs-domain") {
+        std::string l = to_lower_copy(as_str());
+        if (l != "auto" && l != "interval" && l != "zone" && l != "octagon" && l != "poly") {
+            throw SMTLIBException("Invalid chc.symabs-domain: " + l +
+                                  " (expected auto, interval, zone, octagon, or poly)");
+        }
+        chc_symabs_domain_ = l;
+        return;
+    }
+    if (key == ":chc.symabs-lbe") { chc_symabs_lbe_ = as_bool(); return; }
+    if (key == ":chc.symabs-widening-delay") {
+        const int64_t v = as_i64();
+        if (v < 0) throw SMTLIBException("Invalid chc.symabs-widening-delay: must be non-negative");
+        chc_symabs_widening_delay_ = v;
+        return;
+    }
+    if (key == ":chc.symabs-narrowing-iters") {
+        const int64_t v = as_i64();
+        if (v < 0) throw SMTLIBException("Invalid chc.symabs-narrowing-iters: must be non-negative");
+        chc_symabs_narrowing_iters_ = v;
+        return;
+    }
+    if (key == ":chc.symabs-max-oct-cluster") {
+        const int64_t v = as_i64();
+        if (v < 1) throw SMTLIBException("Invalid chc.symabs-max-oct-cluster: must be >= 1");
+        chc_symabs_max_oct_cluster_ = v;
+        return;
+    }
+    if (key == ":chc.symabs-bool-partition") {
+        const int64_t v = as_i64();
+        if (v < 0 || v > 6) throw SMTLIBException("Invalid chc.symabs-bool-partition: must be in [0, 6]");
+        chc_symabs_bool_partition_ = v;
+        return;
+    }
     if (key == ":chc.share-hints") { chc_share_hints_ = as_bool(); return; }
     if (key == ":chc.portfolio-max-rounds") {
         const int64_t v = as_i64();
@@ -823,6 +865,13 @@ OptionValue OptionMap::get(std::string_view key) const {
     if (key == ":chc.tpa") return chc_tpa_;
     if (key == ":chc.kind") return chc_kind_;
     if (key == ":chc.ice") return chc_ice_;
+    if (key == ":chc.symabs") return chc_symabs_;
+    if (key == ":chc.symabs-domain") return chc_symabs_domain_;
+    if (key == ":chc.symabs-lbe") return chc_symabs_lbe_;
+    if (key == ":chc.symabs-widening-delay") return chc_symabs_widening_delay_;
+    if (key == ":chc.symabs-narrowing-iters") return chc_symabs_narrowing_iters_;
+    if (key == ":chc.symabs-max-oct-cluster") return chc_symabs_max_oct_cluster_;
+    if (key == ":chc.symabs-bool-partition") return chc_symabs_bool_partition_;
     if (key == ":chc.share-hints") return chc_share_hints_;
     if (key == ":chc.portfolio-max-rounds") return chc_portfolio_max_rounds_;
     if (key == smtlib::STRINGS_EXP) return strings_exp_;

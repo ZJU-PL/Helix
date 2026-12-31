@@ -11,6 +11,7 @@
 #include "chc/chc_preprocessor.hpp"
 #include "chc/engines/quic3/chc_quant_array.hpp"
 #include "chc/engines/spacer/chc_spacer.hpp"
+#include "chc/engines/symabs/chc_symabs.hpp"
 #include "chc/engines/symex/chc_symex.hpp"
 #include "chc/engines/kind/chc_kind.hpp"
 #include "chc/engines/tpa/chc_tpa.hpp"
@@ -379,6 +380,13 @@ ChcParams ChcParams::from_option_map(const OptionMap& opts) {
     p.enable_tpa = opts.chc_tpa();
     p.enable_kind = opts.chc_kind();
     p.enable_ice = opts.chc_ice();
+    p.enable_symabs = opts.chc_symabs();
+    p.symabs_domain = opts.chc_symabs_domain();
+    p.symabs_lbe = opts.chc_symabs_lbe();
+    p.symabs_widening_delay = static_cast<uint32_t>(opts.chc_symabs_widening_delay());
+    p.symabs_narrowing_iters = static_cast<uint32_t>(opts.chc_symabs_narrowing_iters());
+    p.symabs_max_oct_cluster = static_cast<uint32_t>(opts.chc_symabs_max_oct_cluster());
+    p.symabs_bool_partition = static_cast<uint32_t>(opts.chc_symabs_bool_partition());
     p.share_hints = opts.chc_share_hints();
     p.portfolio_max_rounds = static_cast<uint32_t>(opts.chc_portfolio_max_rounds());
     p.timeout_ms = opts.timeout_ms();
@@ -460,15 +468,19 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
     bool tpa_inapplicable = false;
     bool bit_ic3_inapplicable = false;
     bool ice_inapplicable = false;
+    bool symabs_inapplicable = false;
 
     // Persistent, resumable engine sessions across Round 1 and Rounds 2..N
     std::unique_ptr<ChcSpacerSession> spacer_sess;
     std::unique_ptr<ChcKindSession> kind_sess;
     std::unique_ptr<ChcTpaSession> tpa_sess;
     std::unique_ptr<ChcIceSession> ice_sess;
+    std::unique_ptr<ChcSymAbsSession> symabs_sess;
     uint32_t spacer_prev_lemmas = 0;
     uint32_t tpa_prev_refs = 0;
     uint32_t ice_prev_iters = 0;
+    uint32_t symabs_prev_iters = 0;
+    uint32_t symabs_prev_alpha = 0;
 
     auto run_symex = [&](uint32_t depth, uint32_t max_states, int64_t cap_ms,
                          uint64_t slice_rlimit, bool dfs, uint32_t round) -> bool {
@@ -845,6 +857,93 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
         return false;
     };
 
+    auto run_symabs = [&](uint32_t max_iters, int64_t cap_ms, uint64_t slice_rlimit,
+                          uint32_t round, bool escalate_before_run, bool single_engine_auto) -> bool {
+        if (terminated()) return false;
+        const auto t_start = Clock::now();
+        std::string inapp;
+        if (ChcApplicability app = check_engine_contract(ChcEngineId::SymAbs, profile, bv_native);
+            !app.applicable) {
+            symabs_inapplicable = true;
+            trace.push_back(ChcStageTrace{
+                "symabs", round, cap_ms, slice_rlimit, 0, elapsed_ms_since(t_start), "inapplicable"});
+            if (out.reason_unknown.empty()) out.reason_unknown = std::move(app.reason);
+            return false;
+        }
+        if (!ChcSymAbs::is_applicable(prob, &inapp)) {
+            symabs_inapplicable = true;
+            trace.push_back(ChcStageTrace{
+                "symabs", round, cap_ms, slice_rlimit, 0, elapsed_ms_since(t_start), "inapplicable"});
+            if (out.reason_unknown.empty() && !inapp.empty()) out.reason_unknown = inapp;
+            return false;
+        }
+        ScopedSliceBudget slice(timeout, cap_ms, slice_rlimit);
+        SymAbsConfig sc;
+        sc.domain = parse_symabs_domain(params_.symabs_domain);
+        sc.enable_lbe = params_.symabs_lbe;
+        sc.widening_delay = params_.symabs_widening_delay;
+        sc.narrowing_iters = params_.symabs_narrowing_iters;
+        sc.max_oct_cluster = params_.symabs_max_oct_cluster;
+        sc.max_bool_partition_bits = params_.symabs_bool_partition;
+        sc.max_iterations = max_iters;
+        sc.verify_solution = params_.verify_solution;
+        sc.sat_solver = params_.sat_solver;
+        sc.precomputed_karr = (params_.share_hints && karr_computed) ? &karr_invs : nullptr;
+
+        SymAbsResult sr;
+        if (single_engine_auto) {
+            sr = ChcSymAbs::solve(prob, sc, &slice);
+            out.stats.symabs_iterations += sr.iterations;
+            out.stats.symabs_alpha_calls += sr.alpha_calls;
+        } else {
+            if (!symabs_sess) {
+                symabs_sess = std::make_unique<ChcSymAbsSession>(prob, sc);
+            } else if (escalate_before_run) {
+                if (!symabs_sess->escalate_domain()) {
+                    symabs_inapplicable = true;
+                    return false;
+                }
+            }
+            sr = symabs_sess->run(max_iters, &slice);
+            if (sr.iterations > symabs_prev_iters) {
+                out.stats.symabs_iterations += (sr.iterations - symabs_prev_iters);
+                symabs_prev_iters = sr.iterations;
+            }
+            if (sr.alpha_calls > symabs_prev_alpha) {
+                out.stats.symabs_alpha_calls += (sr.alpha_calls - symabs_prev_alpha);
+                symabs_prev_alpha = sr.alpha_calls;
+            }
+        }
+        const bool wall_tmo = slice.is_wall_timed_out() || terminated();
+        const bool rlim_out = slice.is_slice_rlimit_out();
+        std::string outcome = classify_stage_outcome(sr.status, sr.reason_unknown, wall_tmo, rlim_out);
+        if (outcome == "inapplicable") symabs_inapplicable = true;
+        trace.push_back(ChcStageTrace{
+            "symabs", round, cap_ms, slice_rlimit, slice.resource_used(),
+            elapsed_ms_since(t_start), std::move(outcome)});
+        if (sr.status == LBool::SAT) {
+            out.status = LBool::SAT;
+            out.solution = std::move(sr.solution);
+            out.stats.winning_engine = "symabs";
+            return true;
+        }
+        if (params_.share_hints && !sr.inductive_invariants.empty()) {
+            size_t exported_cnt = 0;
+            for (const auto& [rid, vec] : sr.inductive_invariants) exported_cnt += vec.size();
+            out.stats.symabs_invariants_exported += exported_cnt;
+            if (can_share_hints(ChcEngineId::SymAbs, ChcEngineId::Spacer, profile)) {
+                merge_term_hints(shared_spacer_lemmas, sr.inductive_invariants, 24u, 32u,
+                                 /*allow_false=*/true, th_);
+            }
+            if (can_share_hints(ChcEngineId::SymAbs, ChcEngineId::Cegar, profile)) {
+                merge_term_hints(shared_cegar_preds, sr.inductive_invariants, 24u, 32u,
+                                 /*allow_false=*/false, th_);
+            }
+        }
+        if (!sr.reason_unknown.empty()) out.reason_unknown = sr.reason_unknown;
+        return false;
+    };
+
     // Single-engine explicit modes (strictly single-engine: never switch engines,
     // and uncap internal step/POB/sample limits unless explicitly bounded by user params)
     if (params_.engine == "symex") {
@@ -896,6 +995,14 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
 
     if (params_.engine == "ice") {
         if (!run_ice(params_.max_iterations, /*max_samples=*/0u, 0, 0, 1u)) {
+            out.status = LBool::UNKNOWN;
+            if (terminated()) set_term_reason();
+        }
+        return out;
+    }
+
+    if (params_.engine == "symabs") {
+        if (!run_symabs(params_.max_iterations, 0, 0, 1u, false, /*single_engine_auto=*/true)) {
             out.status = LBool::UNKNOWN;
             if (terminated()) set_term_reason();
         }
@@ -997,6 +1104,21 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
         out.status = LBool::UNKNOWN;
         set_term_reason();
         return out;
+    }
+
+    // Round 1, Stage 1b: Optional fast Symbolic Abstraction probe (opt-in via :chc.symabs=true).
+    // Runs tight-budget Interval analysis first and feeds proven VerifiedInductive invariants
+    // directly into Spacer (INF_LEVEL), CEGAR, and ICE.
+    if (params_.enable_symabs && !symabs_inapplicable && !terminated() &&
+        !profile.pure_bool && (profile.has_ints || profile.has_reals) && profile.max_arity <= 24u) {
+        if (run_symabs(/*max_iters=*/64u, wall_cap_ms(8), 60000ULL, 1u, false, false)) {
+            return out;
+        }
+        if (terminated()) {
+            out.status = LBool::UNKNOWN;
+            set_term_reason();
+            return out;
+        }
     }
 
     enum class ProfileBranch : uint8_t {
@@ -1207,6 +1329,7 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
             Spacer,
             Cegar,
             Ice,
+            SymAbs,
             ExtraHook,
             Symex,
         };
@@ -1222,6 +1345,7 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
 
             std::vector<EscEngine> plan;
             if (branch == ProfileBranch::LinearModuloHelpers) {
+                if (params_.enable_symabs && !symabs_inapplicable && r <= 3u) plan.push_back(EscEngine::SymAbs);
                 if (params_.enable_kind && !kind_inapplicable) plan.push_back(EscEngine::Kind);
                 if (params_.enable_tpa && !tpa_inapplicable) plan.push_back(EscEngine::Tpa);
                 plan.push_back(EscEngine::Spacer);
@@ -1229,6 +1353,7 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
                 if (opts.extra_round_hook) plan.push_back(EscEngine::ExtraHook);
                 plan.push_back(EscEngine::Symex);
             } else if (branch == ProfileBranch::PureLraLin) {
+                if (params_.enable_symabs && !symabs_inapplicable && r <= 3u) plan.push_back(EscEngine::SymAbs);
                 plan.push_back(EscEngine::Spacer);
                 if (profile.max_arity < 16u) {
                     if (params_.enable_tpa && !tpa_inapplicable) plan.push_back(EscEngine::Tpa);
@@ -1241,6 +1366,9 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
                 if (opts.extra_round_hook) plan.push_back(EscEngine::ExtraHook);
                 plan.push_back(EscEngine::Symex);
             } else if (branch == ProfileBranch::SpacerFirst) {
+                if (params_.enable_symabs && !symabs_inapplicable && !profile.pure_bool && r <= 3u) {
+                    plan.push_back(EscEngine::SymAbs);
+                }
                 plan.push_back(EscEngine::Spacer);
                 if (profile.pure_bool && params_.enable_bit_ic3 && !bit_ic3_inapplicable) {
                     plan.push_back(EscEngine::BitIc3);
@@ -1257,6 +1385,9 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
                 if (opts.extra_round_hook) plan.push_back(EscEngine::ExtraHook);
                 plan.push_back(EscEngine::Symex);
             } else {
+                if (params_.enable_symabs && !symabs_inapplicable && !profile.pure_bool && r <= 3u) {
+                    plan.push_back(EscEngine::SymAbs);
+                }
                 if (general_spacer_lead) {
                     plan.push_back(EscEngine::Spacer);
                     plan.push_back(EscEngine::Cegar);
@@ -1327,6 +1458,12 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
                             return out;
                         }
                         break;
+                    case EscEngine::SymAbs:
+                        if (run_symabs(128u * r, rb.base_slice_ms, rb.base_slice_rlimit / 2ULL,
+                                       r, /*escalate_before_run=*/true, false)) {
+                            return out;
+                        }
+                        break;
                     case EscEngine::ExtraHook:
                         if (opts.extra_round_hook && opts.extra_round_hook(r, rb)) {
                             return out;
@@ -1389,6 +1526,9 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
         stats_.quic3_quant_lemmas += r.stats.quic3_quant_lemmas;
         stats_.ice_iterations += r.stats.ice_iterations;
         stats_.ice_samples = std::max(stats_.ice_samples, r.stats.ice_samples);
+        stats_.symabs_iterations += r.stats.symabs_iterations;
+        stats_.symabs_alpha_calls += r.stats.symabs_alpha_calls;
+        stats_.symabs_invariants_exported += r.stats.symabs_invariants_exported;
         stats_.portfolio_rounds = std::max(stats_.portfolio_rounds, r.stats.portfolio_rounds);
         stats_.portfolio_stages += r.stats.portfolio_stages;
         stats_.last_time_sec = r.stats.last_time_sec;
@@ -2157,6 +2297,9 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
                 res.stats.accel_clauses = std::max(res.stats.accel_clauses, ir.stats.accel_clauses);
                 res.stats.ice_iterations += ir.stats.ice_iterations;
                 res.stats.ice_samples = std::max(res.stats.ice_samples, ir.stats.ice_samples);
+                res.stats.symabs_iterations += ir.stats.symabs_iterations;
+                res.stats.symabs_alpha_calls += ir.stats.symabs_alpha_calls;
+                res.stats.symabs_invariants_exported += ir.stats.symabs_invariants_exported;
                 if (ir.status == LBool::UNKNOWN && !ir.reason_unknown.empty()) {
                     res.reason_unknown = ir.reason_unknown;
                 }
@@ -2216,8 +2359,9 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
             return finish(std::move(res));
         }
 
-        // Explicit single-engine cegar, spacer, or ice on BV (strictly single-engine via BV-to-Int)
-        if (params_.engine == "cegar" || params_.engine == "spacer" || params_.engine == "ice") {
+        // Explicit single-engine cegar, spacer, ice, or symabs on BV (strictly single-engine via BV-to-Int)
+        if (params_.engine == "cegar" || params_.engine == "spacer" ||
+            params_.engine == "ice" || params_.engine == "symabs") {
             if (run_bv_int(0, 0, 1u, 0u)) {
                 return finish(std::move(res));
             }
@@ -2434,6 +2578,9 @@ ChcSolveResult ChcSolver::solve_problem(const ChcProblem& prob,
     res.stats.bit_ic3_lemmas += core_r.stats.bit_ic3_lemmas;
     res.stats.ice_iterations += core_r.stats.ice_iterations;
     res.stats.ice_samples = std::max(res.stats.ice_samples, core_r.stats.ice_samples);
+    res.stats.symabs_iterations += core_r.stats.symabs_iterations;
+    res.stats.symabs_alpha_calls += core_r.stats.symabs_alpha_calls;
+    res.stats.symabs_invariants_exported += core_r.stats.symabs_invariants_exported;
     if (quic3_solved_orig) {
         return finish(std::move(res));
     }

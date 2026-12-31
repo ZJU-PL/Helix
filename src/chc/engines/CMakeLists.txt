@@ -43,4 +43,11 @@ target_sources(helix_chc PRIVATE
 
     # Bounded forward symbolic execution / BMC
     symex/chc_symex.cpp
+
+    # Symbolic abstraction-based abstract interpretation (Interval/Zone/Octagon/Poly + WTO + OMT)
+    symabs/chc_symabs_wto.cpp
+    symabs/chc_symabs_lbe.cpp
+    symabs/chc_symabs_domain.cpp
+    symabs/chc_symabs_alpha.cpp
+    symabs/chc_symabs.cpp
 )

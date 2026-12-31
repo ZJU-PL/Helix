@@ -1855,7 +1855,7 @@ static void test_bv_box_parallel() {
         Term* h3 = mk_bin(th, smtlib::BVUGE, k, th.bitvec_const(BigInt(7), 8));
 
         std::vector<Term*> asserts = {h1, h2, h3};
-        std::vector<BoxObjectiveSpec> specs = {{v, true, false}, {k, false, false}};
+        std::vector<BoxObjectiveSpec> specs = {{v, true, false, std::nullopt}, {k, false, false, std::nullopt}};
         CHECK(!is_pure_qfbv_box_problem(asserts, specs));
 
         OptContext opt(th);
@@ -1880,7 +1880,7 @@ static void test_bv_box_parallel() {
         Term* h2 = mk_bin(th, smtlib::BVULE, x, th.bitvec_const(BigInt(15), 8));
 
         std::vector<Term*> asserts = {h1, h2};
-        std::vector<BoxObjectiveSpec> specs = {{fx, true, false}, {x, true, false}};
+        std::vector<BoxObjectiveSpec> specs = {{fx, true, false, std::nullopt}, {x, true, false, std::nullopt}};
         CHECK(!is_pure_qfbv_box_problem(asserts, specs));
 
         OptContext opt(th);
@@ -1905,7 +1905,7 @@ static void test_bv_box_parallel() {
         Term* h2 = mk_bin(th, smtlib::BVUGE, b, th.bitvec_const(BigInt(200), 16));
         Term* h3 = mk_bin(th, smtlib::BVULE, b, th.bitvec_const(BigInt(900), 16));
         std::vector<Term*> asserts = {h1, h2, h3};
-        std::vector<BoxObjectiveSpec> specs = {{a, true, false}, {b, false, false}};
+        std::vector<BoxObjectiveSpec> specs = {{a, true, false, std::nullopt}, {b, false, false, std::nullopt}};
         CHECK(is_pure_qfbv_box_problem(asserts, specs));
 
         // Direct 1-thread bit-level call must compute exact bounds without spawning worker threads.
@@ -3030,6 +3030,70 @@ static void test_opt_z3_audit_regressions() {
     ++g_passed;
 }
 
+void test_symba_initial_bound_and_no_model_capture() {
+    // Verify BoxObjectiveSpec::initial_bound (1-call UNSAT when already optimal, improving search,
+    // PosInf skip, minimize direction, and nonlinear fallback) + capture_models=false.
+    HelixSolver s;
+    s.set_option(":print-success", false);
+    s.set_option(":produce-models", true);
+    s.set_logic("QF_LIA");
+    Theory& th = s.theory();
+    Sort* is = th.int_sort();
+    Term* x = th.term(th.declare_fun("sb_x", {}, is));
+    Term* y = th.term(th.declare_fun("sb_y", {}, is));
+    s.assert_term(mk_bin(th, smtlib::GEQ, x, th.numeral(BigInt(0), is)));
+    s.assert_term(mk_bin(th, smtlib::LEQ, x, th.numeral(BigInt(10), is)));
+    s.assert_term(mk_bin(th, smtlib::GEQ, y, th.numeral(BigInt(-3), is)));
+    s.assert_term(mk_bin(th, smtlib::LEQ, y, th.numeral(BigInt(7), is)));
+
+    OptSmtConfig cfg;
+    cfg.engine = "symba";
+    cfg.capture_models = false;
+
+    // 1. All objectives already at or above optimum + PosInf skip -> single UNSAT closes all!
+    {
+        std::vector<BoxObjectiveSpec> specs = {
+            {x, true, true, OptValue::from_rational(Rational::value_of(10))},
+            {y, false, true, OptValue::from_rational(Rational::value_of(-3))},
+            {x, true, true, OptValue::pos_inf()},
+        };
+        SymbaBoxResult r = optimize_box_symba(s, specs, cfg);
+        CHECK(r.overall == LBool::SAT);
+        CHECK(!r.have_model);
+        CHECK(r.results[0].status == LBool::SAT && r.results[0].upper == OptValue::from_rational(Rational::value_of(10)));
+        CHECK(r.results[1].status == LBool::SAT && r.results[1].lower == OptValue::from_rational(Rational::value_of(-3)));
+        CHECK(r.results[2].status == LBool::SAT && r.results[2].upper.is_pos_inf());
+    }
+
+    // 2. Improving from strictly weaker initial_bound
+    {
+        std::vector<BoxObjectiveSpec> specs = {
+            {x, true, true, OptValue::from_rational(Rational::value_of(4))},
+            {y, false, true, OptValue::from_rational(Rational::value_of(2))},
+        };
+        SymbaBoxResult r = optimize_box_symba(s, specs, cfg);
+        CHECK(r.overall == LBool::SAT);
+        CHECK(!r.have_model);
+        CHECK(r.results[0].status == LBool::SAT && r.results[0].upper == OptValue::from_rational(Rational::value_of(10)));
+        CHECK(r.results[1].status == LBool::SAT && r.results[1].lower == OptValue::from_rational(Rational::value_of(-3)));
+    }
+
+    // 3. Nonlinear fallback path (pure_linear_safe = false) with tight initial_bound still closes cleanly
+    {
+        std::vector<BoxObjectiveSpec> specs = {
+            {x, true, false, OptValue::from_rational(Rational::value_of(10))},
+            {y, true, false, OptValue::from_rational(Rational::value_of(5))},
+        };
+        SymbaBoxResult r = optimize_box_symba(s, specs, cfg);
+        CHECK(r.overall == LBool::SAT);
+        CHECK(r.results[0].status == LBool::SAT && r.results[0].upper == OptValue::from_rational(Rational::value_of(10)));
+        CHECK(r.results[1].status == LBool::SAT && r.results[1].upper == OptValue::from_rational(Rational::value_of(7)));
+    }
+
+    std::cout << "[PASS] test_symba_initial_bound_and_no_model_capture\n";
+    ++g_passed;
+}
+
 int run_opt_tests() {
     std::cout << std::unitbuf;
     g_passed = 0;
@@ -3048,6 +3112,7 @@ int run_opt_tests() {
     test_bv_box_parallel();
     test_opt_incremental_z3_parity();
     test_opt_z3_audit_regressions();
+    test_symba_initial_bound_and_no_model_capture();
     std::cout << "All " << g_passed << " opt tests passed.\n";
     return 0;
 }

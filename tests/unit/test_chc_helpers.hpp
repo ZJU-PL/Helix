@@ -22,6 +22,7 @@
 #include "chc/chc_solver.hpp"
 #include "chc/engines/spacer/chc_spacer.hpp"
 #include "chc/engines/spacer/chc_spacer_iuc.hpp"
+#include "chc/engines/symabs/chc_symabs.hpp"
 #include "chc/engines/symex/chc_symex.hpp"
 #include "chc/engines/cegar/chc_template_interp.hpp"
 #include "chc/engines/kind/chc_kind.hpp"

@@ -1,0 +1,11 @@
+; @args: chc.engine=symabs chc.symabs_domain=zone chc.symabs_lbe=true chc.preprocess=false
+(set-logic HORN)
+(declare-fun L0 (Int Int) Bool)
+(declare-fun L1 (Int Int Int) Bool)
+(declare-fun L2 (Int Int Int) Bool)
+(assert (L0 0 0))
+(assert (forall ((x Int) (y Int)) (=> (and (L0 x y) (< x 100)) (L1 x y (+ x 1)))))
+(assert (forall ((x Int) (y Int) (t Int)) (=> (L1 x y t) (L2 t (+ y (- t x)) t))))
+(assert (forall ((x Int) (y Int) (t Int)) (=> (L2 x y t) (L0 x y))))
+(assert (forall ((x Int) (y Int)) (=> (and (L0 x y) (or (< x 0) (not (= x y)))) false)))
+(check-sat)

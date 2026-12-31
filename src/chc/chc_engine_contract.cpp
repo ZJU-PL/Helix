@@ -197,6 +197,29 @@ constexpr std::array<ChcEngineContract, static_cast<size_t>(ChcEngineId::Count)>
         .outputs_quantified_invariants = false,
         .requires_external_verification = true,
     },
+    // SymAbs (Symbolic Abstraction-based Abstract Interpretation via OMT/Symba + WTO)
+    ChcEngineContract{
+        .id = ChcEngineId::SymAbs,
+        .name = "symabs",
+        .supports_lia = true,
+        .supports_lra = true,
+        .supports_bv_native = false,
+        .supports_bv_via_int = true,
+        .supports_arrays = true,
+        .supports_datatypes = true,
+        .supports_bg_funs = true,
+        .supports_uninterp_sort = true,
+        .supports_nonlinear_clauses = true,
+        .supports_acyclic_helper_ts = true,
+        .supports_quantified_constraints = false,
+        .preproc_mode = ChcPreprocMode::Full,
+        .bypasses_bv_to_int = false,
+        .produces_hints = ChcHintCaps::VerifiedInductive | ChcHintCaps::QfPreds,
+        .consumes_hints = ChcHintCaps::None,
+        .supports_resumable_session = true,
+        .outputs_quantified_invariants = false,
+        .requires_external_verification = true,
+    },
 }};
 
 bool constraint_is_top_forall_only(Term* constraint) {
@@ -223,6 +246,7 @@ std::optional<ChcEngineId> parse_engine_id(std::string_view name) noexcept {
     if (name == "quic3") return ChcEngineId::Quic3;
     if (name == "ice") return ChcEngineId::Ice;
     if (name == "symex") return ChcEngineId::Symex;
+    if (name == "symabs") return ChcEngineId::SymAbs;
     return std::nullopt;
 }
 
@@ -501,6 +525,11 @@ bool can_share_hints(ChcEngineId producer,
     const ChcEngineContract& c = engine_contract(consumer);
     if (p.produces_hints == ChcHintCaps::None || c.consumes_hints == ChcHintCaps::None) {
         return false;
+    }
+    // Proven globally 1-inductive QF invariants -> Spacer (e.g. SymAbs -> Spacer)
+    if (has_hint_cap(p.produces_hints, ChcHintCaps::VerifiedInductive) &&
+        has_hint_cap(c.consumes_hints, ChcHintCaps::VerifiedInductive)) {
+        return true;
     }
     // CEGAR -> Spacer: strictly compact QF arithmetic/Bool predicates promoted only if
     // globally 1-inductive (INF_LEVEL) inside Spacer.

@@ -231,7 +231,7 @@ bool OptContext::try_solve_bv_box_bit_level(WorkerState* ws,
             continue;
         }
         Term* ot = direct ? obj.term : ws->tr.translate_term(obj.term);
-        bv_specs.push_back({ot, obj.kind == ObjKind::Maximize, false});
+        bv_specs.push_back({ot, obj.kind == ObjKind::Maximize, false, std::nullopt});
         bv_to_obj.push_back(i);
     }
     if (bv_specs.empty()) return false;
@@ -891,7 +891,7 @@ LBool OptContext::execute_box(WorkerState& ws, const std::vector<Term*>& assumpt
             if (obj.kind == ObjKind::MaxSmt) continue;
             Term* wobj = ws.tr.translate_term(obj.term);
             bool pure_lin = is_pure_linear_problem(base_asserts, wobj);
-            specs.push_back({wobj, obj.kind == ObjKind::Maximize, pure_lin});
+            specs.push_back({wobj, obj.kind == ObjKind::Maximize, pure_lin, std::nullopt});
             spec_to_obj.push_back(i);
         }
         if (specs.size() >= 2) {

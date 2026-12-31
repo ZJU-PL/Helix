@@ -28,6 +28,7 @@ enum class ChcEngineId : uint8_t {
     Quic3,
     Ice,
     Symex,
+    SymAbs,
     Count
 };
 

@@ -1,0 +1,10 @@
+; @args: chc.engine=symabs chc.symabs_domain=auto chc.preprocess=false
+(set-logic HORN)
+(declare-fun F (Int Int) Bool)
+(assert (forall ((x Int)) (=> (<= x 0) (F x 0))))
+(assert (forall ((x Int) (y1 Int) (y2 Int))
+    (=> (and (> x 0) (F (- x 1) y1) (F (- x 2) y2))
+        (F x (+ y1 y2 1)))))
+(assert (forall ((x Int) (y Int))
+    (=> (and (F x y) (< y 0)) false)))
+(check-sat)

@@ -67,36 +67,62 @@ private:
 
 class ScopedOptBudget {
 public:
-    ScopedOptBudget(HelixSolver& s, int64_t budget_ms)
+    ScopedOptBudget(HelixSolver& s, int64_t budget_ms, int64_t budget_rlimit = 0)
         : s_(s),
           budget_ms_(budget_ms),
           orig_ms_(s.options().timeout_ms()),
+          budget_rlimit_(budget_rlimit),
+          orig_rlimit_(s.options().resource_limit()),
           start_(std::chrono::steady_clock::now()) {}
 
     ~ScopedOptBudget() {
         if (modified_) {
             s_.set_option(":timeout", orig_ms_);
         }
+        if (rlimit_modified_) {
+            s_.set_option(smtlib::REPRODUCIBLE_RESOURCE_LIMIT, orig_rlimit_);
+        }
     }
 
+    void charge(uint64_t ticks) noexcept { used_rlimit_ += ticks; }
+    uint64_t used_rlimit() const noexcept { return used_rlimit_; }
+
     bool expired_or_clamp() {
-        if (budget_ms_ <= 0) return false;
-        int64_t elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - start_).count();
-        int64_t rem = budget_ms_ - elapsed;
-        if (rem <= 0) return true;
-        int64_t eff = (orig_ms_ > 0) ? std::min(orig_ms_, rem) : rem;
-        s_.set_option(":timeout", eff);
-        modified_ = true;
+        if (budget_ms_ > 0) {
+            int64_t elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start_).count();
+            int64_t rem = budget_ms_ - elapsed;
+            if (rem <= 0) return true;
+            int64_t eff = (orig_ms_ > 0) ? std::min(orig_ms_, rem) : rem;
+            s_.set_option(":timeout", eff);
+            modified_ = true;
+        }
+        if (budget_rlimit_ > 0) {
+            if (used_rlimit_ >= static_cast<uint64_t>(budget_rlimit_)) return true;
+            int64_t rem_r = static_cast<int64_t>(static_cast<uint64_t>(budget_rlimit_) - used_rlimit_);
+            int64_t eff_r = (orig_rlimit_ > 0) ? std::min(orig_rlimit_, rem_r) : rem_r;
+            s_.set_option(smtlib::REPRODUCIBLE_RESOURCE_LIMIT, eff_r);
+            rlimit_modified_ = true;
+        }
         return false;
+    }
+
+    int64_t remaining_rlimit() const noexcept {
+        if (budget_rlimit_ <= 0) return 0;
+        if (used_rlimit_ >= static_cast<uint64_t>(budget_rlimit_)) return 1;
+        return static_cast<int64_t>(static_cast<uint64_t>(budget_rlimit_) - used_rlimit_);
     }
 
 private:
     HelixSolver& s_;
     int64_t budget_ms_ = 0;
     int64_t orig_ms_ = 0;
+    int64_t budget_rlimit_ = 0;
+    int64_t orig_rlimit_ = 0;
+    uint64_t used_rlimit_ = 0;
     std::chrono::steady_clock::time_point start_;
     bool modified_ = false;
+    bool rlimit_modified_ = false;
 };
 
 inline Term* mk_cmp(Theory& th, std::string_view op, Term* a, Term* b) {
@@ -160,6 +186,7 @@ inline OptValue adjust_result_val(const OptValue& v, bool is_max, bool is_bv, ui
 inline void save_model(HelixSolver& s, OptSmtResult& res,
                 const OptSmtConfig* cfg = nullptr,
                 std::vector<Term*>* out_extra = nullptr) {
+    if (cfg && !cfg->capture_models && !cfg->on_model) return;
     res.have_model = true;
     capture_solver_model(s, res.const_model, res.model_string,
                          res.func_interps, res.sort_universes, res.div_zero_interps,

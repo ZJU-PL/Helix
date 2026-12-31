@@ -1100,6 +1100,10 @@ void test_chc_refutation_proof_export();
 void test_single_engine_uncapped_defaults();
 void test_horn_quantifier_lifting_and_local_qe();
 void test_engine_contract_and_quantified_constraints();
+void test_symabs_wto_packing_thresholds();
+void test_symabs_domains_dbm_closure_and_widening();
+void test_symabs_lbe_and_back_translation();
+void test_symabs_contract_options_sessions_and_soundness();
 
 } // namespace helix_chc_test
 
@@ -1158,6 +1162,11 @@ int run_chc_tests() {
     test_single_engine_uncapped_defaults();
     test_horn_quantifier_lifting_and_local_qe();
     test_engine_contract_and_quantified_constraints();
+    // Symbolic abstraction-based abstract interpretation (SymAbs) tests
+    test_symabs_wto_packing_thresholds();
+    test_symabs_domains_dbm_closure_and_widening();
+    test_symabs_lbe_and_back_translation();
+    test_symabs_contract_options_sessions_and_soundness();
     std::cout << "All " << g_passed << " CHC unit tests passed!\n";
     return 0;
 }

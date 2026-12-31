@@ -197,6 +197,12 @@ public:
 
     void set_timeout_ms(int64_t ms);
 
+    // Sync parent timeout/rlimit into the underlying HelixSolver before direct solver calls
+    // (returns false if termination is already requested).
+    bool prepare_budget();
+    void charge_external_resource(uint64_t amount) const noexcept;
+    const TimeoutHandler* parent_timeout() const noexcept { return parent_timeout_; }
+
 private:
     void sync_cancel_from_parent();
 

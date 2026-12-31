@@ -5,6 +5,7 @@
 #include "smtlib2/helix_solver.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -32,6 +33,7 @@ struct OptSmtConfig {
     int64_t timeout_ms = 0; // Cumulative wall-clock budget for this optimization call (0 = unlimited)
     int64_t rlimit = 0;     // Reproducible resource limit mirrored from OptParams (0 = unlimited)
     std::string engine = "basic"; // "basic" | "symba"
+    bool capture_models = true;   // When false (and on_model unset), skip model snapshot/stringification
     OptOnModelCallback on_model;
     OptDrainExtraHardCallback drain_extra_hard;
 };
@@ -61,6 +63,10 @@ struct BoxObjectiveSpec {
     Term* term = nullptr;
     bool is_max = true;
     bool pure_linear_safe = false;
+    // Optional pre-known bound in the objective's native direction (lower bound for
+    // maximize, upper bound for minimize). Symba only searches strictly past this
+    // bound and skips objectives already at +/-oo.
+    std::optional<OptValue> initial_bound;
 };
 
 struct BoxObjectiveResult {
@@ -75,6 +81,7 @@ struct SymbaBoxResult {
     LBool overall = LBool::SAT;
     std::string reason_unknown;
     std::vector<BoxObjectiveResult> results;
+    uint64_t resource_used = 0;
     bool have_model = false;
     std::vector<std::pair<FunctionSymbol*, Term*>> const_model;
     std::string model_string;

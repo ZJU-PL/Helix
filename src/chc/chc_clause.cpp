@@ -1093,6 +1093,18 @@ void ChcWorkerSolver::set_timeout_ms(int64_t ms) {
     solver_->set_option(smtlib::TIMEOUT, eff_ms);
 }
 
+bool ChcWorkerSolver::prepare_budget() {
+    if (parent_timeout_ && parent_timeout_->is_termination_requested()) return false;
+    sync_cancel_from_parent();
+    return true;
+}
+
+void ChcWorkerSolver::charge_external_resource(uint64_t amount) const noexcept {
+    if (parent_timeout_ && amount > 0) {
+        parent_timeout_->charge_resource(amount);
+    }
+}
+
 Term* ChcWorkerSolver::skolemize_var(TermVariable* v, std::string_view prefix) {
     if (!v) return nullptr;
     if (auto it = var_to_skolem_.find(v); it != var_to_skolem_.end()) {
