@@ -303,7 +303,9 @@ struct ChcSymAbsSession::Impl {
     }
 
     // Stabilize a Bourdoncle WTO element list. Returns false if aborted by timeout/iter cap.
-    bool stabilize_list(const std::vector<WtoElement>& elems, uint32_t max_iters) {
+    bool stabilize_list(const std::vector<WtoElement>& elems,
+                        uint32_t max_iters,
+                        bool* out_changed = nullptr) {
         for (const WtoElement& el : elems) {
             if (terminated()) return false;
             if (max_iters > 0 && total_iterations >= max_iters) return false;
@@ -317,12 +319,16 @@ struct ChcSymAbsSession::Impl {
                 if (!cand.is_leq(states[el.head])) {
                     states[el.head] = PartitionedRelState::join(layouts[el.head], states[el.head], cand);
                     states[el.head].close_all(layouts[el.head]);
+                    if (out_changed) *out_changed = true;
                 }
                 continue;
             }
 
-            // Component(head, body): iterate until `cand <= states[head]` (after running body at least once
-            // if head is reachable and body is non-empty).
+            // Component(head, body): iterate until BOTH head AND body are stable.
+            // In CHC hypergraphs, an SCC may have entry edges entering a body node rather
+            // than `head`, so `states[head]` can initially be BOTTOM while `el.body` is
+            // reachable; therefore we must evaluate `el.body` at least once on `first_pass`
+            // even if `states[head]` is currently BOTTOM.
             const uint32_t h = el.head;
             bool first_pass = true;
             while (true) {
@@ -337,10 +343,14 @@ struct ChcSymAbsSession::Impl {
 
                 const bool stable = cand.is_leq(states[h]);
                 if (stable) {
-                    if (first_pass && !states[h].is_bottom() && !el.body.empty()) {
+                    if (first_pass && !el.body.empty()) {
                         first_pass = false;
-                        if (!stabilize_list(el.body, max_iters)) return false;
-                        continue;
+                        bool body_changed = false;
+                        if (!stabilize_list(el.body, max_iters, &body_changed)) return false;
+                        if (body_changed) {
+                            if (out_changed) *out_changed = true;
+                            continue;
+                        }
                     }
                     break;
                 }
@@ -352,11 +362,12 @@ struct ChcSymAbsSession::Impl {
                     layouts[h], states[h], cand, &thresholds,
                     cfg.widening_delay, cfg.max_threshold_widening_steps,
                     head_widen_iters[h], part_widen_iters[h]);
+                if (out_changed) *out_changed = true;
                 first_pass = false;
 
                 if (!el.body.empty()) {
                     if (!was_bottom) refresh_inner_threshold_budgets(el.body);
-                    if (!stabilize_list(el.body, max_iters)) return false;
+                    if (!stabilize_list(el.body, max_iters, out_changed)) return false;
                 }
             }
         }

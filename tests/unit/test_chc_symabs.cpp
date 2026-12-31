@@ -488,6 +488,83 @@ void test_symabs_contract_options_sessions_and_soundness() {
         CHECK(sr.status == LBool::SAT);
     }
 
+    // 6. Hypergraph WTO entry-header selection (declaration-order invariant) &
+    //    multi-entry SCC stabilization when WTO head starts at BOTTOM.
+    {
+        // sum_cps-style SCC where side-condition `Call(x)` feeds both the true loop entry
+        // `Sum(r, x)` (1-body pure entry) AND internal node `Inner4(r, x)` (2-body clause
+        // `Sum /\ Call => Inner4`), with `Inner4` declared FIRST (rel_id = 0).
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun Inner4 (Int Int) Bool)
+            (declare-fun Sum (Int Int) Bool)
+            (declare-fun Inner2 (Int Int) Bool)
+            (declare-fun Call (Int) Bool)
+            (assert (forall ((a Int)) (=> true (Call a))))
+            (assert (forall ((a Int) (c Int)) (=> (and (Call a) (> a 0) (= c (- a 1))) (Call c))))
+            (assert (forall ((a Int) (c Int)) (=> (and (Call a) (<= a 0) (= c 0)) (Sum c a))))
+            (assert (forall ((a Int) (b Int) (d Int))
+                (=> (and (Sum a d) (Call b) (> b 0) (= d (- b 1))) (Inner4 a b))))
+            (assert (forall ((a Int) (b Int) (c Int))
+                (=> (and (Inner4 b a) (= c (+ b a))) (Inner2 c a))))
+            (assert (forall ((a Int) (b Int))
+                (=> (and (Inner2 a b) (Call b) (> b 0)) (Sum a b))))
+            (assert (forall ((a Int) (b Int)) (=> (and (Sum b a) (< b a)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        SymAbsWto wto = SymAbsWto::build(prob);
+        // `Sum` (rel_id = 1), NOT `Inner4` (rel_id = 0), must be selected as the SCC's WTO head!
+        CHECK(wto.is_wto_head[1]);
+        CHECK(!wto.is_wto_head[0]);
+
+        // Must solve SAT with both LBE enabled and disabled.
+        for (bool use_lbe : {true, false}) {
+            SymAbsConfig cfg;
+            cfg.domain = SymAbsDomainKind::Zone;
+            cfg.enable_lbe = use_lbe;
+            SymAbsResult sr = ChcSymAbs::solve(prob, cfg);
+            CHECK(sr.status == LBool::SAT);
+        }
+    }
+
+    // 7. Genuine multi-entry SCC where the chosen WTO head starts at BOTTOM (only its
+    //    body node receives an entry edge from an earlier predicate, and head has a fact
+    //    edge ONLY indirectly through the body).
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun Seed (Int) Bool)
+            (declare-fun HeadA (Int) Bool)
+            (declare-fun BodyB (Int) Bool)
+            (assert (Seed 0))
+            (assert (forall ((x Int)) (=> (and (Seed x) (< x 0)) (HeadA x))))
+            (assert (forall ((x Int)) (=> (and (Seed x) (= x 0)) (BodyB x))))
+            (assert (forall ((x Int)) (=> (and (HeadA x) (< x 10)) (BodyB (+ x 1)))))
+            (assert (forall ((x Int)) (=> (and (BodyB x) (< x 10)) (HeadA (+ x 1)))))
+            (assert (forall ((x Int)) (=> (and (HeadA x) (< x 0)) false)))
+            (assert (forall ((x Int)) (=> (and (BodyB x) (< x 0)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        // Here both HeadA and BodyB have pure entry edges from Seed, so HeadA (smaller id)
+        // is WTO head, yet `Seed(0) /\ x < 0` is UNSAT so states[HeadA] starts at BOTTOM while
+        // BodyB becomes reachable from Seed(0)! Fixpoint must visit BodyB and prove SAT.
+        SymAbsConfig cfg;
+        cfg.domain = SymAbsDomainKind::Interval;
+        cfg.enable_lbe = false;
+        SymAbsResult sr = ChcSymAbs::solve(prob, cfg);
+        CHECK(sr.status == LBool::SAT);
+    }
+
     std::cout << "[PASS] test_symabs_contract_options_sessions_and_soundness\n";
     ++g_passed;
 }

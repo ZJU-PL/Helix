@@ -273,6 +273,82 @@ SymAbsWto SymAbsWto::build(const ChcProblem& prob) {
         a.erase(std::unique(a.begin(), a.end()), a.end());
     }
 
+    // Precompute SCC IDs (Tarjan) so Bourdoncle DFS enters every SCC via a genuine
+    // standalone entry predicate (all body atoms outside the SCC) rather than an internal
+    // node that merely happens to share a side-condition edge with an outer predicate.
+    std::vector<int> scc_id(R, -1);
+    {
+        std::vector<int> idx(R, -1);
+        std::vector<int> low(R, 0);
+        std::vector<bool> on_stk(R, false);
+        std::vector<uint32_t> sstk;
+        int cur_idx = 0;
+        int num_sccs = 0;
+        std::function<void(uint32_t)> tarjan = [&](uint32_t v) {
+            idx[v] = low[v] = cur_idx++;
+            sstk.push_back(v);
+            on_stk[v] = true;
+            for (uint32_t w : adj[v]) {
+                if (idx[w] == -1) {
+                    tarjan(w);
+                    low[v] = std::min(low[v], low[w]);
+                } else if (on_stk[w]) {
+                    low[v] = std::min(low[v], idx[w]);
+                }
+            }
+            if (low[v] == idx[v]) {
+                while (true) {
+                    uint32_t w = sstk.back();
+                    sstk.pop_back();
+                    on_stk[w] = false;
+                    scc_id[w] = num_sccs;
+                    if (w == v) break;
+                }
+                ++num_sccs;
+            }
+        };
+        for (uint32_t r = 0; r < R; ++r) {
+            if (active[r] && idx[r] == -1) tarjan(r);
+        }
+    }
+
+    // A clause `body => h` is a pure SCC entry for `h` iff every body predicate lies in a
+    // different SCC than `h` (including 0-body fact clauses). Prioritize such entry edges
+    // when ordering adjacency lists so loop headers are invariant to declaration order.
+    std::vector<bool> is_pure_entry_node(R, false);
+    std::vector<std::unordered_set<uint32_t>> pure_entry_targets(R);
+    for (const HornClause& c : prob.clauses) {
+        if (c.is_query() || !c.head.has_value()) continue;
+        const uint32_t h = c.head->rel_id;
+        if (h >= R || scc_id[h] < 0) continue;
+        bool all_outside = true;
+        for (const RelApp& b : c.body) {
+            if (b.rel_id < R && scc_id[b.rel_id] == scc_id[h]) {
+                all_outside = false;
+                break;
+            }
+        }
+        if (all_outside) {
+            is_pure_entry_node[h] = true;
+            for (const RelApp& b : c.body) {
+                if (b.rel_id < R) pure_entry_targets[b.rel_id].insert(h);
+            }
+        }
+    }
+
+    for (uint32_t r = 0; r < R; ++r) {
+        auto& a = adj[r];
+        const auto& pent = pure_entry_targets[r];
+        std::sort(a.begin(), a.end(), [&](uint32_t x, uint32_t y) -> bool {
+            const bool px = pent.count(x) != 0;
+            const bool py = pent.count(y) != 0;
+            if (px != py) return px;
+            if (is_pure_entry_node[x] != is_pure_entry_node[y]) return static_cast<bool>(is_pure_entry_node[x]);
+            if (is_fact_head[x] != is_fact_head[y]) return static_cast<bool>(is_fact_head[x]);
+            return x < y;
+        });
+    }
+
     // Bourdoncle (1993) recursive Tarjan WTO algorithm.
     std::vector<int> dfn(R, 0);
     std::vector<uint32_t> stk;
@@ -329,9 +405,14 @@ SymAbsWto SymAbsWto::build(const ChcProblem& prob) {
         return sub;
     };
 
-    // Visit fact-head entry points first so loop components naturally pick entry headers!
+    // Visit fact-head entry points first, then other pure SCC entries, then remaining nodes.
     for (uint32_t r = 0; r < R; ++r) {
         if (active[r] && is_fact_head[r] && dfn[r] == 0) {
+            visit(r, wto.elements);
+        }
+    }
+    for (uint32_t r = 0; r < R; ++r) {
+        if (active[r] && is_pure_entry_node[r] && dfn[r] == 0) {
             visit(r, wto.elements);
         }
     }
