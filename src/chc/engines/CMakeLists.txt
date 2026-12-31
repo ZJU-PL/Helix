@@ -49,5 +49,6 @@ target_sources(helix_chc PRIVATE
     symabs/chc_symabs_lbe.cpp
     symabs/chc_symabs_domain.cpp
     symabs/chc_symabs_alpha.cpp
+    symabs/chc_symabs_witness.cpp
     symabs/chc_symabs.cpp
 )

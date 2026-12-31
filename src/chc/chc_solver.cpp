@@ -386,7 +386,7 @@ ChcParams ChcParams::from_option_map(const OptionMap& opts) {
     p.symabs_widening_delay = static_cast<uint32_t>(opts.chc_symabs_widening_delay());
     p.symabs_narrowing_iters = static_cast<uint32_t>(opts.chc_symabs_narrowing_iters());
     p.symabs_max_oct_cluster = static_cast<uint32_t>(opts.chc_symabs_max_oct_cluster());
-    p.symabs_bool_partition = static_cast<uint32_t>(opts.chc_symabs_bool_partition());
+    p.symabs_partition_bits = static_cast<uint32_t>(opts.chc_symabs_partition_bits());
     p.share_hints = opts.chc_share_hints();
     p.portfolio_max_rounds = static_cast<uint32_t>(opts.chc_portfolio_max_rounds());
     p.timeout_ms = opts.timeout_ms();
@@ -884,7 +884,7 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
         sc.widening_delay = params_.symabs_widening_delay;
         sc.narrowing_iters = params_.symabs_narrowing_iters;
         sc.max_oct_cluster = params_.symabs_max_oct_cluster;
-        sc.max_bool_partition_bits = params_.symabs_bool_partition;
+        sc.max_partition_bits = params_.symabs_partition_bits;
         sc.max_iterations = max_iters;
         sc.verify_solution = params_.verify_solution;
         sc.sat_solver = params_.sat_solver;
@@ -924,6 +924,12 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
         if (sr.status == LBool::SAT) {
             out.status = LBool::SAT;
             out.solution = std::move(sr.solution);
+            out.stats.winning_engine = "symabs";
+            return true;
+        }
+        if (sr.status == LBool::UNSAT) {
+            out.status = LBool::UNSAT;
+            out.cex = std::move(sr.cex);
             out.stats.winning_engine = "symabs";
             return true;
         }

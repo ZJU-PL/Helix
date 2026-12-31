@@ -283,7 +283,7 @@ public:
     int64_t chc_symabs_widening_delay() const noexcept { return chc_symabs_widening_delay_; }
     int64_t chc_symabs_narrowing_iters() const noexcept { return chc_symabs_narrowing_iters_; }
     int64_t chc_symabs_max_oct_cluster() const noexcept { return chc_symabs_max_oct_cluster_; }
-    int64_t chc_symabs_bool_partition() const noexcept { return chc_symabs_bool_partition_; }
+    int64_t chc_symabs_partition_bits() const noexcept { return chc_symabs_partition_bits_; }
     bool chc_share_hints() const noexcept { return chc_share_hints_; }
     int64_t chc_portfolio_max_rounds() const noexcept { return chc_portfolio_max_rounds_; }
 
@@ -446,7 +446,7 @@ private:
     int64_t chc_symabs_widening_delay_ = 2;
     int64_t chc_symabs_narrowing_iters_ = 4;
     int64_t chc_symabs_max_oct_cluster_ = 8;
-    int64_t chc_symabs_bool_partition_ = 3;
+    int64_t chc_symabs_partition_bits_ = 3;
     bool chc_share_hints_ = true;
     int64_t chc_portfolio_max_rounds_ = 6;
     bool strings_exp_ = true;

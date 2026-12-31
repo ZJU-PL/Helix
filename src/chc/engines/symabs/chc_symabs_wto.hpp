@@ -23,6 +23,7 @@ struct SymAbsWto {
     std::vector<WtoElement> elements;
     std::vector<bool> is_wto_head;                  // True iff rel_id is a WTO component head
     std::vector<bool> has_self_loop;                // True iff some clause has rel_id in both body & head
+    std::vector<int> scc_id;                        // Tarjan SCC index per rel_id (-1 if inactive)
     std::vector<std::vector<uint32_t>> incoming;    // Non-query clauses with head == rel_id
     std::vector<std::vector<uint32_t>> outgoing;    // Clauses where rel_id appears in body
     std::vector<uint32_t> fact_clauses;             // Clauses with empty body and non-empty head

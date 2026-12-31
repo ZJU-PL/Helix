@@ -311,6 +311,7 @@ SymAbsWto SymAbsWto::build(const ChcProblem& prob) {
             if (active[r] && idx[r] == -1) tarjan(r);
         }
     }
+    wto.scc_id = scc_id;
 
     // A clause `body => h` is a pure SCC entry for `h` iff every body predicate lies in a
     // different SCC than `h` (including 0-body fact clauses). Prioritize such entry edges

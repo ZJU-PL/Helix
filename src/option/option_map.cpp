@@ -138,7 +138,7 @@ void OptionMap::init_defaults() {
     chc_symabs_widening_delay_ = 2;
     chc_symabs_narrowing_iters_ = 4;
     chc_symabs_max_oct_cluster_ = 8;
-    chc_symabs_bool_partition_ = 3;
+    chc_symabs_partition_bits_ = 3;
     chc_share_hints_ = true;
     chc_portfolio_max_rounds_ = 6;
     strings_exp_ = true;
@@ -595,10 +595,10 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
         chc_symabs_max_oct_cluster_ = v;
         return;
     }
-    if (key == ":chc.symabs-bool-partition") {
+    if (key == ":chc.symabs-partition-bits") {
         const int64_t v = as_i64();
-        if (v < 0 || v > 6) throw SMTLIBException("Invalid chc.symabs-bool-partition: must be in [0, 6]");
-        chc_symabs_bool_partition_ = v;
+        if (v < 0 || v > 6) throw SMTLIBException("Invalid chc.symabs-partition-bits: must be in [0, 6]");
+        chc_symabs_partition_bits_ = v;
         return;
     }
     if (key == ":chc.share-hints") { chc_share_hints_ = as_bool(); return; }
@@ -871,7 +871,7 @@ OptionValue OptionMap::get(std::string_view key) const {
     if (key == ":chc.symabs-widening-delay") return chc_symabs_widening_delay_;
     if (key == ":chc.symabs-narrowing-iters") return chc_symabs_narrowing_iters_;
     if (key == ":chc.symabs-max-oct-cluster") return chc_symabs_max_oct_cluster_;
-    if (key == ":chc.symabs-bool-partition") return chc_symabs_bool_partition_;
+    if (key == ":chc.symabs-partition-bits") return chc_symabs_partition_bits_;
     if (key == ":chc.share-hints") return chc_share_hints_;
     if (key == ":chc.portfolio-max-rounds") return chc_portfolio_max_rounds_;
     if (key == smtlib::STRINGS_EXP) return strings_exp_;

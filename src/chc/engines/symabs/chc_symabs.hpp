@@ -28,7 +28,7 @@ struct SymAbsConfig {
     bool enable_guided_restart = true;    // Halbwachs-Henry 1-shot restart with narrowed landmarks
     uint32_t max_iterations = 0;          // 0 = unlimited (governed by timeout/rlimit)
     uint32_t max_oct_cluster = 8;         // Max numeric vars per Zone/Octagon cluster
-    uint32_t max_bool_partition_bits = 3; // Small-Bool control-state partitioning (up to 2^3 = 8)
+    uint32_t max_partition_bits = 3;      // Max state-partitioning bits (Bool params + demand-driven guards, 0 = off)
     uint32_t max_extra_templates = 16;    // Max extra dynamic linear templates per relation
     bool use_karr_seed = true;
     bool verify_solution = true;
@@ -37,8 +37,9 @@ struct SymAbsConfig {
 };
 
 struct SymAbsResult {
-    LBool status = LBool::UNKNOWN; // SAT (verified safe) or UNKNOWN (never UNSAT)
+    LBool status = LBool::UNKNOWN; // SAT (verified safe), UNSAT (verified CEX), or UNKNOWN
     ChcSolution solution;
+    ChcCounterexample cex;
     uint32_t iterations = 0;
     uint32_t alpha_calls = 0;
     SymAbsDomainKind final_domain = SymAbsDomainKind::Interval;

@@ -305,7 +305,7 @@ void test_symabs_contract_options_sessions_and_soundness() {
         CHECK(opts.chc_symabs_widening_delay() == 2);
         CHECK(opts.chc_symabs_narrowing_iters() == 4);
         CHECK(opts.chc_symabs_max_oct_cluster() == 8);
-        CHECK(opts.chc_symabs_bool_partition() == 3);
+        CHECK(opts.chc_symabs_partition_bits() == 3);
 
         opts.set_from_string(":chc.engine", "symabs");
         opts.set_from_string(":chc.symabs", "true");
@@ -314,7 +314,7 @@ void test_symabs_contract_options_sessions_and_soundness() {
         opts.set_from_string(":chc.symabs-widening-delay", "3");
         opts.set_from_string(":chc.symabs-narrowing-iters", "1");
         opts.set_from_string(":chc.symabs-max-oct-cluster", "6");
-        opts.set_from_string(":chc.symabs-bool-partition", "2");
+        opts.set_from_string(":chc.symabs-partition-bits", "2");
 
         ChcParams p = ChcParams::from_option_map(opts);
         CHECK(p.engine == "symabs");
@@ -324,7 +324,7 @@ void test_symabs_contract_options_sessions_and_soundness() {
         CHECK(p.symabs_widening_delay == 3);
         CHECK(p.symabs_narrowing_iters == 1);
         CHECK(p.symabs_max_oct_cluster == 6);
-        CHECK(p.symabs_bool_partition == 2);
+        CHECK(p.symabs_partition_bits == 2);
 
         // Invalid domain rejected
         bool threw = false;
@@ -563,6 +563,146 @@ void test_symabs_contract_options_sessions_and_soundness() {
         cfg.enable_lbe = false;
         SymAbsResult sr = ChcSymAbs::solve(prob, cfg);
         CHECK(sr.status == LBool::SAT);
+    }
+
+    // 8. Demand-driven guard partitioning:
+    //    (a) Phase-separating branch guard (McCarthy 91: n <= 100 vs n > 100)
+    //    (b) Query-precondition guards on preserved input params (gib: c=1, b=0 => res >= 0)
+    //    (c) Two-phase linear loop (s_split pattern: i < 5000 vs i >= 5000)
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem mc91 = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun M (Int Int) Bool)
+            (assert (forall ((n Int) (r Int)) (=> (and (> n 100) (= r (- n 10))) (M r n))))
+            (assert (forall ((n Int) (r1 Int) (r0 Int))
+                (=> (and (<= n 100) (M r1 (+ n 11)) (M r0 r1)) (M r0 n))))
+            (assert (forall ((n Int) (r Int)) (=> (and (M r n) (<= n 101) (not (= r 91))) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        // Unpartitioned Zone cannot prove McCarthy 91 (convex hull loses upper bound r <= 91).
+        SymAbsConfig cfg_off;
+        cfg_off.domain = SymAbsDomainKind::Zone;
+        cfg_off.max_partition_bits = 0;
+        CHECK(ChcSymAbs::solve(mc91, cfg_off).status == LBool::UNKNOWN);
+
+        // Demand-driven guard partitioning discovers `n <= 100` and proves SAT!
+        SymAbsConfig cfg_on;
+        cfg_on.domain = SymAbsDomainKind::Zone;
+        cfg_on.max_partition_bits = 3;
+        SymAbsResult sr = ChcSymAbs::solve(mc91, cfg_on);
+        CHECK(sr.status == LBool::SAT);
+    }
+
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem gib = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun G (Int Int Int Int) Bool)
+            (assert (forall ((a Int) (d Int) (c Int) (b Int)) (=> (and (= d 0) (= a b)) (G a d c b))))
+            (assert (forall ((a Int) (d Int) (c Int) (b Int)) (=> (and (= d 1) (= a c)) (G a d c b))))
+            (assert (forall ((a Int) (d Int) (c Int) (b Int) (g1 Int) (g2 Int))
+                (=> (and (not (= d 0)) (not (= d 1))
+                         (G g1 (- d 2) c b) (G g2 (- d 1) c b) (= a (+ g1 g2)))
+                    (G a d c b))))
+            (assert (forall ((r Int) (n Int) (c Int) (b Int))
+                (=> (and (G r n c b) (= c 1) (= b 0) (< r 0)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        SymAbsConfig cfg_off;
+        cfg_off.domain = SymAbsDomainKind::Interval;
+        cfg_off.max_partition_bits = 0;
+        CHECK(ChcSymAbs::solve(gib, cfg_off).status == LBool::UNKNOWN);
+
+        SymAbsConfig cfg_on;
+        cfg_on.domain = SymAbsDomainKind::Interval;
+        cfg_on.max_partition_bits = 3;
+        CHECK(ChcSymAbs::solve(gib, cfg_on).status == LBool::SAT);
+    }
+
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem ssplit = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun Inv (Int Int) Bool)
+            (assert (Inv 0 0))
+            (assert (forall ((i Int) (j Int) (j2 Int))
+                (=> (and (Inv i j) (< i 10000) (= j2 (ite (< i 5000) (+ j 1) (- j 1))))
+                    (Inv (+ i 1) j2))))
+            (assert (forall ((i Int) (j Int))
+                (=> (and (Inv i j) (= i 10000) (not (= j 0))) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        SymAbsConfig cfg_off;
+        cfg_off.domain = SymAbsDomainKind::Octagon;
+        cfg_off.max_partition_bits = 0;
+        CHECK(ChcSymAbs::solve(ssplit, cfg_off).status == LBool::UNKNOWN);
+
+        SymAbsConfig cfg_on;
+        cfg_on.domain = SymAbsDomainKind::Octagon;
+        cfg_on.max_partition_bits = 3;
+        CHECK(ChcSymAbs::solve(ssplit, cfg_on).status == LBool::SAT);
+    }
+
+    // 9. Bidirectional Pos/Neg concrete witness propagation: verified UNSAT on both
+    //    linear and non-linear unsafe CHCs without backtracking/time-slicing.
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem lin_unsat = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun Inv (Int) Bool)
+            (assert (Inv 0))
+            (assert (forall ((x Int)) (=> (and (Inv x) (< x 10)) (Inv (+ x 1)))))
+            (assert (forall ((x Int)) (=> (and (Inv x) (= x 5)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        SymAbsConfig cfg;
+        cfg.domain = SymAbsDomainKind::Interval;
+        SymAbsResult sr = ChcSymAbs::solve(lin_unsat, cfg);
+        CHECK(sr.status == LBool::UNSAT);
+        CHECK(sr.cex.valid);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_counterexample(lin_unsat, sr.cex, verr), verr);
+    }
+
+    {
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem nl_unsat = parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun Tree (Int) Bool)
+            (assert (Tree 0))
+            (assert (forall ((x1 Int) (x2 Int))
+                (=> (and (Tree x1) (Tree x2)) (Tree (+ x1 x2 1)))))
+            (assert (forall ((x Int)) (=> (and (Tree x) (= x 7)) false)))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        SymAbsConfig cfg;
+        cfg.domain = SymAbsDomainKind::Interval;
+        SymAbsResult sr = ChcSymAbs::solve(nl_unsat, cfg);
+        CHECK(sr.status == LBool::UNSAT);
+        CHECK(sr.cex.valid);
+        std::string verr;
+        CHECK_MSG(ChcVerifier::verify_counterexample(nl_unsat, sr.cex, verr), verr);
     }
 
     std::cout << "[PASS] test_symabs_contract_options_sessions_and_soundness\n";

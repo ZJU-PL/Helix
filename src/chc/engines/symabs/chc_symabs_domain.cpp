@@ -151,10 +151,33 @@ opt::OptValue opt_tighten_int(const opt::OptValue& a) {
 // RelDomainLayout
 // =========================================================================
 
+Term* RelDomainLayout::build_partition_bit_term(Theory& th,
+                                                const RelSym& rs,
+                                                size_t bit_idx,
+                                                std::span<Term* const> arg_terms) const {
+    if (bit_idx < bool_params.size()) {
+        const uint32_t pidx = bool_params[bit_idx];
+        if (!arg_terms.empty() && pidx < arg_terms.size()) return arg_terms[pidx];
+        return rs.canonical_params[pidx];
+    }
+    const size_t gidx = bit_idx - bool_params.size();
+    Term* g = partition_guards[gidx];
+    if (arg_terms.empty()) return g;
+    std::unordered_map<TermVariable*, Term*> subst;
+    subst.reserve(rs.canonical_params.size());
+    for (size_t i = 0; i < rs.canonical_params.size() && i < arg_terms.size(); ++i) {
+        if (rs.canonical_params[i] && arg_terms[i]) {
+            subst.emplace(rs.canonical_params[i], arg_terms[i]);
+        }
+    }
+    return simplify_chc_term(th, substitute_term(th, g, subst));
+}
+
 RelDomainLayout RelDomainLayout::build(const RelSym& rs,
                                        const RelVarPacking& packing,
                                        SymAbsDomainKind concrete_domain,
-                                       uint32_t max_bool_partition_bits) {
+                                       uint32_t max_partition_bits,
+                                       std::span<Term* const> extra_guards) {
     RelDomainLayout layout;
     layout.rel_id = rs.id;
     layout.domain = (concrete_domain == SymAbsDomainKind::Auto)
@@ -162,9 +185,17 @@ RelDomainLayout RelDomainLayout::build(const RelSym& rs,
                         : concrete_domain;
     layout.num_params = packing.num_params;
     layout.bool_params = packing.bool_params;
+    const uint32_t cap_bits = std::min<uint32_t>(max_partition_bits, 6u);
+    const bool bools_fit = (cap_bits > 0) && (packing.bool_params.size() <= cap_bits);
+    if (bools_fit && !extra_guards.empty()) {
+        for (Term* g : extra_guards) {
+            if (!g) continue;
+            if (layout.bool_params.size() + layout.partition_guards.size() >= cap_bits) break;
+            layout.partition_guards.push_back(g);
+        }
+    }
     layout.use_bool_partition =
-        !packing.bool_params.empty() &&
-        packing.bool_params.size() <= max_bool_partition_bits;
+        bools_fit && (!layout.bool_params.empty() || !layout.partition_guards.empty());
 
     for (const auto& cl : packing.clusters) {
         ClusterInfo ci;
@@ -965,7 +996,7 @@ PartitionedRelState PartitionedRelState::top(const RelDomainLayout& layout) {
     PartitionedRelState st;
     st.use_bool_partition_ = layout.use_bool_partition;
     if (st.use_bool_partition_) {
-        const uint32_t nmasks = 1u << layout.bool_params.size();
+        const uint32_t nmasks = 1u << layout.partition_bit_count();
         for (uint32_t m = 0; m < nmasks; ++m) {
             st.partitions_.emplace(static_cast<uint8_t>(m), NumericState::top(layout));
         }
@@ -994,7 +1025,7 @@ bool PartitionedRelState::is_bottom() const noexcept {
 bool PartitionedRelState::is_top(const RelDomainLayout& layout) const noexcept {
     if (is_bottom()) return false;
     if (use_bool_partition_) {
-        const uint32_t nmasks = 1u << layout.bool_params.size();
+        const uint32_t nmasks = 1u << layout.partition_bit_count();
         if (partitions_.size() != nmasks) return false;
         for (const auto& [m, ns] : partitions_) {
             (void)m;
@@ -1243,8 +1274,9 @@ Term* PartitionedRelState::concretize(Theory& th,
     };
 
     if (use_bool_partition_) {
-        // Optimization: if all 2^b masks are present with identical NumericState, drop Bool guards!
-        const uint32_t nmasks = 1u << layout.bool_params.size();
+        // Optimization: if all 2^b masks are present with identical NumericState, drop partition guards!
+        const size_t nbits = layout.partition_bit_count();
+        const uint32_t nmasks = 1u << nbits;
         if (partitions_.size() == nmasks && nmasks > 1) {
             const NumericState& first = partitions_.begin()->second;
             bool all_eq = true;
@@ -1265,10 +1297,10 @@ Term* PartitionedRelState::concretize(Theory& th,
         for (const auto& [mask, ns] : partitions_) {
             if (ns.is_bottom()) continue;
             std::vector<Term*> conj;
-            for (size_t k = 0; k < layout.bool_params.size(); ++k) {
-                Term* bp = get_arg(layout.bool_params[k]);
+            for (size_t k = 0; k < nbits; ++k) {
+                Term* bt = layout.build_partition_bit_term(th, rs, k, arg_terms);
                 bool bit = ((mask >> k) & 1u) != 0u;
-                conj.push_back(bit ? bp : th.mk_not(bp));
+                conj.push_back(bit ? bt : th.mk_not(bt));
             }
             Term* nterm = ns.concretize(th, rs, layout, arg_terms);
             if (nterm != th.true_term()) conj.push_back(nterm);
@@ -1303,27 +1335,28 @@ void PartitionedRelState::collect_inductive_atoms(Theory& th,
     if (use_bool_partition_) {
         // Export:
         //  (1) Global numeric join across all reachable partitions (always a clean conjunctive lemma!),
-        //  (2) Constant Bool parameters across all reachable masks,
-        //  (3) Compact implication `(mask => atom)` when partitions differ and total formula is small.
+        //  (2) Constant partition bits (Bool params & guards) across all reachable masks,
+        //  (3) Compact disjunction when partitions differ and total formula is small.
+        const size_t nbits = layout.partition_bit_count();
         NumericState joined = NumericState::bottom(layout);
-        std::vector<BoolVal3> bvals(layout.bool_params.size(), BoolVal3::Bottom);
+        std::vector<BoolVal3> bvals(nbits, BoolVal3::Bottom);
         for (const auto& [mask, ns] : partitions_) {
             if (ns.is_bottom()) continue;
             joined = NumericState::join(layout, joined, ns);
-            for (size_t k = 0; k < layout.bool_params.size(); ++k) {
+            for (size_t k = 0; k < nbits; ++k) {
                 BoolVal3 v = (((mask >> k) & 1u) != 0u) ? BoolVal3::True : BoolVal3::False;
                 bvals[k] = bool3_join(bvals[k], v);
             }
         }
         joined.collect_atoms(th, rs, layout, out_atoms);
-        for (size_t k = 0; k < layout.bool_params.size(); ++k) {
-            Term* bp = rs.canonical_params[layout.bool_params[k]];
-            if (bvals[k] == BoolVal3::True) out_atoms.push_back(bp);
-            else if (bvals[k] == BoolVal3::False) out_atoms.push_back(th.mk_not(bp));
+        for (size_t k = 0; k < nbits; ++k) {
+            Term* bt = layout.build_partition_bit_term(th, rs, k);
+            if (bvals[k] == BoolVal3::True) out_atoms.push_back(bt);
+            else if (bvals[k] == BoolVal3::False) out_atoms.push_back(th.mk_not(bt));
         }
         if (partitions_.size() > 1 && partitions_.size() <= 4) {
             Term* full = concretize(th, rs, layout);
-            if (full && full != th.true_term() && dag_size(full) <= 32) {
+            if (full && full != th.true_term() && dag_size(full) <= 48) {
                 out_atoms.push_back(full);
             }
         }

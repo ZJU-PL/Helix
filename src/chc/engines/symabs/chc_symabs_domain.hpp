@@ -70,14 +70,26 @@ struct RelDomainLayout {
     bool use_bool_partition = false;
     std::vector<uint32_t> num_params;
     std::vector<uint32_t> bool_params;
+    // Demand-driven semantic partition guards (Bool terms over rs.canonical_params).
+    std::vector<Term*> partition_guards;
     std::vector<ClusterInfo> clusters;
     std::vector<ExtraTemplateSpec> extra_specs;
     std::vector<LinearTemplate> templates;
 
+    size_t partition_bit_count() const noexcept {
+        return use_bool_partition ? (bool_params.size() + partition_guards.size()) : 0u;
+    }
+
+    Term* build_partition_bit_term(Theory& th,
+                                   const RelSym& rs,
+                                   size_t bit_idx,
+                                   std::span<Term* const> arg_terms = {}) const;
+
     static RelDomainLayout build(const RelSym& rs,
                                  const RelVarPacking& packing,
                                  SymAbsDomainKind concrete_domain,
-                                 uint32_t max_bool_partition_bits);
+                                 uint32_t max_partition_bits,
+                                 std::span<Term* const> extra_guards = {});
 
     // Build the SMT arithmetic term for template `t` over `arg_terms` (length == rs.arity()).
     static Term* build_template_expr(Theory& th,

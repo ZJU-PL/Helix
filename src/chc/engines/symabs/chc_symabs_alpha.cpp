@@ -232,11 +232,22 @@ ClauseAlphaContext ClauseAlphaContext::build(const ChcProblem& prob,
         check_lin(wexpr);
         ctx.head_template_terms.push_back(wexpr);
     }
-    ctx.head_bool_terms.reserve(head_layout.bool_params.size());
-    for (uint32_t bp : head_layout.bool_params) {
-        Term* wbt = ctx.worker->to_worker(c.head->args[bp]);
-        check_lin(wbt);
-        ctx.head_bool_terms.push_back(wbt);
+    if (head_layout.use_bool_partition) {
+        const size_t nbits = head_layout.partition_bit_count();
+        ctx.head_bool_terms.reserve(nbits);
+        for (size_t k = 0; k < nbits; ++k) {
+            Term* bt = head_layout.build_partition_bit_term(th, hrs, k, c.head->args);
+            Term* wbt = ctx.worker->to_worker(bt);
+            check_lin(wbt);
+            ctx.head_bool_terms.push_back(wbt);
+        }
+    } else {
+        ctx.head_bool_terms.reserve(head_layout.bool_params.size());
+        for (uint32_t bp : head_layout.bool_params) {
+            Term* wbt = ctx.worker->to_worker(c.head->args[bp]);
+            check_lin(wbt);
+            ctx.head_bool_terms.push_back(wbt);
+        }
     }
 
     ctx.is_pure_linear_arith = pure_lin;
@@ -290,7 +301,7 @@ AlphaClauseResult compute_clause_post(const ChcProblem& prob,
     }
 
     if (head_layout.use_bool_partition) {
-        const uint32_t nmasks = 1u << head_layout.bool_params.size();
+        const uint32_t nmasks = 1u << head_layout.partition_bit_count();
         std::vector<bool> mask_done(nmasks, false);
 
         ScopedWorkerPop block_scope(*ctx.worker);
