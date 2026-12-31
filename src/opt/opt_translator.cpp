@@ -623,28 +623,35 @@ Term* mk_no_worse(Theory& th, const OptContext::Objective& obj, const OptValue& 
     return th.term(th.get_function(smtlib::LEQ, s2), obj.term, th.constant(ref.finite, s));
 }
 
-OptValue eval_objective_val(HelixSolver& w, const OptContext::Objective& obj) {
+std::optional<OptValue> eval_objective_val(HelixSolver& w, const OptContext::Objective& obj) {
     if (obj.kind == OptContext::ObjKind::MaxSmt) {
         if (obj.softs.empty()) return OptValue::zero();
         std::vector<Term*> ts;
         ts.reserve(obj.softs.size());
         for (const auto& sc : obj.softs) ts.push_back(sc.formula);
         auto vals = w.get_value(ts);
+        if (vals.size() != obj.softs.size()) return std::nullopt;
         Term* tt = w.theory().true_term();
+        Term* ft = w.theory().false_term();
         Rational cost = Rational::zero();
         for (size_t i = 0; i < obj.softs.size(); ++i) {
-            if (vals[i].value != tt) cost = cost.add(obj.softs[i].weight);
+            if (vals[i].value == tt) continue;
+            if (vals[i].value != ft) return std::nullopt;
+            cost = cost.add(obj.softs[i].weight);
         }
         return OptValue::from_rational(cost);
     }
     Term* arr[1] = {obj.term};
     auto vals = w.get_value(arr);
-    if (vals.empty() || !vals[0].value || !vals[0].value->is_constant()) return OptValue::zero();
+    if (vals.empty() || !vals[0].value || !vals[0].value->is_constant()) return std::nullopt;
     Term* v = vals[0].value;
     if (v->sort()->is_bitvec_sort()) {
         return OptValue::from_rational(Rational::value_of(v->as_const()->as_bigint()));
     }
-    return OptValue::from_rational(v->as_const()->rational());
+    if (v->sort()->is_numeric_sort()) {
+        return OptValue::from_rational(v->as_const()->rational());
+    }
+    return std::nullopt;
 }
 
 OptModelSnapshot snapshot_from_maxsmt_res(const MaxSmtResult& mr) {

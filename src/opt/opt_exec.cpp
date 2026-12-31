@@ -1123,14 +1123,20 @@ LBool OptContext::execute_pareto(WorkerState& ws, const std::vector<Term*>& assu
         // Guided Improvement Algorithm (GIA): climb from feasible point until non-dominated.
         std::vector<OptValue> cur;
         cur.reserve(w_objs.size());
-        auto eval_all = [&]() {
+        auto eval_all = [&]() -> bool {
             cur.clear();
             for (const auto& wobj : w_objs) {
-                cur.push_back(eval_objective_val(w, wobj));
+                auto ov = eval_objective_val(w, wobj);
+                if (!ov) return false;
+                cur.push_back(*ov);
             }
+            return true;
         };
 
-        eval_all();
+        if (!eval_all()) {
+            reason_unknown_ = "could not evaluate Pareto objective as rational constant";
+            return LBool::UNKNOWN;
+        }
         std::vector<std::pair<FunctionSymbol*, Term*>> best_c;
         std::string best_ms;
         std::vector<ModelBuilder::FuncInterpData> best_fis;
@@ -1263,7 +1269,11 @@ LBool OptContext::execute_pareto(WorkerState& ws, const std::vector<Term*>& assu
                     reason_unknown_ = "pareto frontier has an unattained open supremum";
                     return LBool::UNKNOWN;
                 }
-                eval_all();
+                if (!eval_all()) {
+                    w.pop(1);
+                    reason_unknown_ = "could not evaluate Pareto objective as rational constant";
+                    return LBool::UNKNOWN;
+                }
                 capture_solver_model(w, best_c, best_ms, best_fis, best_univs, best_dz, best_fp, best_unmat);
                 w.pop(1);
                 // Match Z3's GIA: once a model is dominated, jump straight onto the
