@@ -1,0 +1,11 @@
+; @args: chc.engine=cegar chc.template_interp=true
+(set-logic HORN)
+(set-info :status sat)
+(declare-fun AInv ((Array Int Int) Int) Bool)
+(assert (forall ((a (Array Int Int)) (i Int))
+  (=> (= (select a i) 42) (AInv a i))))
+(assert (forall ((a (Array Int Int)) (i Int))
+  (=> (AInv a i) (AInv (store a (+ i 1) 7) i))))
+(assert (forall ((a (Array Int Int)) (i Int))
+  (=> (and (AInv a i) (distinct (select a i) 42)) false)))
+(check-sat)

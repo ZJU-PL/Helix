@@ -1,0 +1,10 @@
+; @args: chc.engine=ice chc.preprocess=false
+(set-logic HORN)
+(set-info :status unsat)
+(declare-datatypes ((IntList 0)) (((nil) (cons (hd Int) (tl IntList)))))
+(declare-fun Reach (IntList) Bool)
+(assert (Reach nil))
+(assert (forall ((l IntList)) (=> (Reach l) (Reach (cons 1 l)))))
+(assert (forall ((l IntList))
+  (=> (and (Reach l) ((_ is cons) l) ((_ is cons) (tl l)) (= (hd l) 1)) false)))
+(check-sat)

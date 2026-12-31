@@ -1,0 +1,10 @@
+; @args: --sygus-enum=smart
+(set-logic ALL)
+(declare-datatype Box ((mk-box (val Int))))
+(define-fun eq_box ((x Int) (y Int)) Bool (= (val (mk-box x)) y))
+(synth-fun f ((x Int)) Int
+  ((I Int))
+  ((I Int (x (+ I 1)))))
+(declare-var a Int)
+(constraint (eq_box (f a) a))
+(check-synth)

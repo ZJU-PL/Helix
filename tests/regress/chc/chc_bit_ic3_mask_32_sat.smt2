@@ -1,0 +1,12 @@
+; @args: chc.engine=bit-ic3 chc.preprocess=false
+(set-logic HORN)
+(set-info :status sat)
+(declare-fun Mask ((_ BitVec 32)) Bool)
+(assert (forall ((x (_ BitVec 32)))
+  (Mask (bvor (bvand x #x0000ff00) #x00000005))))
+(assert (forall ((x (_ BitVec 32)) (m (_ BitVec 32)))
+  (=> (Mask x)
+      (Mask (bvxor x (bvand m #x0000ff00))))))
+(assert (forall ((x (_ BitVec 32)))
+  (=> (and (Mask x) (= (bvand x #x00ff00ff) #x00000004)) false)))
+(check-sat)

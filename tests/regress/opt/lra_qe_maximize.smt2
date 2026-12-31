@@ -1,0 +1,6 @@
+(set-logic LRA)
+(declare-const x Real)
+(assert (exists ((z Real)) (and (>= z 0.0) (<= z 3.0) (= x (+ z 2.0)))))
+(maximize x)
+(check-sat)
+(get-objectives)

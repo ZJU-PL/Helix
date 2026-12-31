@@ -1,0 +1,8 @@
+(set-logic UFBV)
+(set-option :produce-models true)
+(set-option :sygus-inference "try")
+(declare-fun h ((_ BitVec 8)) (_ BitVec 8))
+(assert (forall ((x (_ BitVec 8))) (= (h (bvnot x)) (bvnot (h x)))))
+(check-sat)
+(get-model)
+(get-value ((= (h (bvnot #x0f)) (bvnot (h #x0f)))))

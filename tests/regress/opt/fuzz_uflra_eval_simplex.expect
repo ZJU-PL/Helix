@@ -1,0 +1,4 @@
+sat
+(objectives
+ (a (+ 10 (* (- 1) epsilon)))
+)

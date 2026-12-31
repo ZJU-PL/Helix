@@ -1,0 +1,9 @@
+@contains % SZS status CounterSatisfiable
+@contains % SZS output start FiniteModel for
+@contains % SZS output end FiniteModel for
+@contains fi_domain
+@contains fi_functors
+@contains !=
+@contains mul(
+@contains e =
+@no-error

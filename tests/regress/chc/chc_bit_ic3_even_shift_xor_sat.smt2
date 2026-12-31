@@ -1,0 +1,13 @@
+; @args: chc.engine=bit-ic3 chc.preprocess=false
+(set-option :produce-models true)
+(set-logic HORN)
+(declare-fun Loop ((_ BitVec 16)) Bool)
+(assert (forall ((x (_ BitVec 16)))
+  (Loop (bvand x #xfffe))))
+(assert (forall ((x (_ BitVec 16)) (m (_ BitVec 16)))
+  (=> (Loop x)
+      (Loop (bvxor x (bvshl m #x0001))))))
+(assert (forall ((x (_ BitVec 16)))
+  (=> (and (Loop x) (= (bvand x #x0001) #x0001)) false)))
+(check-sat)
+(get-model)

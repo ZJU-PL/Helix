@@ -1,0 +1,5 @@
+(set-logic QF_LIA)
+(declare-const a Int)
+(declare-const b Int)
+(assert (= (+ a 0) (- b 0)))
+(find-synth :rewrite_input)

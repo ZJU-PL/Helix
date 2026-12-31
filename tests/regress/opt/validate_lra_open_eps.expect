@@ -1,0 +1,5 @@
+unknown
+(objectives
+ (x (+ 5 (* (- 1) epsilon)))
+ (y (interval (- oo) oo))
+)

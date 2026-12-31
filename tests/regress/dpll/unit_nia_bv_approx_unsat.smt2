@@ -1,0 +1,5 @@
+(set-logic QF_NIA)
+(declare-fun x () Int)
+(assert (= (* x x) (- 1)))
+(set-info :status unsat)
+(check-sat)

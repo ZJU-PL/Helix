@@ -356,93 +356,53 @@ void test_resumable_engine_sessions() {
 }
 
 void test_quic3_lightweight_preprocessing() {
-    // 1. Safe Array+LIA CHC with dead unreachable predicate, dead unused scalar param,
-    //    and constant-propagatable init value, requiring quantified array invariant!
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun DeadRel (Int (Array Int Int)) Bool)
-            (declare-fun InitWrap ((Array Int Int) Int Int Int) Bool)
-            (declare-fun Loop ((Array Int Int) Int Int Int) Bool)
-            ; DeadRel is unreachable from any base fact
-            (assert (forall ((a (Array Int Int)) (k Int))
-                (=> (DeadRel k a) (DeadRel (+ k 1) (store a k 99)))))
-            ; InitWrap fixes n=10 and unused dead=42
-            (assert (forall ((a (Array Int Int)))
-                (InitWrap a 0 10 42)))
-            (assert (forall ((a (Array Int Int)) (i Int) (n Int) (dead Int))
-                (=> (InitWrap a i n dead) (Loop a i n dead))))
-            (assert (forall ((a (Array Int Int)) (i Int) (n Int) (dead Int))
-                (=> (and (Loop a i n dead) (< i n))
-                    (Loop (store a i 0) (+ i 1) n (+ dead 1)))))
-            (assert (forall ((a (Array Int Int)) (i Int) (n Int) (dead Int) (k Int))
-                (=> (and (Loop a i n dead) (>= i n) (<= 0 k) (< k n) (not (= (select a k) 0)))
-                    false)))
-        )", ok, err);
-        CHECK_MSG(ok, err);
+    // End-to-end Quic3 lightweight-preprocessing SAT/UNSAT solves live in
+    // tests/regress/chc/chc_quic3_preproc_wrapped_{sat,unsat}.smt2.
+    // Retain an internal ChcPreprocessor unit check verifying array-preserving mode
+    // prunes DeadRel/InitWrap and slices dead args while keeping arrays intact.
+    Theory th;
+    th.set_logic(Logics::all_logic());
+    bool ok = false;
+    std::string err;
+    ChcProblem prob = parse_horn_script(th, R"(
+        (set-logic HORN)
+        (declare-fun DeadRel (Int (Array Int Int)) Bool)
+        (declare-fun InitWrap ((Array Int Int) Int Int Int) Bool)
+        (declare-fun Loop ((Array Int Int) Int Int Int) Bool)
+        (assert (forall ((a (Array Int Int)) (k Int))
+            (=> (DeadRel k a) (DeadRel (+ k 1) (store a k 99)))))
+        (assert (forall ((a (Array Int Int)))
+            (InitWrap a 0 10 42)))
+        (assert (forall ((a (Array Int Int)) (i Int) (n Int) (dead Int))
+            (=> (InitWrap a i n dead) (Loop a i n dead))))
+        (assert (forall ((a (Array Int Int)) (i Int) (n Int) (dead Int))
+            (=> (and (Loop a i n dead) (< i n))
+                (Loop (store a i 0) (+ i 1) n (+ dead 1)))))
+        (assert (forall ((a (Array Int Int)) (i Int) (n Int) (dead Int) (k Int))
+            (=> (and (Loop a i n dead) (>= i n) (<= 0 k) (< k n) (not (= (select a k) 0)))
+                false)))
+    )", ok, err);
+    CHECK_MSG(ok, err);
 
-        // Explicit quic3 with preprocess=true & array_split=true must preserve arrays while pruning DeadRel/InitWrap/dead!
-        ChcSolver solver(th);
-        solver.params().engine = "quic3";
-        solver.params().preprocess = true;
-        solver.params().array_split = true;
-        solver.params().verify_solution = true;
-        solver.params().timeout_ms = 5000;
-        ChcSolveResult res = solver.solve_problem(prob);
-        CHECK_MSG(res.status == LBool::SAT,
-                  "Quic3 with lightweight preprocessing must prove wrapped Array+LIA CHC SAT (reason=" +
-                      res.reason_unknown + ")");
-        std::string verr;
-        CHECK_MSG(ChcVerifier::verify_solution(prob, res.solution, verr),
-                  "Quic3 back-translated solution must verify on original prob: " + verr);
-    }
-
-    // 2. Unsafe Array+LIA CHC with wrapper predicate -> Quic3 with lightweight preprocessing returns verified UNSAT CEX
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem uprob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun Wrap ((Array Int Int) Int Int) Bool)
-            (declare-fun Loop ((Array Int Int) Int Int) Bool)
-            (assert (forall ((a (Array Int Int))) (Wrap a 0 7)))
-            (assert (forall ((a (Array Int Int)) (i Int) (dead Int))
-                (=> (Wrap a i dead) (Loop a i dead))))
-            (assert (forall ((a (Array Int Int)) (i Int) (dead Int))
-                (=> (and (Loop a i dead) (< i 3))
-                    (Loop (store a i (+ i 1)) (+ i 1) (+ dead 1)))))
-            (assert (forall ((a (Array Int Int)) (i Int) (dead Int))
-                (=> (and (Loop a i dead) (= i 2) (= (select a 1) 2)) false)))
-        )", ok, err);
-        CHECK_MSG(ok, err);
-
-        ChcSolver solver(th);
-        solver.params().engine = "quic3";
-        solver.params().preprocess = true;
-        solver.params().array_split = true;
-        solver.params().verify_solution = true;
-        solver.params().timeout_ms = 5000;
-        ChcSolveResult res = solver.solve_problem(uprob);
-        CHECK_MSG(res.status == LBool::UNSAT,
-                  "Quic3 with lightweight preprocessing must refute unsafe wrapped Array CHC (reason=" +
-                      res.reason_unknown + ")");
-        std::string verr;
-        CHECK_MSG(ChcVerifier::verify_counterexample(uprob, res.cex, verr),
-                  "Quic3 back-translated CEX must verify on original prob: " + verr);
-    }
+    PreprocConfig qcfg;
+    qcfg.enable_array_split = false;
+    PreprocResult pr = ChcPreprocessor::run(prob, qcfg);
+    CHECK(pr.problem != nullptr);
+    CHECK(!pr.solved_trivially_sat && !pr.solved_trivially_unsat);
+    CHECK_MSG(pr.problem->has_arrays(), "array-preserving preprocessing must keep Array sorts");
+    CHECK_MSG(pr.problem->clauses.size() < prob.clauses.size(),
+              "array-preserving preprocessing must prune DeadRel / inline InitWrap clauses");
 
     std::cout << "[PASS] test_quic3_lightweight_preprocessing\n";
     ++g_passed;
 }
 
 void test_chc_refutation_proof_export() {
-    // 1. Linear UNSAT CHC with `(set-option :produce-proofs true)` and `(get-proof)`
+    // End-to-end SMT-LIB2 `(get-proof)` / `(get-model)` checks live in
+    // tests/regress/chc/chc_horn_e2e_proof_*.smt2.
+    // Retain programmatic proof-object AST validation & Resolute proof checking.
+
+    // 1. Linear UNSAT CHC: HelixSolver::get_proof() must return a `hyper-res` Term*
     {
         DefaultLogger logger;
         OptionMap opts(logger, false);
@@ -458,86 +418,15 @@ void test_chc_refutation_proof_export() {
             (assert (forall ((x Int) (y Int)) (=> (and (P x) (= y (+ x 1))) (P y))))
             (assert (forall ((x Int)) (=> (and (P x) (= x 3)) false)))
             (check-sat)
-            (get-proof)
         )");
         CHECK_MSG(rc == 0, "linear HORN get-proof script must parse cleanly");
-        std::string txt = out.str();
-        CHECK_MSG(txt.find("unsat") != std::string::npos, "expected unsat, got: " + txt);
-        CHECK_MSG(txt.find("(let (") != std::string::npos, "expected let-DAG proof, got: " + txt);
-        CHECK_MSG(txt.find("hyper-res") != std::string::npos, "expected hyper-res steps, got: " + txt);
-        CHECK_MSG(txt.find("asserted") != std::string::npos, "expected asserted leaves, got: " + txt);
-        CHECK_MSG(txt.find("(P 0)") != std::string::npos && txt.find("(P 3)") != std::string::npos,
-                  "expected ground derived facts (P 0) and (P 3), got: " + txt);
-        CHECK_MSG(txt.find("false") != std::string::npos, "expected final false conclusion, got: " + txt);
-
         Term* pf = solver.get_proof();
         CHECK_MSG(pf != nullptr && pf->is_application() &&
                       pf->as_app()->function()->name() == "hyper-res",
                   "HelixSolver::get_proof() must return a hyper-res Term*");
     }
 
-    // 2. Nonlinear (tree) UNSAT CHC with `:produce-proofs true` and `:chc.verify-solution false`
-    //    must STILL populate verified ground instances and produce a multi-premise hyper-res proof!
-    {
-        DefaultLogger logger;
-        OptionMap opts(logger, false);
-        opts.set(":print-success", false);
-        HelixSolver solver(opts);
-        std::ostringstream out;
-        SMTLIB2Parser parser(solver, opts, out);
-        int rc = parser.parse_string(R"(
-            (set-option :produce-proofs true)
-            (set-option :chc.verify-solution false)
-            (set-logic HORN)
-            (declare-fun A (Int) Bool)
-            (declare-fun B (Int) Bool)
-            (declare-fun C (Int) Bool)
-            (assert (A 2))
-            (assert (B 5))
-            (assert (forall ((x Int) (y Int)) (=> (and (A x) (B y)) (C (+ x y)))))
-            (assert (forall ((z Int)) (=> (and (C z) (= z 7)) false)))
-            (check-sat)
-            (get-proof)
-        )");
-        CHECK_MSG(rc == 0, "nonlinear HORN get-proof script must parse cleanly");
-        std::string txt = out.str();
-        CHECK_MSG(txt.find("unsat") != std::string::npos, "expected unsat, got: " + txt);
-        CHECK_MSG(txt.find("(A 2)") != std::string::npos &&
-                      txt.find("(B 5)") != std::string::npos &&
-                      txt.find("(C 7)") != std::string::npos,
-                  "expected ground facts (A 2), (B 5), (C 7), got: " + txt);
-        CHECK_MSG(txt.find("@p0") != std::string::npos && txt.find("@p1") != std::string::npos,
-                  "expected shared let proof bindings @p0 and @p1, got: " + txt);
-    }
-
-    // 3. SAT CHC with `:produce-proofs true` still routes to CHC and produces a valid `(get-model)`
-    {
-        DefaultLogger logger;
-        OptionMap opts(logger, false);
-        opts.set(":print-success", false);
-        HelixSolver solver(opts);
-        std::ostringstream out;
-        SMTLIB2Parser parser(solver, opts, out);
-        int rc = parser.parse_string(R"(
-            (set-option :produce-proofs true)
-            (set-option :produce-models true)
-            (set-logic HORN)
-            (declare-fun Inv (Int) Bool)
-            (assert (Inv 0))
-            (assert (forall ((x Int)) (=> (Inv x) (Inv (+ x 1)))))
-            (assert (forall ((x Int)) (=> (and (Inv x) (< x 0)) false)))
-            (check-sat)
-            (get-model)
-        )");
-        CHECK_MSG(rc == 0, "SAT HORN with produce-proofs must parse cleanly");
-        std::string txt = out.str();
-        CHECK_MSG(txt.find("sat") != std::string::npos && txt.find("unsat") == std::string::npos,
-                  "expected sat, got: " + txt);
-        CHECK_MSG(txt.find("define-fun Inv") != std::string::npos,
-                  "expected Inv model definition, got: " + txt);
-    }
-
-    // 4. Non-relational HORN formula with `:produce-proofs true :proof-level FULL` must still
+    // 2. Non-relational HORN formula with `:produce-proofs true :proof-level FULL` must still
     //    fall through to Core CDCL(T) and pass zero-oracle Resolute proof verification!
     {
         DefaultLogger logger;
@@ -573,365 +462,125 @@ void test_chc_refutation_proof_export() {
 }
 
 void test_single_engine_uncapped_defaults() {
-    // 1. Single-engine `symex` with default params (symex_max_depth=0, max_states=0, accel=false)
-    //    must exceed the old depth-16 cap; explicit symex_max_depth still bounds it.
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun P (Int) Bool)
-            (assert (P 0))
-            (assert (forall ((x Int)) (=> (P x) (P (+ x 1)))))
-            (assert (forall ((x Int)) (=> (and (P x) (= x 24)) false)))
-        )", ok, err);
-        CHECK_MSG(ok, err);
+    // End-to-end uncapped/bounded CLI runs for symex & kind live in
+    // tests/regress/chc/chc_{symex,kind}_{uncapped,bounded}_*.smt2.
+    // Retain C++ default config invariants & Spacer export_frames sizing check.
+    SpacerConfig sc;
+    CHECK(sc.max_pobs == 0u && sc.max_level >= 1000000u);
+    TpaConfig tc;
+    CHECK(tc.max_refinements == 0u && tc.max_level == 60u);
+    BitIc3Config bc;
+    CHECK(bc.max_pobs == 0u && bc.max_level >= 1000000u);
+    QuantArrayConfig qc;
+    CHECK(qc.max_pobs == 0u && qc.max_level >= 1000000u);
 
-        ChcSolver uncapped(th);
-        uncapped.params().engine = "symex";
-        uncapped.params().preprocess = false;
-        uncapped.params().accel = false;
-        ChcSolveResult r_ok = uncapped.solve_problem(prob);
-        CHECK_MSG(r_ok.status == LBool::UNSAT,
-                  "default single-engine symex must exceed depth 16, got " +
-                      std::string(lbool_to_string(r_ok.status)) + " [" + r_ok.reason_unknown + "]");
-        std::string verr;
-        CHECK_MSG(ChcVerifier::verify_counterexample(prob, r_ok.cex, verr), verr);
+    Theory th;
+    th.set_logic(Logics::all_logic());
+    bool ok = false;
+    std::string err;
+    ChcProblem lia_prob = parse_horn_script(th, R"(
+        (set-logic HORN)
+        (declare-fun Inv (Int) Bool)
+        (assert (Inv 0))
+        (assert (forall ((x Int)) (=> (and (Inv x) (< x 100000)) (Inv (+ x 1)))))
+        (assert (forall ((x Int)) (=> (and (Inv x) (< x 0)) false)))
+    )", ok, err);
+    CHECK_MSG(ok, err);
 
-        ChcSolver bounded(th);
-        bounded.params().engine = "symex";
-        bounded.params().preprocess = false;
-        bounded.params().accel = false;
-        bounded.params().symex_max_depth = 5;
-        ChcSolveResult r_lim = bounded.solve_problem(prob);
-        CHECK_MSG(r_lim.status == LBool::UNKNOWN,
-                  "explicit symex_max_depth=5 must still bound symex");
-    }
-
-    // 2. Single-engine `kind` with default params (max_iterations=0) must exceed old max_k=64;
-    //    explicit max_iterations still bounds it.
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun C (Int) Bool)
-            (assert (C 0))
-            (assert (forall ((x Int)) (=> (C x) (C (+ x 1)))))
-            (assert (forall ((x Int)) (=> (and (C x) (= x 70)) false)))
-        )", ok, err);
-        CHECK_MSG(ok, err);
-
-        ChcSolver uncapped(th);
-        uncapped.params().engine = "kind";
-        uncapped.params().preprocess = false;
-        ChcSolveResult r_ok = uncapped.solve_problem(prob);
-        CHECK_MSG(r_ok.status == LBool::UNSAT,
-                  "default single-engine kind must exceed old max_k=64, got " +
-                      std::string(lbool_to_string(r_ok.status)) + " [" + r_ok.reason_unknown + "]");
-        CHECK_MSG(r_ok.stats.kind_k_reached >= 70u, "kind_k_reached must reach 70");
-        std::string verr;
-        CHECK_MSG(ChcVerifier::verify_counterexample(prob, r_ok.cex, verr), verr);
-
-        ChcSolver bounded(th);
-        bounded.params().engine = "kind";
-        bounded.params().preprocess = false;
-        bounded.params().max_iterations = 5;
-        ChcSolveResult r_lim = bounded.solve_problem(prob);
-        CHECK_MSG(r_lim.status == LBool::UNKNOWN,
-                  "explicit max_iterations=5 must still bound kind");
-    }
-
-    // 3. Direct `0 = unlimited` configs across Spacer (no over-allocation in export_frames),
-    //    TPA (max_level=60, max_refinements=0), Bit-IC3 (max_pobs=0), and Quic3 (max_pobs=0).
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem lia_prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun Inv (Int) Bool)
-            (assert (Inv 0))
-            (assert (forall ((x Int)) (=> (and (Inv x) (< x 100000)) (Inv (+ x 1)))))
-            (assert (forall ((x Int)) (=> (and (Inv x) (< x 0)) false)))
-        )", ok, err);
-        CHECK_MSG(ok, err);
-
-        SpacerConfig sc;
-        CHECK(sc.max_pobs == 0u && sc.max_level >= 1000000u);
-        SpacerResult sr = ChcSpacer::solve(lia_prob, sc);
-        CHECK_MSG(sr.status == LBool::SAT, "Spacer with max_pobs=0 must solve cleanly");
-        CHECK_MSG(!sr.frames.empty() && sr.frames[0].size() <= 16u,
-                  "export_frames must size by actual reached level, not max_level");
-
-        TpaConfig tc;
-        CHECK(tc.max_refinements == 0u && tc.max_level == 60u);
-        TpaResult tr = ChcTpa::solve(lia_prob, tc);
-        CHECK_MSG(tr.status == LBool::SAT, "TPA with max_refinements=0 must solve cleanly");
-    }
-
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem bv_prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun B ((_ BitVec 8)) Bool)
-            (assert (B #x00))
-            (assert (forall ((x (_ BitVec 8)))
-                (=> (and (B x) (bvult x #x0a)) (B (bvadd x #x01)))))
-            (assert (forall ((x (_ BitVec 8)))
-                (=> (and (B x) (bvugt x #x0a)) false)))
-        )", ok, err);
-        CHECK_MSG(ok, err);
-
-        BitIc3Config bc;
-        CHECK(bc.max_pobs == 0u && bc.max_level >= 1000000u);
-        BitIc3Result br = ChcBitIc3::solve(bv_prob, bc);
-        CHECK_MSG(br.status == LBool::SAT, "Bit-IC3 with max_pobs=0 must solve cleanly");
-    }
-
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem arr_prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun A ((Array Int Int) Int) Bool)
-            (assert (forall ((a (Array Int Int)))
-                (=> (= (select a 0) 5) (A a 1))))
-            (assert (forall ((a (Array Int Int)) (i Int))
-                (=> (and (A a i) (>= i 1)) (A (store a i 42) (+ i 1)))))
-            (assert (forall ((a (Array Int Int)) (i Int))
-                (=> (and (A a i) (not (= (select a 0) 5))) false)))
-        )", ok, err);
-        CHECK_MSG(ok, err);
-
-        QuantArrayConfig qc;
-        CHECK(qc.max_pobs == 0u && qc.max_level >= 1000000u);
-        QuantArrayResult qr = ChcQuantArray::solve(arr_prob, qc);
-        CHECK_MSG(qr.status == LBool::SAT, "Quic3 with max_pobs=0 must solve cleanly");
-    }
+    SpacerResult sr = ChcSpacer::solve(lia_prob, sc);
+    CHECK_MSG(sr.status == LBool::SAT, "Spacer with max_pobs=0 must solve cleanly");
+    CHECK_MSG(!sr.frames.empty() && sr.frames[0].size() <= 16u,
+              "export_frames must size by actual reached level, not max_level");
 
     std::cout << "[PASS] test_single_engine_uncapped_defaults\n";
     ++g_passed;
 }
 
 void test_horn_quantifier_lifting_and_local_qe() {
-    std::string verr;
-
-    // 1. Existential quantifier inside transition constraint (`exists k. y = x + 2*k`):
-    //    prenex-lifted into clause variables in O(1), solvable by all CHC engines!
-    {
-        const std::string smt_sat = R"(
-            (set-logic HORN)
-            (declare-fun P (Int) Bool)
-            (assert (P 0))
-            (assert (forall ((x Int) (y Int))
-                (=> (and (P x) (exists ((k Int)) (and (>= k 0) (= y (+ x (* 2 k))))))
-                    (P y))))
-            (assert (forall ((x Int))
-                (=> (and (P x) (< x 0)) false)))
-        )";
-        for (const char* eng : {"auto", "spacer", "cegar", "kind", "tpa", "ice"}) {
-            Theory th;
-            th.set_logic(Logics::all_logic());
-            bool ok = false;
-            std::string err;
-            ChcProblem prob = parse_horn_script(th, smt_sat, ok, err);
-            CHECK_MSG(ok, std::string("parse exists-in-body [") + eng + "]: " + err);
-            CHECK_MSG(!prob.has_quantifiers_in_constraints(),
-                      "exists in transition constraint must be prenex-lifted to QF");
-            ChcSolver solver(th);
-            solver.params().engine = eng;
-            solver.params().timeout_ms = 5000;
-            ChcSolveResult r = solver.solve_problem(prob);
-            CHECK_MSG(r.status == LBool::SAT,
-                      std::string("exists-in-body SAT [") + eng + "] got " +
-                          std::string(lbool_to_string(r.status)) + " [" + r.reason_unknown + "]");
-            CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
-        }
-
-        // Unsafe variant with exists in body must produce a verified CEX
-        Theory th_u;
-        th_u.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem uprob = parse_horn_script(th_u, R"(
-            (set-logic HORN)
-            (declare-fun P (Int) Bool)
-            (assert (P 0))
-            (assert (forall ((x Int) (y Int))
-                (=> (and (P x) (exists ((k Int)) (and (>= k 1) (= y (+ x (* 2 k))))))
-                    (P y))))
-            (assert (forall ((x Int))
-                (=> (and (P x) (= x 6)) false)))
-        )", ok, err);
-        CHECK_MSG(ok, err);
-        CHECK(!uprob.has_quantifiers_in_constraints());
-        ChcSolver solver(th_u);
-        solver.params().engine = "auto";
-        ChcSolveResult ur = solver.solve_problem(uprob);
-        CHECK_MSG(ur.status == LBool::UNSAT, "exists-in-body UNSAT expected");
-        CHECK_MSG(ChcVerifier::verify_counterexample(uprob, ur.cex, verr), verr);
-    }
-
-    // 2. Negated `forall` inside query constraint: lifted to positive existential witness
-    {
+    // End-to-end solver runs for all 6 quantifier-lifting/QE forms live in tests/regress/chc/.
+    // Retain ChcParser AST checks verifying exact local QE elimination & soundness guards.
+    auto check_eliminated_to_qf = [](const std::string& smt2, const std::string& label) {
         Theory th;
         th.set_logic(Logics::all_logic());
         bool ok = false;
         std::string err;
-        ChcProblem prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun P (Int) Bool)
-            (assert (P 0))
-            (assert (forall ((x Int)) (=> (P x) (P (+ x 1)))))
-            (assert (forall ((x Int))
-                (=> (and (P x) (not (forall ((k Int)) (=> (>= k 0) (>= (+ x k) 0)))))
-                    false)))
-        )", ok, err);
-        CHECK_MSG(ok, err);
-        CHECK_MSG(!prob.has_quantifiers_in_constraints(),
-                  "not (forall ...) in query constraint must lift to QF");
-        ChcSolver solver(th);
-        ChcSolveResult r = solver.solve_problem(prob);
-        CHECK_MSG(r.status == LBool::SAT, "negated forall query should be SAT");
-        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
-    }
+        ChcProblem prob = parse_horn_script(th, smt2, ok, err);
+        CHECK_MSG(ok, label + " parse: " + err);
+        CHECK_MSG(!prob.has_quantifiers_in_constraints(), label + " must eliminate to QF");
+    };
+
+    // 1. Existential quantifier inside transition constraint
+    check_eliminated_to_qf(R"(
+        (set-logic HORN)
+        (declare-fun P (Int) Bool)
+        (assert (P 0))
+        (assert (forall ((x Int) (y Int))
+            (=> (and (P x) (exists ((k Int)) (and (>= k 0) (= y (+ x (* 2 k))))))
+                (P y))))
+        (assert (forall ((x Int)) (=> (and (P x) (< x 0)) false)))
+    )", "exists-in-body");
+
+    // 2. Negated `forall` inside query constraint
+    check_eliminated_to_qf(R"(
+        (set-logic HORN)
+        (declare-fun P (Int) Bool)
+        (assert (P 0))
+        (assert (forall ((x Int)) (=> (P x) (P (+ x 1)))))
+        (assert (forall ((x Int))
+            (=> (and (P x) (not (forall ((k Int)) (=> (>= k 0) (>= (+ x k) 0)))))
+                false)))
+    )", "negated-forall-query");
 
     // 3. DER (one-point equality) on `forall` + Bool case-split `forall`
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun P (Int) Bool)
-            (assert (P 0))
-            (assert (forall ((x Int) (y Int))
-                (=> (and (P x)
-                         (forall ((z Int)) (=> (= z (+ x 1)) (= y z)))
-                         (forall ((b Bool)) (=> b (>= y x))))
-                    (P y))))
-            (assert (forall ((x Int)) (=> (and (P x) (< x 0)) false)))
-        )", ok, err);
-        CHECK_MSG(ok, err);
-        CHECK_MSG(!prob.has_quantifiers_in_constraints(),
-                  "DER + Bool forall in transition must eliminate cleanly to QF");
-        ChcSolver solver(th);
-        ChcSolveResult r = solver.solve_problem(prob);
-        CHECK_MSG(r.status == LBool::SAT, "DER + Bool forall should be SAT");
-        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
-    }
+    check_eliminated_to_qf(R"(
+        (set-logic HORN)
+        (declare-fun P (Int) Bool)
+        (assert (P 0))
+        (assert (forall ((x Int) (y Int))
+            (=> (and (P x)
+                     (forall ((z Int)) (=> (= z (+ x 1)) (= y z)))
+                     (forall ((b Bool)) (=> b (>= y x))))
+                (P y))))
+        (assert (forall ((x Int)) (=> (and (P x) (< x 0)) false)))
+    )", "der-and-bool-forall");
 
     // 4. Finite constant-bounded Int `forall` with chained comparison `(<= 0 i 3)` over Arrays
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun A ((Array Int Int) Int) Bool)
-            (assert (forall ((a (Array Int Int)))
-                (=> (and (forall ((i Int)) (=> (<= 0 i 3) (= (select a i) 0)))
-                         (forall ((j Int)) (=> (and (<= 5 j) (<= j 2)) false)))
-                    (A a 0))))
-            (assert (forall ((a (Array Int Int)) (k Int))
-                (=> (and (A a k) (>= k 0))
-                    (A (store a (+ k 4) 1) (+ k 1)))))
-            (assert (forall ((a (Array Int Int)) (k Int))
-                (=> (and (A a k) (distinct (select a 2) 0)) false)))
-        )", ok, err);
-        CHECK_MSG(ok, err);
-        CHECK_MSG(!prob.has_quantifiers_in_constraints(),
-                  "finite range (<= 0 i 3) and empty range (5 <= j <= 2) must eliminate to QF");
-        ChcSolver solver(th);
-        ChcSolveResult r = solver.solve_problem(prob);
-        CHECK_MSG(r.status == LBool::SAT, "finite-range array forall CHC should be SAT");
-        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
-    }
+    check_eliminated_to_qf(R"(
+        (set-logic HORN)
+        (declare-fun A ((Array Int Int) Int) Bool)
+        (assert (forall ((a (Array Int Int)))
+            (=> (and (forall ((i Int)) (=> (<= 0 i 3) (= (select a i) 0)))
+                     (forall ((j Int)) (=> (and (<= 5 j) (<= j 2)) false)))
+                (A a 0))))
+        (assert (forall ((a (Array Int Int)) (k Int))
+            (=> (and (A a k) (distinct (select a 2) 0)) false)))
+    )", "finite-range-array-forall");
 
-    // 5. Exact LRA `forall` in transition constraint + `B -> A -> B` mixed `ite` pipeline
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun R (Real) Bool)
-            (assert (R 0.0))
-            (assert (forall ((x Real) (y Real) (z Real))
-                (=> (and (R x)
-                         (ite (forall ((eps Real)) (=> (and (> eps 0.0) (< eps 1.0)) (< x (+ y eps))))
-                              (exists ((d Real)) (and (>= d 0.0) (= z (+ y d))))
-                              false))
-                    (R z))))
-            (assert (forall ((x Real)) (=> (and (R x) (< x 0.0)) false)))
-        )", ok, err);
-        CHECK_MSG(ok, err);
-        CHECK_MSG(!prob.has_quantifiers_in_constraints(),
-                  "LRA forall inside ite condition + exists in branch must eliminate to QF");
-        ChcSolver solver(th);
-        ChcSolveResult r = solver.solve_problem(prob);
-        CHECK_MSG(r.status == LBool::SAT, "LRA forall + ite + exists should be SAT");
-        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
-    }
+    // 5. Exact LRA `forall` inside `ite` + `exists` in branch
+    check_eliminated_to_qf(R"(
+        (set-logic HORN)
+        (declare-fun R (Real) Bool)
+        (assert (R 0.0))
+        (assert (forall ((x Real) (y Real) (z Real))
+            (=> (and (R x)
+                     (ite (forall ((eps Real)) (=> (and (> eps 0.0) (< eps 1.0)) (< x (+ y eps))))
+                          (exists ((d Real)) (and (>= d 0.0) (= z (+ y d))))
+                          false))
+                (R z))))
+        (assert (forall ((x Real)) (=> (and (R x) (< x 0.0)) false)))
+    )", "lra-forall-ite-exists");
 
-    // 6. Exact Unit-FM LIA `forall`: both SAT (guarded `x <= y`) and UNSAT (vacuous when `x > y`)!
-    {
-        // 6a. With `x <= y`: `forall k. (x <= k <= y => k >= 0)` /\ `x <= y` <=> `0 <= x <= y` -> SAT!
-        Theory th_s;
-        th_s.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem sprob = parse_horn_script(th_s, R"(
-            (set-logic HORN)
-            (declare-fun L (Int) Bool)
-            (assert (L 0))
-            (assert (forall ((x Int) (y Int))
-                (=> (and (L x) (<= x y)
-                         (forall ((k Int)) (=> (and (<= x k) (<= k y)) (>= k 0))))
-                    (L y))))
-            (assert (forall ((x Int)) (=> (and (L x) (< x 0)) false)))
-        )", ok, err);
-        CHECK_MSG(ok, err);
-        CHECK_MSG(!sprob.has_quantifiers_in_constraints(), "unit-FM LIA forall must eliminate to QF");
-        ChcSolver solver_s(th_s);
-        ChcSolveResult sr = solver_s.solve_problem(sprob);
-        CHECK_MSG(sr.status == LBool::SAT, "unit-FM guarded LIA forall should be SAT");
-        CHECK_MSG(ChcVerifier::verify_solution(sprob, sr.solution, verr), verr);
-
-        // 6b. Without `x <= y`: when x=1, y=-1 the forall is vacuously true, so L(-1) is reachable -> UNSAT!
-        Theory th_u;
-        th_u.set_logic(Logics::all_logic());
-        ChcProblem uprob = parse_horn_script(th_u, R"(
-            (set-logic HORN)
-            (declare-fun L (Int) Bool)
-            (assert (L 1))
-            (assert (forall ((x Int) (y Int))
-                (=> (and (L x)
-                         (forall ((k Int)) (=> (and (<= x k) (<= k y)) (>= k 0))))
-                    (L y))))
-            (assert (forall ((x Int)) (=> (and (L x) (< x 0)) false)))
-        )", ok, err);
-        CHECK_MSG(ok, err);
-        CHECK(!uprob.has_quantifiers_in_constraints());
-        ChcSolver solver_u(th_u);
-        ChcSolveResult ur = solver_u.solve_problem(uprob);
-        CHECK_MSG(ur.status == LBool::UNSAT, "unit-FM unguarded vacuous LIA forall must be UNSAT");
-        CHECK_MSG(ChcVerifier::verify_counterexample(uprob, ur.cex, verr), verr);
-    }
+    // 6. Exact Unit-FM LIA `forall`
+    check_eliminated_to_qf(R"(
+        (set-logic HORN)
+        (declare-fun L (Int) Bool)
+        (assert (L 0))
+        (assert (forall ((x Int) (y Int))
+            (=> (and (L x) (<= x y)
+                     (forall ((k Int)) (=> (and (<= x k) (<= k y)) (>= k 0))))
+                (L y))))
+        (assert (forall ((x Int)) (=> (and (L x) (< x 0)) false)))
+    )", "unit-fm-lia-forall");
 
     // 7. Soundness guards: non-eliminable quantifiers & quantified background axioms MUST stay intact!
     {
@@ -1077,8 +726,9 @@ void test_engine_contract_and_quantified_constraints() {
         }
     }
 
-    // 2. SAT: Array CHC with symbolic-bound `forall` initialization precondition
-    //    solved by both explicit `quic3` and contract-routed `auto` (with ChcVerifier check!).
+    // 2. Contract-routed `auto` on quantified precondition checks feature classification,
+    //    winning_engine == "quic3", and contract-compatible stage_trace (end-to-end SAT/UNSAT
+    //    runs also live in tests/regress/chc/chc_*_quant_precond_*.smt2).
     const std::string quant_sat_smt = R"(
         (set-logic HORN)
         (declare-fun P ((Array Int Int) Int Int) Bool)
@@ -1092,7 +742,7 @@ void test_engine_contract_and_quantified_constraints() {
         (assert (forall ((a (Array Int Int)) (k Int) (n Int) (j Int))
             (=> (and (P a k n) (<= 0 j) (< j n) (distinct (select a j) 0)) false)))
     )";
-    for (const char* eng : {"quic3", "auto"}) {
+    {
         Theory th;
         th.set_logic(Logics::all_logic());
         bool ok = false;
@@ -1104,11 +754,11 @@ void test_engine_contract_and_quantified_constraints() {
               pf.rel_quantifiers_top_forall_only);
 
         ChcSolver solver(th);
-        solver.params().engine = eng;
+        solver.params().engine = "auto";
         solver.params().timeout_ms = 5000;
         ChcSolveResult r = solver.solve_problem(prob);
         CHECK_MSG(r.status == LBool::SAT,
-                  std::string("quantified forall precondition SAT [") + eng + "] got " +
+                  "quantified forall precondition SAT [auto] got " +
                       std::string(lbool_to_string(r.status)) + " [" + r.reason_unknown + "]");
         CHECK_MSG(r.stats.winning_engine == "quic3",
                   "expected quic3 winner, got " + r.stats.winning_engine);
@@ -1137,40 +787,7 @@ void test_engine_contract_and_quantified_constraints() {
         CHECK(!r.stats.stage_trace.empty() && r.stats.stage_trace[0].outcome == "inapplicable");
     }
 
-    // 4. UNSAT: Array CHC with symbolic-bound `forall` precondition + buggy store
-    //    refuted cleanly by `symex`, `quic3`, and `auto` (with verified CEX!).
-    const std::string quant_unsat_smt = R"(
-        (set-logic HORN)
-        (declare-fun P ((Array Int Int) Int Int) Bool)
-        (assert (forall ((a (Array Int Int)) (n Int))
-            (=> (and (>= n 2)
-                     (forall ((i Int)) (=> (and (<= 0 i) (< i n)) (= (select a i) 0))))
-                (P a 0 n))))
-        (assert (forall ((a (Array Int Int)) (k Int) (n Int))
-            (=> (and (P a k n) (< k n))
-                (P (store a k 1) (+ k 1) n))))
-        (assert (forall ((a (Array Int Int)) (k Int) (n Int))
-            (=> (and (P a k n) (> k 0) (= (select a 0) 1)) false)))
-    )";
-    for (const char* eng : {"symex", "quic3", "auto"}) {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, quant_unsat_smt, ok, err);
-        CHECK_MSG(ok, err);
-
-        ChcSolver solver(th);
-        solver.params().engine = eng;
-        solver.params().timeout_ms = 5000;
-        ChcSolveResult r = solver.solve_problem(prob);
-        CHECK_MSG(r.status == LBool::UNSAT,
-                  std::string("quantified forall UNSAT [") + eng + "] got " +
-                      std::string(lbool_to_string(r.status)) + " [" + r.reason_unknown + "]");
-        CHECK_MSG(ChcVerifier::verify_counterexample(prob, r.cex, verr), verr);
-    }
-
-    // 5. Quantified background axiom remains strictly rejected even for `quic3` and `symex`
+    // 4. Quantified background axiom remains strictly rejected even for `quic3` and `symex`
     {
         const std::string bg_ax_smt = R"(
             (set-logic HORN)

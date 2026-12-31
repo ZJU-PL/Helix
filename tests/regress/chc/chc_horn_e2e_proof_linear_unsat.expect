@@ -1,0 +1,7 @@
+@contains unsat
+@contains (let (
+@contains hyper-res
+@contains asserted
+@contains (P 0)
+@contains (P 3)
+@contains false

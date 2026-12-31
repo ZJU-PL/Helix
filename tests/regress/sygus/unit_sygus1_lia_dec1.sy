@@ -1,0 +1,6 @@
+(set-logic LIA)
+(synth-fun dec1 ((x Int)) Int
+  ((Start Int (x -1 (+ Start Start)))))
+(declare-var x Int)
+(constraint (= (dec1 x) (+ x -1)))
+(check-synth)

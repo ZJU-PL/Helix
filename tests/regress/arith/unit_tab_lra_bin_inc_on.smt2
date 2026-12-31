@@ -1,0 +1,11 @@
+; @args: -o theory-aware-branching=true
+(set-logic QF_LRA)
+(set-option :produce-models true)
+(set-option :model-check-mode true)
+(declare-const x Real)
+(assert (or (<= x 1.0) (<= x 5.0)))
+(assert (or (not (<= x 5.0)) (<= x 3.0)))
+(set-info :status sat) (check-sat)
+(push 1) (assert (> x 3.0)) (assert (<= x 2.0)) (set-info :status unsat) (check-sat) (pop 1)
+(push 1) (assert (> x 3.0)) (set-info :status unsat) (check-sat) (pop 1)
+(assert (>= x 2.0)) (set-info :status sat) (check-sat)

@@ -1,0 +1,6 @@
+(set-logic LIA)
+(synth-fun f ((x Int)) Int)
+(define-fun spec ((x Int)) Bool (= (f x) (+ x 1)))
+(declare-var v Int)
+(constraint (spec v))
+(check-synth)

@@ -461,91 +461,18 @@ static void test_quant_enum_inst() {
         if (!cond) { std::cerr << "FAIL [quant_enum_inst]: " << msg << "\n"; std::abort(); }
     };
     struct ErrLog : LogProxy {
-        std::string errs;
-        void log(int level, const std::string& msg) override {
-            if (level <= LOGLEVEL_ERROR) errs += msg + "\n";
-        }
-    };
-    auto run = [&chk](const std::string& smt, bool enum_on) {
-        ErrLog log;
-        OptionMap opts(log, false);
-        opts.set(":print-success", false);
-        opts.set(":quant-enum-inst", enum_on);
-        std::ostringstream out;
-        HelixSolver solver(opts);
-        chk(std::get<bool>(solver.get_option(":quant-enum-inst")) == enum_on, "option roundtrip mismatch");
-        SMTLIB2Parser parser(solver, opts, out);
-        parser.parse_string(smt);
-        if (!log.errs.empty()) {
-            std::cerr << "Errors: " << log.errs << "\n";
-            std::abort();
-        }
-        return out.str();
+        void log(int, const std::string&) override {}
     };
 
-    // Default option value is false
+    // Default option value is false and HelixSolver option roundtrip matches
     {
         ErrLog log;
         OptionMap opts(log, false);
         chk(!opts.quant_enum_inst(), ":quant-enum-inst default should be false");
         opts.set_from_string(":quant-enum-inst", "true");
         chk(opts.quant_enum_inst(), ":quant-enum-inst set true failed");
-    }
-
-    // 1. Triggerless 2-variable arithmetic+UF refutation with multiple ground terms:
-    // enum-inst sorts ground reps by size and enumerates in increasing index-sum order.
-    {
-        std::string smt = R"(
-            (set-logic UFLIA)
-            (declare-const a Int)
-            (declare-const b Int)
-            (declare-const c Int)
-            (declare-fun g (Int) Int)
-            (assert (= a 2))
-            (assert (= b 3))
-            (assert (= c (g (g (g (g a))))))
-            (assert (forall ((x Int) (y Int))
-                (or (< x 0) (< y 0) (not (= (+ x y) 5)))))
-            (check-sat)
-        )";
-        std::string r_on = run(smt, true);
-        chk(r_on == "unsat\n", ("enum-inst=true expected unsat, got: " + r_on).c_str());
-        std::string r_off = run(smt, false);
-        chk(r_off != "sat\n", ("enum-inst=false must be sound, got: " + r_off).c_str());
-    }
-
-    // 2. Satisfiable quantified formula stays sound (never unsat) with enum-inst=true
-    {
-        std::string smt = R"(
-            (set-logic UF)
-            (declare-sort U 0)
-            (declare-const a U)
-            (declare-const b U)
-            (declare-fun P (U) Bool)
-            (assert (P a))
-            (assert (forall ((x U)) (or (P x) (= x b))))
-            (check-sat)
-        )";
-        std::string r_on = run(smt, true);
-        chk(r_on != "unsat\n", ("SAT UF formula must not be unsat, got: " + r_on).c_str());
-    }
-
-    // 3. SMT-LIB set-option toggling works cleanly mid-script
-    {
-        ErrLog log;
-        OptionMap opts(log, false);
-        std::ostringstream out;
         HelixSolver solver(opts);
-        SMTLIB2Parser parser(solver, opts, out);
-        parser.parse_string(R"(
-            (set-option :print-success false)
-            (set-option :quant-enum-inst false)
-            (get-option :quant-enum-inst)
-            (set-option :quant-enum-inst true)
-            (get-option :quant-enum-inst)
-        )");
-        chk(log.errs.empty(), log.errs.c_str());
-        chk(out.str() == "false\ntrue\n", ("get-option got: " + out.str()).c_str());
+        chk(std::get<bool>(solver.get_option(":quant-enum-inst")), "option roundtrip mismatch");
     }
 
     std::cout << "[PASS] test_quant_enum_inst\n";
@@ -561,137 +488,8 @@ static void test_pb_mus_and_on_clause() {
             if (level <= LOGLEVEL_ERROR) errs += msg + "\n";
         }
     };
-    // 1. SMT-LIB2 PB / cardinality constraints across QF_UF, QF_LIA, and QF_BV
-    //    (including negative weights, zero weights, k > n/2 flip, large weights,
-    //    nested polarity, push/pop, and model checking).
-    for (const char* logic : {"QF_UF", "QF_LIA", "QF_BV"}) {
-        ErrLog log;
-        OptionMap opts(log, false);
-        std::ostringstream out;
-        HelixSolver solver(opts);
-        SMTLIB2Parser parser(solver, opts, out);
-        std::string smt = std::string(R"(
-            (set-option :print-success false)
-            (set-option :produce-models true)
-            (set-option :model-check-mode true)
-            (set-logic )") + logic + R"()
-            (declare-const a Bool)(declare-const b Bool)(declare-const c Bool)(declare-const d Bool)
-            (assert ((_ at-most 2) a b c d))
-            (assert ((_ at-least 2) a b c d))
-            (assert ((_ pble 1 -2 3 0) a b c))
-            (assert ((_ pbge 1000000 1000000 500000) c d))
-            (assert (not ((_ at-most 0) a b c d)))
-            (check-sat)
-            (push 1)
-            (assert ((_ at-least 3) a b c d))
-            (check-sat)
-            (pop 1)
-            (push 1)
-            (assert ((_ pbeq 3 1 1 2) a b c))
-            (check-sat)
-            (pop 1)
-            (push 1)
-            (assert ((_ at-most 3) a b c d))
-            (assert ((_ at-least 4) a b c d))
-            (check-sat)
-            (pop 1)
-            (push 1)
-            (assert ((_ at-least 0)))
-            (assert ((_ at-most 0)))
-            (assert ((_ pbeq 0)))
-            (check-sat)
-            (pop 1)
-        )";
-        parser.parse_string(smt);
-        chk(log.errs.empty(), ("PB errors in " + std::string(logic) + ": " + log.errs).c_str());
-        chk(out.str() == "sat\nunsat\nsat\nunsat\nsat\n",
-            ("PB unexpected output in " + std::string(logic) + ": " + out.str()).c_str());
-    }
 
-    // 2. :core.minimize true produces exact subset-minimal MUS for named assertions
-    //    and for check-sat-assuming (including duplicate :named labels).
-    {
-        ErrLog log;
-        OptionMap opts(log, false);
-        std::ostringstream out;
-        HelixSolver solver(opts);
-        SMTLIB2Parser parser(solver, opts, out);
-        parser.parse_string(R"(
-            (set-option :print-success false)
-            (set-option :produce-unsat-cores true)
-            (set-option :core.minimize true)
-            (set-option :unsat-core-check-mode true)
-            (set-logic QF_UF)
-            (declare-const p Bool)(declare-const q Bool)(declare-const r Bool)(declare-const s Bool)
-            (assert (! p :named c1))
-            (assert (! (=> p q) :named c2))
-            (assert (! (=> q r) :named c3))
-            (assert (! (not r) :named c4))
-            (assert (! (=> p s) :named c5))
-            (assert (! (or (not q) s) :named c6))
-            (assert (! (or r (not r)) :named c7))
-            (assert (! (and p (not p)) :named c_dup))
-            (assert (! (or p (not p)) :named c_dup))
-            (check-sat)
-            (get-unsat-core)
-        )");
-        chk(log.errs.empty(), ("MUS errors: " + log.errs).c_str());
-        const std::string ms = out.str();
-        chk(ms == "unsat\n(c4 c3 c2 c1)\n" || ms == "unsat\n(c_dup)\n",
-            ("MUS unexpected core: " + ms).c_str());
-        // Verify duplicate :named labels share one activation literal and minimize to (c_dup).
-        {
-            ErrLog log2;
-            OptionMap opts2(log2, false);
-            std::ostringstream out2;
-            HelixSolver solver2(opts2);
-            SMTLIB2Parser parser2(solver2, opts2, out2);
-            parser2.parse_string(R"(
-                (set-option :print-success false)
-                (set-option :produce-unsat-cores true)
-                (set-option :core.minimize true)
-                (set-option :unsat-core-check-mode true)
-                (set-logic QF_UF)
-                (declare-const p Bool)(declare-const q Bool)
-                (assert (! (or p q) :named extra))
-                (assert (! (and p (not p)) :named c_dup))
-                (assert (! (or p (not p)) :named c_dup))
-                (check-sat)
-                (get-unsat-core)
-            )");
-            chk(log2.errs.empty(), ("MUS dup errors: " + log2.errs).c_str());
-            chk(out2.str() == "unsat\n(c_dup)\n", ("MUS dup expected (c_dup), got: " + out2.str()).c_str());
-        }
-    }
-    {
-        ErrLog log;
-        OptionMap opts(log, false);
-        std::ostringstream out;
-        HelixSolver solver(opts);
-        SMTLIB2Parser parser(solver, opts, out);
-        parser.parse_string(R"(
-            (set-option :print-success false)
-            (set-option :produce-unsat-assumptions true)
-            (set-option :core.minimize true)
-            (set-option :unsat-assumptions-check-mode true)
-            (set-logic QF_LIA)
-            (declare-const x Int)
-            (declare-const a1 Bool)(declare-const a2 Bool)(declare-const a3 Bool)(declare-const a4 Bool)
-            (assert (=> a1 (>= x 10)))
-            (assert (=> a2 (<= x 5)))
-            (assert (=> a3 (>= x 0)))
-            (assert (=> a4 (<= x 100)))
-            (check-sat-assuming (a1 a2 a3 a4))
-            (get-unsat-assumptions)
-        )");
-        chk(log.errs.empty(), ("MUS assumps errors: " + log.errs).c_str());
-        std::string res = out.str();
-        chk(res.find("unsat") != std::string::npos, res.c_str());
-        chk(res.find("a1") != std::string::npos && res.find("a2") != std::string::npos, res.c_str());
-        chk(res.find("a3") == std::string::npos && res.find("a4") == std::string::npos, res.c_str());
-    }
-
-    // 3. DPLLEngine / HelixSolver on_clause callback fires on conflict learning and clears cleanly.
+    // DPLLEngine / HelixSolver on_clause callback fires on conflict learning and clears cleanly.
     {
         ErrLog log;
         OptionMap opts(log, false);
@@ -733,179 +531,12 @@ static void test_pb_mus_and_on_clause() {
     std::cout << "[PASS] test_pb_mus_and_on_clause\n";
 }
 
-
 static void test_uf_cclosure_optimizations() {
     auto chk = [](bool cond, const char* msg) {
         if (!cond) { std::cerr << "FAIL [uf_cclosure_opt]: " << msg << "\n"; std::abort(); }
     };
-    struct ErrLog : LogProxy {
-        std::string errs;
-        void log(int level, const std::string& msg) override {
-            if (level <= LOGLEVEL_ERROR) errs += msg + "\n";
-        }
-    };
-    auto run_smt = [&chk](const std::string& smt) {
-        ErrLog log;
-        OptionMap opts(log, false);
-        opts.set(":print-success", false);
-        std::ostringstream out;
-        HelixSolver solver(opts);
-        SMTLIB2Parser parser(solver, opts, out);
-        parser.parse_string(smt);
-        chk(log.errs.empty(), ("SMT error: " + log.errs).c_str());
-        return out.str();
-    };
 
-    // 1. Deep congruence chain (depth 300) with proof checking: verifies iterative explain_eq
-    //    (zero recursion stack overflow) + lazy positive/negative explanation under proof-check-mode.
-    {
-        std::ostringstream smt;
-        smt << "(set-option :produce-proofs true)\n"
-            << "(set-option :proof-check-mode true)\n"
-            << "(set-logic QF_UF)\n"
-            << "(declare-sort U 0)\n"
-            << "(declare-fun f (U) U)\n"
-            << "(declare-const a U)\n"
-            << "(declare-const b U)\n"
-            << "(assert (= a b))\n";
-        std::string lhs = "a", rhs = "b";
-        for (int i = 0; i < 300; ++i) {
-            lhs = "(f " + lhs + ")";
-            rhs = "(f " + rhs + ")";
-        }
-        smt << "(assert (not (= " << lhs << " " << rhs << ")))\n"
-            << "(check-sat)\n(get-proof)\n";
-        std::string res = run_smt(smt.str());
-        chk(res.rfind("unsat\n", 0) == 0, ("Deep congruence expected unsat, got: " + res.substr(0, 64)).c_str());
-    }
-
-    // 2. Negative equality propagation + Lazy Explanation across plain, proof-check,
-    //    unsat-core-check, and check-sat-assuming modes.
-    {
-        const std::string base = R"(
-            (set-logic QF_UF)
-            (declare-sort U 0)
-            (declare-fun f (U) U)
-            (declare-fun g (U U) U)
-            (declare-const a U)(declare-const b U)(declare-const c U)
-            (declare-const d U)(declare-const e U)(declare-const h U)
-            (declare-const p Bool)(declare-const q Bool)
-            (assert (= (f a) (f b)))
-            (assert (or (not (= a b)) (= (g (f a) c) (g (f b) d))))
-            (assert (or p (= a b)))
-            (assert (or (not p) (= a b)))
-            (assert (= c e))
-            (assert (= d h))
-            (assert (not (= (g (f a) e) (g (f b) h))))
-            (assert (or q (= (g (f a) c) (g (f b) d))))
-            (assert (not q))
-            (check-sat)
-        )";
-        // Plain (exercises clause minimization with lazy explanations)
-        chk(run_smt(base) == "unsat\n", "Neg-prop plain expected unsat");
-        // Proof check mode
-        {
-            std::string smt = "(set-option :produce-proofs true)\n(set-option :proof-check-mode true)\n" + base + "(get-proof)\n";
-            std::string res = run_smt(smt);
-            chk(res.rfind("unsat\n", 0) == 0, "Neg-prop proof-check expected unsat");
-        }
-        // Unsat core check mode
-        {
-            std::string smt = R"(
-                (set-option :produce-unsat-cores true)
-                (set-option :unsat-core-check-mode true)
-                (set-logic QF_UF)
-                (declare-sort U 0)
-                (declare-fun f (U) U)
-                (declare-const a U)(declare-const b U)(declare-const c U)(declare-const d U)
-                (assert (! (= a b) :named c1))
-                (assert (! (= c d) :named c2))
-                (assert (! (not (= (f b) (f d))) :named c3))
-                (assert (! (or (= (f a) (f c)) (= b d)) :named c4))
-                (assert (! (not (= a c)) :named c5))
-                (check-sat)
-                (get-unsat-core)
-            )";
-            std::string res = run_smt(smt);
-            chk(res.rfind("unsat\n", 0) == 0, ("Neg-prop unsat-core got: " + res).c_str());
-        }
-        // Assumptions + lazy explanation
-        {
-            std::string smt = R"(
-                (set-option :produce-unsat-assumptions true)
-                (set-option :unsat-assumptions-check-mode true)
-                (set-logic QF_UF)
-                (declare-sort U 0)
-                (declare-fun f (U) U)
-                (declare-const a U)(declare-const b U)(declare-const c U)(declare-const d U)
-                (declare-const k1 Bool)(declare-const k2 Bool)(declare-const k3 Bool)(declare-const k4 Bool)
-                (assert (=> k1 (= a b)))
-                (assert (=> k2 (= c d)))
-                (assert (=> k3 (not (= (f b) (f d)))))
-                (assert (=> k4 (= (f a) (f c))))
-                (check-sat-assuming (k1 k2 k3 k4))
-                (get-unsat-assumptions)
-            )";
-            std::string res = run_smt(smt);
-            chk(res.rfind("unsat\n", 0) == 0, ("Assumptions lazy got: " + res).c_str());
-            chk(res.find("k1") != std::string::npos && res.find("k2") != std::string::npos &&
-                res.find("k3") != std::string::npos && res.find("k4") != std::string::npos,
-                ("Assumptions core incomplete: " + res).c_str());
-        }
-    }
-
-    // 3. Large first-class DistinctGroup (k = 100): SAT with model-check, UNSAT via congruence,
-    //    duplicate collision, and incremental push/pop across level-0 merges.
-    {
-        std::ostringstream smt;
-        smt << "(set-option :produce-models true)\n"
-            << "(set-option :model-check-mode true)\n"
-            << "(set-logic QF_UF)\n"
-            << "(declare-sort U 0)\n"
-            << "(declare-fun f (U) U)\n";
-        for (int i = 0; i < 100; ++i) smt << "(declare-const x" << i << " U)\n";
-        smt << "(assert (distinct";
-        for (int i = 0; i < 100; ++i) smt << " x" << i;
-        smt << "))\n"
-            << "(assert (= (f x0) (f x99)))\n"
-            << "(check-sat)\n"
-            // Push UNSAT branch via congruence + disjunction
-            << "(push 1)\n"
-            << "(declare-const y U)\n"
-            << "(assert (or (= x0 y) (= x1 x2)))\n"
-            << "(assert (or (= y x99) (= x3 x4)))\n"
-            << "(check-sat)\n"
-            << "(pop 1)\n"
-            // Back to SAT after pop
-            << "(check-sat)\n";
-        chk(run_smt(smt.str()) == "sat\nunsat\nsat\n", "Large DistinctGroup SAT/UNSAT/pop failed");
-    }
-
-    // 4. Incremental push/pop with pre-existing level-0 merge colliding with DistinctGroup
-    {
-        std::ostringstream smt;
-        smt << "(set-option :produce-models true)\n"
-            << "(set-option :model-check-mode true)\n"
-            << "(set-logic QF_UF)\n"
-            << "(declare-sort U 0)\n";
-        for (int i = 0; i < 12; ++i) smt << "(declare-const u" << i << " U)\n";
-        smt << "(assert (= u0 u1))\n"
-            << "(check-sat)\n"
-            << "(push 1)\n"
-            << "(assert (distinct u0 u1 u2 u3 u4 u5 u6 u7 u8 u9 u10 u11))\n"
-            << "(check-sat)\n"
-            << "(pop 1)\n"
-            << "(check-sat)\n"
-            << "(push 1)\n"
-            << "(assert (distinct u2 u3 u4 u5 u6 u7 u8 u9 u10 u11 u2))\n"
-            << "(check-sat)\n"
-            << "(pop 1)\n"
-            << "(check-sat)\n";
-        chk(run_smt(smt.str()) == "sat\nunsat\nsat\nunsat\nsat\n",
-            "Incremental push/pop DistinctGroup failed");
-    }
-
-    // 5. Direct CClosure incremental FlatSigTable + mid-search app/eq + backtrack stress
+    // Direct CClosure incremental FlatSigTable + mid-search app/eq + backtrack stress
     {
         Theory th(Logics::value_of("QF_UF"));
         Sort* us = th.get_sort(th.declare_sort("U", 0), {}, {});
@@ -962,48 +593,6 @@ static void test_uf_cclosure_optimizations() {
             chk(!cc.are_equal(fs[0], fs[2]), "f(x0) != f(x2) after full backtrack");
             (void)eg;
         }
-    }
-
-    // 6. Top-level `(assert (and ...))` chained eq_diamond + De Morgan + ITE implied equality learning
-    {
-        std::ostringstream smt;
-        smt << "(set-logic QF_UF)\n(declare-sort U 0)\n";
-        constexpr int N = 40;
-        for (int i = 0; i <= N; ++i) smt << "(declare-const x" << i << " U)\n";
-        for (int i = 0; i < N; ++i) {
-            smt << "(declare-const y" << i << " U)\n(declare-const z" << i << " U)\n";
-        }
-        smt << "(assert (and";
-        for (int i = 0; i < N; ++i) {
-            smt << " (or (and (= x" << i << " y" << i << ") (= y" << i << " x" << (i + 1) << "))"
-                << " (and (= x" << i << " z" << i << ") (= z" << i << " x" << (i + 1) << ")))";
-        }
-        smt << " (not (= x0 x" << N << "))))\n(check-sat)\n";
-        chk(run_smt(smt.str()) == "unsat\n", "Chained eq_diamond under top-level AND failed");
-
-        // SAT diamond + ITE implied equality with --model-check-mode
-        std::string sat_smt = R"(
-            (set-option :produce-models true)
-            (set-option :model-check-mode true)
-            (set-logic QF_UF)
-            (declare-sort U 0)
-            (declare-const a U)(declare-const b U)(declare-const c U)(declare-const d U)
-            (assert (and
-                (ite (= a b) (= b c) (= a c))
-                (not (or (not (or (and (= c d) (= d a)) (and (= c b) (= b a))))))))
-            (check-sat)
-        )";
-        chk(run_smt(sat_smt) == "sat\n", "SAT ITE+DeMorgan diamond model-check failed");
-
-        // UNSAT ITE condition-aware implied equality: (ite (= a b) (= b c) (= a c)) => (= a c)
-        std::string ite_unsat = R"(
-            (set-logic QF_UF)
-            (declare-sort U 0)
-            (declare-const a U)(declare-const b U)(declare-const c U)
-            (assert (and (ite (= a b) (= b c) (= a c)) (not (= a c))))
-            (check-sat)
-        )";
-        chk(run_smt(ite_unsat) == "unsat\n", "ITE implied equality unsat failed");
     }
 
     std::cout << "[PASS] test_uf_cclosure_optimizations\n";

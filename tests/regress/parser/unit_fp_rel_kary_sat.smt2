@@ -1,0 +1,5 @@
+(declare-rel P (Int Int))
+(declare-var a Int)
+(declare-var b Int)
+(rule (P 1 2))
+(query P)

@@ -1,0 +1,12 @@
+(set-logic QF_ABV)
+(declare-const i0 (_ BitVec 2))
+(declare-const i1 (_ BitVec 2))
+(declare-const i2 (_ BitVec 2))
+(declare-const i3 (_ BitVec 2))
+(assert (= i0 i1))
+(assert (= (store (store (store (store
+             ((as const (Array (_ BitVec 2) (_ BitVec 4))) #x0)
+             i0 #x1) i1 #x1) i2 #x1) i3 #x1)
+           ((as const (Array (_ BitVec 2) (_ BitVec 4))) #x1)))
+(set-info :status unsat)
+(check-sat)

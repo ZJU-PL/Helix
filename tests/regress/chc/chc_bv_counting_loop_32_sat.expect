@@ -1,0 +1,6 @@
+@contains sat
+@not-contains unsat
+@not-contains unknown
+@contains (define-fun Inv
+@contains (_ BitVec 32)
+@not-contains ubv_to_int

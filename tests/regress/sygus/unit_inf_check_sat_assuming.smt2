@@ -1,0 +1,8 @@
+(set-logic UFLIA)
+(set-option :produce-models true)
+(set-option :sygus-inference "on")
+(declare-fun f (Int) Int)
+(declare-const p Bool)
+(assert (=> p (forall ((x Int)) (> (f x) x))))
+(check-sat-assuming (p))
+(get-value ((> (f 7) 7)))

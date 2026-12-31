@@ -1,0 +1,8 @@
+(set-logic HORN)
+(set-info :status sat)
+(declare-fun P ((_ BitVec 32)) Bool)
+(assert (forall ((x (_ BitVec 32))) (=> (bvsge x (_ bv0 32)) (P x))))
+(assert (forall ((x (_ BitVec 32))) (=> (P x) (P (bvsdiv x (_ bv2 32))))))
+(assert (forall ((x (_ BitVec 32))) (=> (P x) (P (bvashr x (_ bv1 32))))))
+(assert (forall ((x (_ BitVec 32))) (=> (and (P x) (bvslt x (_ bv0 32))) false)))
+(check-sat)

@@ -1,0 +1,9 @@
+(set-logic SAT)
+(synth-inv inv ((a Bool) (b Bool) (ok Bool)))
+(define-fun pre ((a Bool) (b Bool) (ok Bool)) Bool
+  (and a (not b) (= ok (not (and a b)))))
+(define-fun trans ((a Bool) (b Bool) (ok Bool) (a! Bool) (b! Bool) (ok! Bool)) Bool
+  (and (= a! b) (= b! a) (= ok! (not (and a! b!)))))
+(define-fun post ((a Bool) (b Bool) (ok Bool)) Bool ok)
+(inv-constraint inv pre trans post)
+(check-synth)

@@ -1,0 +1,11 @@
+; @args: chc.preprocess=false
+(set-logic HORN)
+(set-info :status unsat)
+(declare-datatypes ((BVList 0)) (((Nil) (Cons (hd (_ BitVec 8)) (tl BVList)))))
+(declare-fun P (BVList) Bool)
+(assert (P Nil))
+(assert (forall ((l BVList))
+  (=> (P l) (P (Cons #x0a l)))))
+(assert (forall ((l BVList))
+  (=> (and (P l) ((_ is Cons) l) (= (hd l) #x0a)) false)))
+(check-sat)

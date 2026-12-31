@@ -1,0 +1,16 @@
+; @args: -o opt.validate=true
+(set-option :model-check-mode true)
+
+(set-logic QF_BVFP)
+(define-fun hi () Float16 (fp #b0 #b10010 #b0100000000))
+(declare-const b (_ BitVec 8))
+(declare-const rm RoundingMode)
+(declare-const z Float16)
+(assert (= rm RNE))
+(assert (distinct rm RTZ))
+(assert (= z (_ +zero 5 11)))
+(assert (distinct z (_ -zero 5 11)))
+(assert (fp.lt ((_ to_fp_unsigned 5 11) rm b) hi))
+(maximize b)
+(check-sat)
+(get-objectives)

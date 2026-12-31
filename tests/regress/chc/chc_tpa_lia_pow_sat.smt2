@@ -1,0 +1,10 @@
+; @args: chc.engine=tpa chc.preprocess=false
+(set-logic HORN)
+(set-info :status sat)
+(declare-fun InvPow (Int Int) Bool)
+(assert (InvPow 0 0))
+(assert (forall ((x Int) (y Int))
+  (=> (InvPow x y) (InvPow (+ x 1) (+ y 2)))))
+(assert (forall ((x Int) (y Int))
+  (=> (and (InvPow x y) (< y x)) false)))
+(check-sat)

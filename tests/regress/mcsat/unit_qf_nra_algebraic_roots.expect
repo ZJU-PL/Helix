@@ -1,0 +1,5 @@
+@no-error
+@contains sat
+@not-contains unsat
+@contains (root-obj (+ (* x x) (- 2.0)) 2)
+@contains (root-obj (+ (* (* x x) x) (- 2.0)) 1)

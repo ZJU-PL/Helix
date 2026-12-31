@@ -1,0 +1,7 @@
+(set-option :produce-models true)
+(set-logic QF_LIA)
+(declare-const x Int)
+(assert (> x 10))
+(get-timeout-core)
+(get-model)
+(get-value ((> x 10)))

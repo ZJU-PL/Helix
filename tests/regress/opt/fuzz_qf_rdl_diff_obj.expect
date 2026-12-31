@@ -1,0 +1,4 @@
+sat
+(objectives
+ ((- v1 v2) 4)
+)

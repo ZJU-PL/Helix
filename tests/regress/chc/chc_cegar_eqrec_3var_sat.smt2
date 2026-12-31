@@ -1,0 +1,13 @@
+; @args: chc.engine=cegar
+(set-logic HORN)
+(set-info :status sat)
+(declare-fun EqRec (Int Int Int Int Int) Bool)
+(assert (forall ((n1 Int) (n2 Int) (s2 Int))
+  (=> (and (<= n1 0) (<= n2 0)) (EqRec n1 0 n2 s2 s2))))
+(assert (forall ((n1 Int) (r1 Int) (n2 Int) (s2 Int) (r2 Int))
+  (=> (and (> n1 0) (> n2 0)
+           (EqRec (- n1 1) r1 (- n2 1) (+ n2 s2) r2))
+      (EqRec n1 (+ n1 r1) n2 s2 r2))))
+(assert (forall ((n1 Int) (r1 Int) (n2 Int) (r2 Int))
+  (=> (and (= n1 n2) (EqRec n1 r1 n2 0 r2) (distinct r1 r2)) false)))
+(check-sat)

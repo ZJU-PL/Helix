@@ -1,0 +1,5 @@
+(set-option :produce-interpolants true)
+(set-logic QF_SLIA)
+(declare-const x String)
+(assert (= (str.len x) 1))
+(check-sat)

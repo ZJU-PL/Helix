@@ -1,0 +1,8 @@
+(set-logic QF_BV)
+(declare-fun x () (_ BitVec 8))
+(define-fun y () (_ BitVec 8) (bvadd (_ bv200 8) x))
+(assert (bvule (_ bv10 8) y))
+(assert (bvule y (_ bv250 8)))
+(assert (bvult y (_ bv200 8)))
+(set-info :status sat)
+(check-sat)

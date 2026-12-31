@@ -1,0 +1,8 @@
+(set-option :chc.engine spacer)
+(set-logic HORN)
+(set-info :status sat)
+(declare-fun Inv (Int) Bool)
+(assert (Inv 10))
+(assert (forall ((x Int)) (=> (Inv x) (Inv (+ x 1)))))
+(assert (forall ((x Int)) (=> (and (Inv x) (< x 5)) false)))
+(check-sat)

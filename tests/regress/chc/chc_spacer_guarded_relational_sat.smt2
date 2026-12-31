@@ -1,0 +1,11 @@
+; @args: chc.engine=spacer chc.preprocess=false
+(set-logic HORN)
+(set-info :status sat)
+(declare-fun inv (Int Int Int Int Int) Bool)
+(assert (forall ((e Int)) (=> (or (= e 0) (= e 1)) (inv 100 0 0 0 e))))
+(assert (forall ((n Int) (a Int) (b Int) (d Int) (c Int))
+  (=> (and (inv n a b d c) (< d (* 2 n)))
+      (inv n (ite (= c 0) (+ a 1) a) (ite (= c 0) b (+ b 1)) (+ d 1) (ite (= c 0) 1 0)))))
+(assert (forall ((n Int) (a Int) (b Int) (d Int) (c Int))
+  (=> (and (inv n a b d c) (>= d (* 2 n)) (not (= (+ a b) d))) false)))
+(check-sat)

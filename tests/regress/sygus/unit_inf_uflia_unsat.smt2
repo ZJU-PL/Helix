@@ -1,0 +1,6 @@
+(set-logic UFLIA)
+(set-option :sygus-inference "on")
+(declare-fun f (Int) Int)
+(assert (forall ((x Int)) (and (> (f x) x) (< (f x) x))))
+(set-info :status unsat)
+(check-sat)

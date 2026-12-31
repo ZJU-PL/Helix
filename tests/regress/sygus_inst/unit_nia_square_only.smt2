@@ -1,0 +1,5 @@
+(set-logic NIA)
+(set-option :sygus-inst "only")
+(assert (forall ((x Int)) (> (* x x) 0)))
+(set-info :status unsat)
+(check-sat)

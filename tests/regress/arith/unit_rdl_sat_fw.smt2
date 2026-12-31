@@ -1,0 +1,10 @@
+; @args: -o diff-logic-fast=true
+(set-logic QF_RDL)
+(set-option :produce-models true)
+(set-option :model-check-mode true)
+(declare-const x Real) (declare-const y Real) (declare-const z Real)
+(assert (< (- x y) 1.0))
+(assert (< (- y z) 0.5))
+(assert (> (- x z) 1.25))
+(check-sat)
+(get-value (x y z))

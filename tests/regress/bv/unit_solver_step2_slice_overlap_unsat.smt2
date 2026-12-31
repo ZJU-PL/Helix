@@ -1,0 +1,6 @@
+(set-logic QF_BV)
+(declare-const w (_ BitVec 16))
+(assert (= ((_ extract 11 4) w) #xab))
+(assert (= ((_ extract 7 0) w) #xcd))
+(set-info :status unsat)
+(check-sat)

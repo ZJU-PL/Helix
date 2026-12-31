@@ -1,0 +1,11 @@
+; @args: -o quant-rl-order=true
+(set-logic UFLIA)
+(declare-fun P (Int) Bool)
+(declare-fun Q (Int) Bool)
+(declare-fun R (Int) Bool)
+(assert (forall ((x Int)) (! (=> (P x) (Q x)) :pattern ((P x)))))
+(assert (forall ((x Int)) (! (=> (Q x) (R x)) :pattern ((Q x)))))
+(assert (P 1)) (assert (P 2)) (assert (P 3)) (assert (P 4))
+(assert (not (R 3)))
+(set-info :status unsat)
+(check-sat)

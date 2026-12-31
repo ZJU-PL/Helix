@@ -1,0 +1,8 @@
+(set-logic QF_NRA)
+(set-option :produce-models true)
+(set-option :model-check-mode true)
+(declare-const x Real)
+(assert (= (- (* x x x x) (* 2.0 x x)) 1.0))
+(assert (> x 0.0))
+(check-sat)
+(get-model)

@@ -1,0 +1,8 @@
+(set-logic UFLIA)
+(set-option :fo-sup-mode "only")
+(declare-const a Int)
+(declare-fun P (Int) Bool)
+(assert (forall ((x Int)) (P x)))
+(assert (= (* 2 a) 3))
+(set-info :status unsat)
+(check-sat)

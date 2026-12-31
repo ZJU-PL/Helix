@@ -1,0 +1,5 @@
+@no-error
+@contains sat
+@not-contains unsat
+@contains define-fun f
+@contains define-fun P

@@ -1,0 +1,13 @@
+(set-option :produce-models true)
+(set-option :model-check-mode true)
+
+(set-logic QF_LRA)
+(declare-fun r () Real) (declare-fun x () Real) (declare-fun y () Real)
+(declare-fun c () Bool) (declare-fun t () Real) (declare-fun w () Real)
+(assert (= r 9.0))
+(assert (= r (* x 3.0)))
+(assert (= r (/ y 2.0)))
+(assert (= r (ite c t 0.0)))
+(assert (< w r))
+(check-sat)
+(get-model)

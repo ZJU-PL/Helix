@@ -1,0 +1,7 @@
+(set-logic UFLRA)
+(set-option :fo-sup-mode "only")
+(declare-fun f (Real) Real)
+(assert (forall ((x Real)) (= (f (+ x 0.5 0.5)) (/ 6.0 2.0))))
+(assert (not (= (f (+ 2.0 1.0)) 3.0)))
+(set-info :status unsat)
+(check-sat)

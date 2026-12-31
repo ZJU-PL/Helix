@@ -1,0 +1,5 @@
+(set-logic BV)
+(set-option :sygus-inst "only")
+(assert (not (exists ((x (_ BitVec 32))) (not (= x (_ bv12 32))))))
+(set-info :status unsat)
+(check-sat)

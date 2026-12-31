@@ -1,0 +1,11 @@
+; @args: chc.engine=bit-ic3
+(set-logic HORN)
+(set-info :status sat)
+(declare-fun Loop ((_ BitVec 16)) Bool)
+(assert (forall ((x (_ BitVec 16)))
+  (=> (= (bvand x #x0003) #x0000) (Loop x))))
+(assert (forall ((x (_ BitVec 16)) (y (_ BitVec 16)))
+  (=> (and (Loop x) (= y (bvxor (bvshl x #x0002) #x0004))) (Loop y))))
+(assert (forall ((x (_ BitVec 16)))
+  (=> (and (Loop x) (distinct (bvand x #x0003) #x0000)) false)))
+(check-sat)

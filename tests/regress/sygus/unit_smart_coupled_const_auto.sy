@@ -1,0 +1,8 @@
+; @args: --sygus-enum=auto
+(set-logic LIA)
+(declare-const c Int)
+(synth-fun f ((x Int)) Int ((S Int)) ((S Int (x c))))
+(synth-fun g ((x Int)) Int ((S Int)) ((S Int (x c))))
+(declare-var a Int)
+(constraint (= (+ (f a) (g a)) (+ a c)))
+(check-synth)

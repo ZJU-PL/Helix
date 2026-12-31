@@ -1,0 +1,15 @@
+; @args: -o opt.validate=true
+(set-option :model-check-mode true)
+
+(set-option :opt.maxlex_enable false)
+(set-option :opt.maxsat_engine rc2)
+(set-logic QF_BVFP)
+(declare-const x Float16)
+(declare-const y Float16)
+(assert (fp.isNormal x))
+(assert (fp.isNormal y))
+(assert-soft (fp.lt x y) :weight 3 :id c)
+(assert-soft (fp.gt x y) :weight 5 :id c)
+(assert-soft (fp.eq x y) :weight 4 :id c)
+(check-sat)
+(get-objectives)

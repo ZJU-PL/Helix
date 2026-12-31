@@ -1,0 +1,5 @@
+@no-error
+@contains unsat
+@contains p1
+@contains p2
+@not-contains p3

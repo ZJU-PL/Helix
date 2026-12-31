@@ -1,20 +1,16 @@
 #include "test_helpers.hpp"
 
 #include "convert/core_preproc.hpp"
-#include "convert/ite_flattener.hpp"
 #include "dpll/bool_gate.hpp"
 #include "dpll/dpll_engine.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "theory/nl/nia_bv_approx.hpp"
 
 #include <iostream>
-#include <sstream>
 #include <string>
 
 using namespace helix;
-using helix_test::run_smt2;
 using helix_test::SilentLogger;
-using helix_test::trim;
 
 static int g_passed = 0;
 
@@ -117,35 +113,6 @@ static void test_dpll_binary_watches_and_pop() {
     ++g_passed;
 }
 
-static void test_dpll_partial_restart_and_used_times() {
-    std::ostringstream smt;
-    smt << "(set-logic QF_UF)\n";
-    for (int p = 0; p < 5; ++p) {
-        for (int h = 0; h < 4; ++h) {
-            smt << "(declare-const x_" << p << "_" << h << " Bool)\n";
-        }
-    }
-    for (int p = 0; p < 5; ++p) {
-        smt << "(assert (or";
-        for (int h = 0; h < 4; ++h) smt << " x_" << p << "_" << h;
-        smt << "))\n";
-    }
-    for (int h = 0; h < 4; ++h) {
-        for (int p1 = 0; p1 < 5; ++p1) {
-            for (int p2 = p1 + 1; p2 < 5; ++p2) {
-                smt << "(assert (or (not x_" << p1 << "_" << h << ") (not x_" << p2 << "_" << h << ")))\n";
-            }
-        }
-    }
-    smt << "(check-sat)\n";
-    CHECK(trim(run_smt2(smt.str(), {{":partial-restarts", "true"}})) == "unsat");
-    CHECK(trim(run_smt2(smt.str(), {{":partial-restarts", "false"}})) == "unsat");
-    CHECK(trim(run_smt2("(set-option :produce-proofs true)\n(set-option :proof-check-mode true)\n" + smt.str())) == "unsat");
-
-    std::cout << "[PASS] test_dpll_partial_restart_and_used_times\n";
-    ++g_passed;
-}
-
 static void test_core_preproc() {
     // EPartition meet/join + factor_common_conjuncts + SharedTermMap
     {
@@ -181,76 +148,6 @@ static void test_core_preproc() {
         Term* common = th.mk_and(fp_a, fp_b);
         Term* r_or = th.mk_or(common, th.mk_and(fp_a, th.mk_not(fp_b)));
         CHECK(factor_common_conjuncts(th, r_or) != r_or);
-    }
-
-    // Conditional linear definitions + model check
-    {
-        const std::string smt = R"(
-            (set-logic QF_LIA)
-            (set-option :produce-models true)
-            (set-option :model-check-mode true)
-            (declare-const b1 Bool) (declare-const b2 Bool) (declare-const t Int)
-            (assert (=> (and b1 b2) (= t 5)))
-            (assert (=> (and b1 (not b2)) (= t 3)))
-            (assert (=> (and (not b1) b2) (= t 2)))
-            (assert (=> (and (not b1) (not b2)) (= t 0)))
-            (assert (= t 5))
-            (check-sat)
-            (get-value (b1 b2 t))
-        )";
-        std::string out = run_smt2(smt, {{":core-preproc", "true"}});
-        CHECK(out.find("sat") != std::string::npos && out.find("error") == std::string::npos);
-        CHECK(out.find("true") != std::string::npos);
-
-        const std::string unsat_smt = R"(
-            (set-logic QF_LIA)
-            (declare-const b1 Bool) (declare-const b2 Bool) (declare-const t Int)
-            (assert (=> (and b1 b2) (= t 5)))
-            (assert (=> (and b1 (not b2)) (= t 3)))
-            (assert (=> (and (not b1) b2) (= t 2)))
-            (assert (=> (and (not b1) (not b2)) (= t 0)))
-            (assert (= t 4))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(unsat_smt, {{":core-preproc", "true"}})) == "unsat");
-        CHECK(trim(run_smt2(unsat_smt, {{":core-preproc", "false"}})) == "unsat");
-    }
-
-    // Substitution elimination + model recovery
-    {
-        const std::string smt = R"(
-            (set-logic QF_LIA)
-            (set-option :produce-models true)
-            (set-option :model-check-mode true)
-            (declare-const x Int) (declare-const y Int) (declare-const z Int)
-            (assert (= x (+ y 2))) (assert (= y (* 3 z))) (assert (= z 4))
-            (check-sat)
-            (get-value (x y z))
-        )";
-        std::string out = run_smt2(smt, {{":core-preproc", "true"}});
-        CHECK(out.find("(x 14)") != std::string::npos);
-        CHECK(out.find("(y 12)") != std::string::npos);
-        CHECK(out.find("(z 4)") != std::string::npos);
-    }
-
-    // Symmetry breaking (positive invariant + negative non-invariant)
-
-    // Nested ITE flattener + negative-divisor Euclidean div/mod
-    {
-        const std::string ite_smt = R"(
-            (set-logic QF_LIA)
-            (set-option :produce-models true)
-            (set-option :model-check-mode true)
-            (declare-const a Bool) (declare-const b Bool) (declare-const x Int)
-            (assert (= x (ite a (ite b 10 (ite a 20 99)) (ite a 88 30))))
-            (assert (= x 20))
-            (check-sat)
-            (get-value (a b x))
-        )";
-        std::string out = run_smt2(ite_smt, {{":ite-flattening", "true"}});
-        CHECK(out.find("(a true)") != std::string::npos);
-        CHECK(out.find("(b false)") != std::string::npos);
-        CHECK(out.find("(x 20)") != std::string::npos);
     }
 
     // Nullary ADT constructors must never be eliminated as uninterpreted constants
@@ -297,45 +194,6 @@ static void test_core_preproc() {
         CHECK(apply_core_subst(th, conflict_asserts, k_defs));
         CHECK(k_defs.size() == 1 && k_defs[0].first == k && k_defs[0].second == d0);
         CHECK(conflict_asserts.size() == 1);
-
-        // End-to-end QF_UFDT / UFDT soundness, model check, and unsat-core regressions
-
-        const std::string enum_sat_mc = R"(
-            (set-logic UFDT)
-            (set-option :produce-models true)
-            (set-option :model-check-mode true)
-            (declare-datatype Enum1 ((E0) (E1)))
-            (declare-datatype Enum2 ((D0) (D1) (D2)))
-            (declare-const k_Enum1_0 Enum1)
-            (declare-const k_Enum2_0 Enum2)
-            (declare-fun f0 (Enum2 Enum2) Enum2)
-            (declare-fun f2 (Enum1 Enum1) Enum1)
-            (declare-fun P0 (Enum1 Enum2) Bool)
-            (declare-fun P1 (Enum1) Bool)
-            (assert (not (P1 E1)))
-            (assert (forall ((x0 Enum1)) (or (P1 k_Enum1_0) (not (P0 k_Enum1_0 D2)))))
-            (assert (not (= (f2 E1 E0) (f2 E0 E1))))
-            (assert (forall ((x0 Enum2)) (= (f0 k_Enum2_0 D0) D1)))
-            (check-sat)
-        )";
-        std::string mc_out = run_smt2(enum_sat_mc, {{":core-preproc", "true"}});
-        CHECK(trim(mc_out) == "sat");
-        CHECK(mc_out.find("ERROR") == std::string::npos && mc_out.find("(error") == std::string::npos);
-
-        const std::string nat_uc = R"(
-            (set-logic UFDT)
-            (set-option :produce-unsat-cores true)
-            (set-option :unsat-core-check-mode true)
-            (declare-datatype Nat ((zero) (succ (pred Nat))))
-            (declare-const a Nat)
-            (assert (! (not (not (= (succ a) zero))) :named ax_6))
-            (check-sat)
-            (get-unsat-core)
-        )";
-        std::string uc_out = run_smt2(nat_uc, {{":core-preproc", "true"}});
-        CHECK(uc_out.find("unsat") != std::string::npos);
-        CHECK(uc_out.find("ax_6") != std::string::npos);
-        CHECK(uc_out.find("ERROR") == std::string::npos && uc_out.find("(error") == std::string::npos);
     }
 
     std::cout << "[PASS] test_core_preproc\n";
@@ -408,239 +266,8 @@ static void test_clausifier_gate_cache() {
     ++g_passed;
 }
 
-static void test_dpll_unsat_core_minimization() {
-    // Regression: recursive learnt-clause minimization must merge level-0 core_ids
-    // so level-0 unit assertions required by dropped literals stay in the unsat core.
-    const std::string smt = R"(
-        (set-option :produce-unsat-cores true)
-        (set-logic ALL)
-        (declare-const b2 Bool)
-        (declare-const x1_7 (_ BitVec 1))
-        (declare-const x33_6 (_ BitVec 33))
-        (assert (! (bvsle (bvxnor x1_7 x1_7) (bvurem (_ bv1 1) (_ bv1 1))) :named c0))
-        (assert (! (bvslt (bvsrem (ite b2 x33_6 x33_6) (ite b2 x33_6 x33_6))
-                          (bvsub (bvashr x33_6 x33_6) (bvudiv x33_6 x33_6))) :named c2))
-        (assert (! (distinct ((_ rotate_left 21) x33_6) x33_6) :named c3))
-        (check-sat)
-        (get-unsat-core)
-    )";
-    std::string out = run_smt2(smt);
-    CHECK(out.find("unsat") != std::string::npos);
-    CHECK(out.find("c2") != std::string::npos);
-    CHECK(out.find("c3") != std::string::npos);
-
-    std::cout << "[PASS] test_dpll_unsat_core_minimization\n";
-    ++g_passed;
-}
-
-static void test_bool_eq_cc_lifted_proof() {
-    struct CaptureLogger : public helix::LogProxy {
-        std::vector<std::string> errors;
-        void log(int level, const std::string& msg) override {
-            if (level <= helix::LogProxy::LOGLEVEL_ERROR) errors.push_back(msg);
-        }
-    };
-    auto check_proof_clean = [](const std::string& smt) {
-        CaptureLogger log;
-        helix::OptionMap options(log, false);
-        options.set(":print-success", false);
-        options.set(":produce-proofs", true);
-        options.set(":proof-check-mode", true);
-        helix::HelixSolver solver(options);
-        std::ostringstream out;
-        helix::SMTLIB2Parser parser(solver, options, out);
-        parser.parse_string(smt);
-        CHECK(trim(out.str()) == "unsat");
-        CHECK(log.errors.empty());
-    };
-
-    // Regression (Iter 76 CHK_ABV_noinc_seed300076001558): assert_neg Bool equality
-    // with a select-over-store whose index contains a lifted mod/@div aux term.
-    check_proof_clean(R"(
-        (set-logic ABV)
-        (declare-const a (Array (_ BitVec 8) Bool))
-        (declare-const x (_ BitVec 8))
-        (declare-const b Bool)
-        (declare-const c Bool)
-        (assert (= b c))
-        (assert (not (= (select (store a (bvmul x x) b) (bvmul x x)) c)))
-        (check-sat)
-    )");
-
-    // Symmetric assert_pos + assert_neg Bool equality with lifted (mod x 5).
-    check_proof_clean(R"(
-        (set-logic QF_AUFLIA)
-        (declare-const a (Array Int Bool))
-        (declare-const x Int)
-        (declare-const b Bool)
-        (declare-const c Bool)
-        (assert (= (select (store a (mod x 5) b) (mod x 5)) c))
-        (assert (not (= b c)))
-        (check-sat)
-    )");
-
-    std::cout << "[PASS] test_bool_eq_cc_lifted_proof\n";
-    ++g_passed;
-}
-
-static void test_pending_conflict_restart_regression() {
-    // Regression (SMT-LIB QF_NIA STC_0816 / STC_0092 / leipzig term-PGdOdF):
-    // When analyze_conflict produces a learnt clause whose asserting literal is already
-    // false at bt (setting pending_conflict = learnt), triggering a restart on the same
-    // conflict backtracked below bt and turned pending_conflict's false literals back to
-    // undecided, causing level-0 analyze_conflict to falsely return unsat.
-    const std::string stc_0816 = R"(
-        (set-logic QF_NIA)
-        (declare-fun x3 () Int)
-        (declare-fun x2 () Int)
-        (declare-fun x1 () Int)
-        (assert (= 816 (+ (* x3 x3 x3) (* x2 x2 x2) (* x1 x1 x1))))
-        (check-sat)
-    )";
-    std::string r1 = trim(run_smt2(stc_0816));
-    CHECK(r1 != "unsat");
-    CHECK(r1.find("(error") == std::string::npos);
-
-    const std::string stc_0092 = R"(
-        (set-logic QF_NIA)
-        (declare-fun x3 () Int)
-        (declare-fun x2 () Int)
-        (declare-fun x1 () Int)
-        (assert (= 92 (+ (* x3 x3 x3) (* x2 x2 x2) (* x1 x1 x1))))
-        (check-sat)
-    )";
-    std::string r2 = trim(run_smt2(stc_0092));
-    CHECK(r2 != "unsat");
-    CHECK(r2.find("(error") == std::string::npos);
-
-    const std::string leipzig = R"(
-        (set-logic QF_NIA)
-        (declare-fun x21 () Int) (assert (>= x21 0))
-        (declare-fun x32 () Int) (assert (>= x32 0))
-        (declare-fun x2 () Int)  (assert (<= 0 x2))
-        (declare-fun x37 () Int) (assert (>= x37 0))
-        (declare-fun x22 () Int) (assert (>= x22 0))
-        (declare-fun x6 () Int)  (assert (>= x6 0))
-        (declare-fun x39 () Int) (assert (<= 0 x39))
-        (declare-fun x20 () Int) (assert (<= 0 x20))
-        (declare-fun x38 () Int) (assert (>= x38 0))
-        (declare-fun x26 () Int) (assert (>= x26 0))
-        (declare-fun x4 () Int)  (assert (<= 0 x4))
-        (declare-fun x16 () Int) (assert (<= 0 x16))
-        (declare-fun x29 () Int) (assert (= (* x39 x16) x29))
-        (declare-fun x27 () Int) (assert (= (+ x29 x4) x27))
-        (declare-fun x33 () Int) (assert (= (* x20 x16) x33))
-        (declare-fun x23 () Int) (assert (= x23 (* x4 x16)))
-        (declare-fun x30 () Int) (assert (= (+ x4 x23) x30))
-        (declare-fun x9 () Int)  (assert (= x9 (* x16 x16)))
-        (declare-fun x12 () Int) (assert (= x12 (* x32 x38)))
-        (declare-fun x15 () Int) (assert (= (+ x21 x12) x15))
-        (declare-fun x13 () Int) (assert (= (* x32 x26) x13))
-        (declare-fun x36 () Int) (assert (= x36 (* x39 x26)))
-        (declare-fun x34 () Int) (assert (= x34 (+ x38 x36)))
-        (declare-fun x10 () Int) (assert (= (* x26 x20) x10))
-        (declare-fun x1 () Int)  (assert (= x1 (* x32 x27)))
-        (declare-fun x11 () Int) (assert (= (+ x1 x21) x11))
-        (declare-fun x28 () Int)
-        (assert (<= x28 x13)) (assert (<= x32 x13))
-        (assert (>= x15 x21)) (assert (>= x15 x11))
-        (assert (= x28 (* x33 x32)))
-        (declare-fun x14 () Int) (assert (= x14 (* x30 x6)))
-        (declare-fun x19 () Int) (assert (= (+ x14 x22) x19))
-        (declare-fun x8 () Int)
-        (assert (<= 1 x20)) (assert (<= x2 x19))
-        (assert (= (* x6 x9) x8)) (assert (<= x37 x8))
-        (declare-fun x35 () Int) (assert (= x35 (* x20 x38)))
-        (declare-fun x3 () Int)  (assert (= (+ x35 x39) x3))
-        (declare-fun x5 () Int)  (assert (= x5 (* x20 x26)))
-        (declare-fun x18 () Int) (assert (= x18 (* x10 x27)))
-        (declare-fun x7 () Int)  (assert (= (+ x34 x18) x7))
-        (declare-fun x24 () Int) (assert (= (* x33 x10) x24))
-        (assert (>= x3 x7)) (assert (<= 1 x26)) (assert (>= x5 x24))
-        (declare-fun x25 () Int) (assert (= x25 (* x9 x4)))
-        (declare-fun x17 () Int) (assert (= x17 (+ x25 x30)))
-        (declare-fun x31 () Int) (assert (<= x38 x17))
-        (assert (or (< x21 x15) (> x15 x11) (> x19 x2)))
-        (assert (= (* x9 x16) x31)) (assert (<= x26 x31))
-        (check-sat)
-    )";
-    std::string r3 = trim(run_smt2(leipzig));
-    CHECK(r3 != "unsat");
-    CHECK(r3.find("(error") == std::string::npos);
-
-    std::cout << "[PASS] test_pending_conflict_restart_regression\n";
-    ++g_passed;
-}
-
 static void test_nia_bv_under_approx() {
-    struct CaptureErrLog : helix::LogProxy {
-        std::string errs;
-        void log(int level, const std::string& msg) override {
-            if (level <= helix::LogProxy::LOGLEVEL_ERROR) errs += msg + "\n";
-        }
-    };
-    auto run_checked = [](const std::string& smt,
-                          const std::vector<std::pair<std::string, std::string>>& opts = {}) {
-        CaptureErrLog log;
-        helix::OptionMap options(log, false);
-        options.set(":print-success", false);
-        for (const auto& [k, v] : opts) options.set_from_string(k, v);
-        helix::HelixSolver solver(options);
-        std::ostringstream out;
-        helix::SMTLIB2Parser parser(solver, options, out);
-        parser.parse_string(smt);
-        CHECK(log.errs.empty());
-        return trim(out.str());
-    };
-
-    // 1. Sum of three cubes with small solution: 92 = 4^3 + 3^3 + 1^3 (found directly via BV!)
-    {
-        std::string r = run_checked(R"(
-            (set-option :produce-models true)
-            (set-option :model-check-mode true)
-            (set-logic QF_NIA)
-            (declare-fun x1 () Int)
-            (declare-fun x2 () Int)
-            (declare-fun x3 () Int)
-            (assert (= 92 (+ (* x1 x1 x1) (* x2 x2 x2) (* x3 x3 x3))))
-            (check-sat)
-        )");
-        CHECK(r == "sat");
-    }
-
-    // 2. Signed product, abs, let, ite, distinct, Bool var, get-value & get-model
-    {
-        std::string r = run_checked(R"(
-            (set-option :produce-models true)
-            (set-option :model-check-mode true)
-            (set-logic QF_NIA)
-            (declare-fun x () Int)
-            (declare-fun y () Int)
-            (declare-fun b () Bool)
-            (assert (< x 0))
-            (assert (> y 0))
-            (assert (= (* x y) (- 15)))
-            (assert (let ((d (abs (- x y)))) (ite b (= d 8) (= d 16))))
-            (assert (distinct x y 0))
-            (check-sat)
-            (get-value ((= (* x y) (- 15)) b))
-        )");
-        CHECK(r.rfind("sat\n", 0) == 0);
-        CHECK(r.find("((= (* x y) (- 15)) true)") != std::string::npos);
-    }
-
-    // 3. Unsatisfiable QF_NIA falls back cleanly to main solver and returns unsat
-    {
-        std::string r = run_checked(R"(
-            (set-logic QF_NIA)
-            (declare-fun x () Int)
-            (assert (= (* x x) (- 1)))
-            (check-sat)
-        )");
-        CHECK(r == "unsat");
-    }
-
-    // 4. Direct solver API check on negative/nonneg bounds and unsupported ops (div/mod, QF_LIA)
+    // Direct solver API check on negative/nonneg bounds and unsupported ops (div/mod, QF_LIA)
     {
         Theory th(Logics::value_of("QF_NIA"));
         Sort* is = th.int_sort();
@@ -663,19 +290,6 @@ static void test_nia_bv_under_approx() {
         CHECK(!nia::NiaBvApproxSolver::can_handle(th, std::vector<Term*>{eq, bad}, {}));
         Term* lin = th.mk_eq(th.term(th.get_function(smtlib::PLUS, i2), x, y), th.numeral(5, is));
         CHECK(!nia::NiaBvApproxSolver::can_handle(th, std::vector<Term*>{lin}, {}));
-    }
-
-    // 5. Proof mode bypasses under-approx cleanly and still proves UNSAT
-    {
-        std::string r = run_checked(R"(
-            (set-option :produce-proofs true)
-            (set-option :proof-check-mode true)
-            (set-logic QF_NIA)
-            (declare-fun x () Int)
-            (assert (= (* x x) (- 1)))
-            (check-sat)
-        )");
-        CHECK(r == "unsat");
     }
 
     std::cout << "[PASS] test_nia_bv_under_approx\n";
@@ -799,135 +413,18 @@ static void test_tidy_quantifiers() {
         CHECK(as[0] == q_pat);
     }
 
-    // 5. End-to-end SMT-LIB check: nested forall joining (unlocks MBQI) and alpha-dup dedup.
-    CHECK(trim(run_smt2(R"(
-        (set-logic LIA)
-        (assert (forall ((x Int)) (forall ((y Int)) (>= (+ (* x x) (* y y)) 0))))
-        (check-sat)
-    )")) != "unsat");
-    CHECK(trim(run_smt2(R"(
-        (set-logic UFLIA)
-        (declare-fun P (Int Int) Bool)
-        (assert (forall ((x Int) (y Int)) (P y x)))
-        (assert (forall ((a Int) (b Int)) (P b a)))
-        (assert (not (P 3 7)))
-        (check-sat)
-    )")) == "unsat");
-
     std::cout << "[PASS] test_tidy_quantifiers\n";
-    ++g_passed;
-}
-
-static void test_unconstrained_simp_and_models() {
-    auto check_sat_model = [](const std::string& smt) {
-        struct CapLogger : public LogProxy {
-            std::string errs;
-            void log(int lvl, const std::string& msg) override {
-                if (lvl <= 1) errs += msg + "\n";
-            }
-        } cap_log;
-        OptionMap opts(cap_log, false);
-        opts.set(":print-success", false);
-        opts.set(":produce-models", true);
-        opts.set(":model-check-mode", true);
-        std::ostringstream out;
-        HelixSolver solver(opts);
-        SMTLIB2Parser parser(solver, opts, out);
-        parser.parse_string(smt + "\n(get-model)\n");
-        std::string res = trim(out.str());
-        auto nl = res.find('\n');
-        std::string first = (nl == std::string::npos) ? res : trim(res.substr(0, nl));
-        CHECK(first == "sat");
-        CHECK(cap_log.errs.empty());
-        CHECK(res.find("(error") == std::string::npos);
-        // Ensure internal @unc symbols never leak into formatted models.
-        CHECK(res.find("@unc") == std::string::npos);
-    };
-
-    // 1. 1024-bit bvudiv + single-occurrence UF + core_subst chaining (bvult2 pattern)
-    check_sat_model(R"(
-        (set-logic QF_AUFBVLIA)
-        (declare-fun x0 () (_ BitVec 10)) (declare-fun x1 () (_ BitVec 10))
-        (declare-fun v2 () Int) (declare-fun a2 (Int) (_ BitVec 1024))
-        (declare-fun v3 () (_ BitVec 1024)) (declare-fun v4 () (_ BitVec 1024)) (declare-fun v5 () (_ BitVec 1024))
-        (assert (= x0 (_ bv1022 10)))
-        (assert (not (= (a2 (ite (bvult x0 x1) v2 6))
-                        (bvudiv (bvudiv v4 v5) (bvudiv (bvudiv v3 v4) (bvudiv v3 v5))))))
-        (check-sat)
-    )");
-
-    // 2. Non-root @unc for Int/Bool/BV/Array + odd bvmul modular inverse + extract/concat/shifts/divs
-    check_sat_model(R"(
-        (set-logic QF_AUFBVLIA)
-        (declare-fun z () (_ BitVec 8)) (declare-fun x () (_ BitVec 8))
-        (declare-fun a () (_ BitVec 4)) (declare-fun b () (_ BitVec 4))
-        (declare-fun w () (_ BitVec 16))
-        (declare-fun u1 () (_ BitVec 8)) (declare-fun v1 () (_ BitVec 8))
-        (declare-fun u2 () (_ BitVec 8)) (declare-fun v2 () (_ BitVec 8))
-        (declare-fun u3 () (_ BitVec 8)) (declare-fun v3 () (_ BitVec 8))
-        (declare-fun u4 () (_ BitVec 8))
-        (assert (= z (_ bv77 8)))
-        (assert (= z (bvmul x (_ bv15 8))))
-        (assert (= z (concat a b)))
-        (assert (= z ((_ extract 11 4) w)))
-        (assert (= z (bvudiv u1 v1)))
-        (assert (= z (bvurem u2 v2)))
-        (assert (= z (bvsmod u3 v3)))
-        (assert (= z (bvxnor u4 (_ bv17 8))))
-        (check-sat)
-    )");
-
-    // 3. Array select/store/distinct + Real mul/div/ite + core_subst referencing unc UF
-    check_sat_model(R"(
-        (set-logic QF_ALIA)
-        (declare-fun A () (Array Int Int)) (declare-fun B () (Array Int Int))
-        (declare-fun C () (Array Int Int)) (declare-fun v () Int) (declare-fun k () Int)
-        (assert (= k 7))
-        (assert (= (select A k) 123))
-        (assert (= (store B k v) C))
-        (assert (distinct C ((as const (Array Int Int)) 0)))
-        (check-sat)
-    )");
-    check_sat_model(R"(
-        (set-logic QF_UFLIA)
-        (declare-fun f (Int) Int) (declare-fun x () Int) (declare-fun y () Int)
-        (assert (= y (+ (f x) 3)))
-        (assert (= y 20))
-        (check-sat)
-    )");
-    check_sat_model(R"(
-        (set-logic QF_LRA)
-        (declare-fun r () Real) (declare-fun x () Real) (declare-fun y () Real)
-        (declare-fun c () Bool) (declare-fun t () Real) (declare-fun w () Real)
-        (assert (= r 9.0))
-        (assert (= r (* x 3.0)))
-        (assert (= r (/ y 2.0)))
-        (assert (= r (ite c t 0.0)))
-        (assert (< w r))
-        (check-sat)
-    )");
-
-    // 4. Unsat preservation (must NOT over-simplify boundary BV comparisons or even bvmul)
-
-    // 5. Real division nonlinear solve (z3test 3127 pattern) and NIRA integer gap (arith4 pattern)
-
-    std::cout << "[PASS] test_unconstrained_simp_and_models\n";
     ++g_passed;
 }
 
 int run_dpll_preproc_tests() {
     test_truth_table3();
     test_dpll_binary_watches_and_pop();
-    test_dpll_partial_restart_and_used_times();
     test_core_preproc();
     test_clausifier_gate_cache();
-    test_dpll_unsat_core_minimization();
-    test_bool_eq_cc_lifted_proof();
-    test_pending_conflict_restart_regression();
     test_nia_bv_under_approx();
     test_deep_implication_clause_minimization();
     test_tidy_quantifiers();
-    test_unconstrained_simp_and_models();
     std::cout << "All " << g_passed << " dpll/preproc tests passed!\n";
     return 0;
 }

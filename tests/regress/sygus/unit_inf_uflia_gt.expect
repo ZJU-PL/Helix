@@ -1,0 +1,5 @@
+@contains sat
+@not-contains unsat
+@contains (define-fun f 
+@contains true))
+@no-error

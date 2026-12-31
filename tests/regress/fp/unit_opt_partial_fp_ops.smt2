@@ -1,0 +1,17 @@
+; @args: -o opt.validate=true
+(set-option :model-check-mode true)
+
+(set-option :produce-models true)
+(set-logic QF_BVFP)
+(declare-const b (_ BitVec 8))
+(assert (= (fp.min (_ +zero 5 11) (_ -zero 5 11)) (_ +zero 5 11)))
+(assert (= (fp.max (_ +zero 5 11) (_ -zero 5 11)) (_ -zero 5 11)))
+(assert (= ((_ fp.to_ubv 8) RNE (_ NaN 5 11)) #x05))
+(assert (= ((_ fp.to_sbv 8) RNE ((_ to_fp 5 11) RNE 1000.0)) #x2a))
+(assert (bvult b #x05))
+(maximize b)
+(check-sat)
+(get-value (b (fp.min (_ +zero 5 11) (_ -zero 5 11))
+              (fp.max (_ +zero 5 11) (_ -zero 5 11))
+              ((_ fp.to_ubv 8) RNE (_ NaN 5 11))
+              ((_ fp.to_sbv 8) RNE ((_ to_fp 5 11) RNE 1000.0))))

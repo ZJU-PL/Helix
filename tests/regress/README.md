@@ -1,17 +1,23 @@
-# SMT-LIB 2 & SyGuS-IF Regression Suite
+# SMT-LIB 2, SyGuS-IF, CHC, OMT & TPTP Regression Suite
 
-`tests/regress/` contains standalone `.smt2`, `.sy`, and `.sl` regression tests executed through the `helix` CLI by `helix_run_regress`.
+`tests/regress/` contains standalone `.smt2`, `.sy`, `.sl`, `.p`, `.tptp`, `.wcnf`, `.opb`, and `.lp` regression tests executed through the `helix` CLI by `helix_run_regress`.
 
 ## Layout (Theory + Feature)
 
-- **By theory/logic**: `bv/`, `abv/`, `ufbv/`, `aufbv/`, `bv_arith/`, `arith/`, `arrays/`, `datatypes/`, `quant/`, `ff/`, `strings/`, `uf_core/`
-- **By feature**: `backtrack/`, `get-model/`, `get-unsat-core/`, `sygus/`, `abduction/`, `sygus_inst/`, `find_synth/` (and future `get-unsat-assumptions/`, `get-interpolant/`, `proof/`, `parser/`)
+- **By theory/logic**: `bv/`, `abv/`, `ufbv/`, `aufbv/`, `bv_arith/`, `arith/`, `arrays/`, `arrays_quant/`, `datatypes/`, `fp/`, `quant/`, `ff/`, `strings/`, `uf_core/`, `mcsat/`
+- **By feature / engine**: `opt/`, `chc/`, `tptp/`, `fo/`, `fmb/`, `induct/`, `mbp_ef/`, `dpll/`, `parser/`, `backtrack/`, `get-model/`, `get-unsat-core/`, `sygus/`, `abduction/`, `sygus_inst/`, `find_synth/`
 
-`CMakeLists.txt` automatically discovers all `*.smt2`, `*.sy`, and `*.sl` files recursively via `CONFIGURE_DEPENDS` and registers each one with CTest labels `regress` and `regress.<subdir>`. Directory-specific verification flags are added automatically:
+`CMakeLists.txt` automatically discovers all regression files recursively via `CONFIGURE_DEPENDS` and registers each one with CTest labels `regress` and `regress.<subdir>`. Directory-specific verification flags are added automatically:
 - `strings/`, `ff/`: `--check-models`
+- `opt/`: `-o opt.validate=true`
 - `sygus/`: `-sygus --check-synth-sol`
 - `abduction/`: `--check-abducts`
 - `sygus_inst/`: `--sygus-inst=on`
+
+Per-file header directives in leading comment lines (`;`, `%`, `c `, `* `, `\`):
+- `@args: <arg1> <arg2> ...` — pass extra CLI arguments to `helix` (e.g., `opt.priority=box`, `chc.engine=ice`).
+- `@expect-exit: <N>` — expect non-zero exit code `<N>`.
+- `@allow-stderr` — allow non-empty stderr.
 
 ## Provenance & Licenses
 

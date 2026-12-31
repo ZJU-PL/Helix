@@ -1,0 +1,3 @@
+@no-error
+@contains unsat
+@contains ax_6

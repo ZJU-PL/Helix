@@ -1,0 +1,7 @@
+(set-logic HORN)
+(set-info :status sat)
+(declare-fun R (Real) Bool)
+(assert (R 0.0))
+(assert (forall ((x Real)) (=> (and (R x) (< x 10.0)) (R (+ x 0.5)))))
+(assert (forall ((x Real)) (=> (and (R x) (< x 0.0)) false)))
+(check-sat)

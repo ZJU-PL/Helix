@@ -1,0 +1,11 @@
+; @args: --sygus-enum=smart
+(set-logic ALL)
+(declare-datatype Pair ((mk-pair (fst Int) (snd Int))))
+(synth-fun get-first ((p Pair)) Int
+  ((I Int) (P Pair))
+  ((I Int ((fst P) (snd P)))
+   (P Pair (p))))
+(declare-var x Int)
+(declare-var y Int)
+(constraint (= (get-first (mk-pair x y)) x))
+(check-synth)

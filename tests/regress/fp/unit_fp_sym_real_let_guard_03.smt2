@@ -1,0 +1,6 @@
+(set-logic QF_FPLRA)
+(declare-const r Real)
+(declare-const x Float16)
+(assert (let ((c 1.5)) (and (= x ((_ to_fp 5 11) RNE c)) (> r c))))
+(set-info :status unknown)
+(check-sat)

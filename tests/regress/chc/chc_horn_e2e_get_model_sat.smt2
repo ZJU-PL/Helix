@@ -1,0 +1,8 @@
+(set-option :produce-models true)
+(set-logic HORN)
+(declare-fun Inv (Int) Bool)
+(assert (Inv 0))
+(assert (forall ((x Int)) (=> (Inv x) (Inv (+ x 2)))))
+(assert (forall ((x Int)) (=> (and (Inv x) (< x 0)) false)))
+(check-sat)
+(get-model)

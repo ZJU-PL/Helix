@@ -1,0 +1,6 @@
+@contains sat
+@not-contains unsat
+@not-contains unknown
+@contains (define-fun Q
+@not-contains ubv_to_int
+@not-contains bvdt$

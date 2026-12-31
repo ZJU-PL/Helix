@@ -1,0 +1,6 @@
+(set-logic QF_NIA)
+(declare-fun x3 () Int)
+(declare-fun x2 () Int)
+(declare-fun x1 () Int)
+(assert (= 92 (+ (* x3 x3 x3) (* x2 x2 x2) (* x1 x1 x1))))
+(check-sat)

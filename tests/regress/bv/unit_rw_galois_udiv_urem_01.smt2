@@ -1,0 +1,6 @@
+(set-logic QF_BV)
+(declare-fun x1 () (_ BitVec 512))
+(declare-fun x2 () (_ BitVec 512))
+(assert (distinct (bvugt x2 (bvudiv x1 (bvnot x1))) (bvult x1 (bvnot (bvudiv x1 x2)))))
+(set-info :status unsat)
+(check-sat)

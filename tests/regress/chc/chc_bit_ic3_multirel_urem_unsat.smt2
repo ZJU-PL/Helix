@@ -1,0 +1,12 @@
+; @args: chc.engine=bit-ic3 chc.preprocess=false
+(set-logic HORN)
+(set-info :status unsat)
+(define-fun step ((v (_ BitVec 8))) (_ BitVec 8) (bvadd (bvurem v #x07) #x01))
+(declare-fun A ((_ BitVec 8)) Bool)
+(declare-fun B ((_ BitVec 8)) Bool)
+(declare-fun C ((_ BitVec 8)) Bool)
+(assert (A #x09))
+(assert (forall ((x (_ BitVec 8))) (=> (A x) (B (step x)))))
+(assert (forall ((x (_ BitVec 8))) (=> (B x) (C (bvmul x #x02)))))
+(assert (forall ((x (_ BitVec 8))) (=> (and (C x) (= x #x06)) false)))
+(check-sat)

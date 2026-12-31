@@ -9,6 +9,7 @@
 #include "smtlib2/helix_solver.hpp"
 
 #include <cstddef>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -78,7 +79,7 @@ Term* mk_strict_better(Theory& th, const OptContext::Objective& obj, const OptVa
                        bool use_bv_cost = false);
 Term* mk_no_worse(Theory& th, const OptContext::Objective& obj, const OptValue& ref,
                   bool use_bv_cost = false);
-OptValue eval_objective_val(HelixSolver& w, const OptContext::Objective& obj);
+std::optional<OptValue> eval_objective_val(HelixSolver& w, const OptContext::Objective& obj);
 OptModelSnapshot snapshot_from_maxsmt_res(const MaxSmtResult& mr);
 
 } // namespace helix::opt

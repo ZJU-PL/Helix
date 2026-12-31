@@ -1,0 +1,4 @@
+@no-error
+@contains sat
+@not-contains unsat
+@contains ((= (* x y) (- 15)) true)

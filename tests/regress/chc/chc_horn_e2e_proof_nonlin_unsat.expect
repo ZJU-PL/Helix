@@ -1,0 +1,6 @@
+@contains unsat
+@contains (A 2)
+@contains (B 5)
+@contains (C 7)
+@contains @p0
+@contains @p1

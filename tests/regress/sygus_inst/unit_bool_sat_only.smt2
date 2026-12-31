@@ -1,0 +1,6 @@
+(set-logic ALL)
+(set-option :sygus-inst "only")
+(declare-fun f (Bool) Bool)
+(assert (forall ((b Bool)) (= (f b) (not b))))
+(set-info :status sat)
+(check-sat)

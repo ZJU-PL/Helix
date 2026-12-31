@@ -1,0 +1,10 @@
+; @args: -o theory-aware-branching=false
+(set-logic QF_LIA)
+(declare-const x Int) (declare-const y Int) (declare-const z Int)
+(assert (= (+ (* 2 x) y) 5))
+(assert (= (+ (* 3 y) (* 2 z)) 7))
+(assert (<= 0 x)) (assert (<= x 5))
+(assert (<= 0 y)) (assert (<= y 5))
+(assert (<= 0 z)) (assert (<= z 5))
+(assert (distinct x 2))
+(set-info :status unsat) (check-sat)

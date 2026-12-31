@@ -1,0 +1,4 @@
+@allow-error
+@contains (error
+@contains sat
+@not-contains unsat

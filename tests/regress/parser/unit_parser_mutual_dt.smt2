@@ -1,0 +1,8 @@
+(set-logic ALL)
+(declare-datatypes ((Even 0) (Odd 0))
+    (((zero) (esucc (epred Odd)))
+     ((osucc (opred Even)))))
+(declare-const e Even)
+(assert (= e (esucc (osucc zero))))
+(set-info :status sat)
+(check-sat)

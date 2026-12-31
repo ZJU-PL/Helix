@@ -1,0 +1,13 @@
+; @args: chc.engine=cegar
+(set-logic HORN)
+(set-info :status sat)
+(declare-fun Pal (Int Int Int) Bool)
+(assert (forall ((lo Int) (hi Int))
+  (=> (and (>= lo 0) (>= hi 0) (>= lo hi) (<= (- lo hi) 1))
+      (Pal lo hi 1))))
+(assert (forall ((lo Int) (hi Int) (d Int))
+  (=> (and (>= lo 0) (< lo hi) (Pal (+ lo 1) (- hi 1) d))
+      (Pal lo hi (+ d 1)))))
+(assert (forall ((lo Int) (hi Int) (d Int))
+  (=> (and (Pal lo hi d) (> d (+ 2 (div (- hi lo) 2)))) false)))
+(check-sat)

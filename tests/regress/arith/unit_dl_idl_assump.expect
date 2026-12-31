@@ -1,0 +1,8 @@
+unsat
+((> (- x z) 2))
+unsat
+@nonempty-output
+sat
+unsat
+()
+sat

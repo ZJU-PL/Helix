@@ -1,0 +1,6 @@
+@no-error
+@contains sat
+@not-contains unsat
+@contains (_ bv131 8)
+@contains (_ bv255 8)
+@contains (_ bv127 8)

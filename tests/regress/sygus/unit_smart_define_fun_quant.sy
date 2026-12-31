@@ -1,0 +1,10 @@
+; @args: --sygus-enum=smart
+(set-logic LIA)
+(define-fun always_t ((y Int)) Bool (exists ((z Int)) (= z y)))
+(synth-fun f ((x Int)) Bool
+  ((B Bool) (I Int))
+  ((B Bool ((always_t I)))
+   (I Int (x))))
+(declare-var a Int)
+(constraint (f a))
+(check-synth)

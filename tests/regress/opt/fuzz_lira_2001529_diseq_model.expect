@@ -1,0 +1,5 @@
+sat
+(objectives
+ ((+ r0 (* 1.5 (to_real i0)) (to_real i1)) (+ (- 14) epsilon))
+)
+sat

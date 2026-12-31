@@ -1,0 +1,10 @@
+; @args: -t 400
+(set-logic UFLIA)
+(set-option :fo-sup-mode "only")
+(declare-fun f (Int) Int)
+(declare-fun g (Int) Int)
+(assert (forall ((x Int)) (= (f (+ (* 2 x) 1)) (g x))))
+(assert (= (g 4) 10))
+(assert (not (= (f 8) 10)))
+(set-info :status unknown)
+(check-sat)

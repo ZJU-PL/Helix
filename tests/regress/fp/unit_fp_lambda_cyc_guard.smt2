@@ -1,0 +1,5 @@
+(set-logic ABV)
+(declare-const a (Array (_ BitVec 8) (_ BitVec 8)))
+(assert (= a (lambda ((i (_ BitVec 8))) (bvadd (select a i) #x01))))
+(set-info :status unsat)
+(check-sat)

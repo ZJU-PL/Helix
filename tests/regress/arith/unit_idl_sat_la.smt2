@@ -1,0 +1,11 @@
+; @args: -o diff-logic-fast=false
+(set-logic QF_IDL)
+(set-option :produce-models true)
+(set-option :model-check-mode true)
+(declare-const a Int) (declare-const b Int) (declare-const c Int)
+(assert (<= (- a b) 3))
+(assert (<= (- b c) 2))
+(assert (< (- c a) 0))
+(assert (distinct a b c))
+(check-sat)
+(get-value (a b c))

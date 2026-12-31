@@ -1,0 +1,6 @@
+(set-logic ALL)
+(set-option :sygus-inst "only")
+(declare-fun r () (Array Int (Array Int Int)))
+(assert (forall ((a (Array Int (Array Int Int)))) (= r a)))
+(set-info :status unsat)
+(check-sat)

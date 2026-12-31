@@ -109,6 +109,29 @@ void test_verifier_solution_and_cex() {
         CHECK(!ChcVerifier::verify_counterexample(uprob, cyc_cex, verr));
     }
 
+    // Invalid invariant with unbound free variable must be rejected
+    {
+        ChcSolution leaked_sol;
+        TermVariable* leaked = th.create_fresh_term_variable("leaked", is);
+        leaked_sol.set(0, prob.rels[0].fn, prob.rels[0].canonical_params, th.mk_eq(p0, leaked));
+        CHECK(!ChcVerifier::verify_solution(prob, leaked_sol, verr));
+    }
+
+    // ChcTermTranslator binder cache isolation
+    {
+        Theory src(Logics::all_logic()), dst(Logics::all_logic());
+        TermVariable* x = src.create_term_variable("x", src.int_sort());
+        Term* eq = src.mk_eq(x, src.numeral(0, src.int_sort()));
+        Term* q = src.forall(std::array<TermVariable*, 1>{x}, eq);
+        ChcTermTranslator tr(src, dst);
+        FunctionSymbol* sk = dst.declare_fun("sk_x", {}, dst.int_sort());
+        tr.bind_var(x, dst.term(sk));
+        Term* dq = tr.translate_term(q);
+        Term* deq = tr.translate_term(eq);
+        CHECK(dq->is_quantified() && dq->as_quant()->subformula() != deq);
+        CHECK(deq->free_vars().empty());
+    }
+
     std::cout << "[PASS] test_verifier_solution_and_cex\n";
     ++g_passed;
 }
@@ -159,648 +182,107 @@ void test_preprocessor_and_back_translation() {
 }
 
 void test_symex_bfs_dfs_nonlinear_and_bv() {
-    // 1. Nonlinear UNSAT counterexample via Symex
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun R (Int) Bool)
-            (assert (R 1))
-            (assert (forall ((a Int) (b Int)) (=> (and (R a) (R b)) (R (+ a b)))))
-            (assert (forall ((x Int)) (=> (and (R x) (= x 4)) false)))
-        )", ok, err);
-        CHECK(ok);
+    // Nonlinear UNSAT counterexample via Symex BFS & DFS modes (BV overflow symex
+    // lives in tests/regress/chc/chc_symex_bv_overflow_unsat.smt2).
+    Theory th;
+    th.set_logic(Logics::all_logic());
+    bool ok = false;
+    std::string err;
+    ChcProblem prob = parse_horn_script(th, R"(
+        (set-logic HORN)
+        (declare-fun R (Int) Bool)
+        (assert (R 1))
+        (assert (forall ((a Int) (b Int)) (=> (and (R a) (R b)) (R (+ a b)))))
+        (assert (forall ((x Int)) (=> (and (R x) (= x 4)) false)))
+    )", ok, err);
+    CHECK(ok);
 
-        SymexConfig bfs_cfg;
-        bfs_cfg.max_depth = 8;
-        bfs_cfg.use_dfs = false;
-        SymexResult r_bfs = ChcSymex::solve(prob, bfs_cfg);
-        CHECK(r_bfs.status == LBool::UNSAT);
-        std::string verr;
-        CHECK_MSG(ChcVerifier::verify_counterexample(prob, r_bfs.cex, verr), verr);
+    SymexConfig bfs_cfg;
+    bfs_cfg.max_depth = 8;
+    bfs_cfg.use_dfs = false;
+    SymexResult r_bfs = ChcSymex::solve(prob, bfs_cfg);
+    CHECK(r_bfs.status == LBool::UNSAT);
+    std::string verr;
+    CHECK_MSG(ChcVerifier::verify_counterexample(prob, r_bfs.cex, verr), verr);
 
-        SymexConfig dfs_cfg;
-        dfs_cfg.max_depth = 8;
-        dfs_cfg.use_dfs = true;
-        SymexResult r_dfs = ChcSymex::solve(prob, dfs_cfg);
-        CHECK(r_dfs.status == LBool::UNSAT);
-        CHECK_MSG(ChcVerifier::verify_counterexample(prob, r_dfs.cex, verr), verr);
-    }
-
-    // 2. Native BV Symex (CaDiCaL) on shallow BV overflow UNSAT
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun S ((_ BitVec 8)) Bool)
-            (assert (S (_ bv253 8)))
-            (assert (forall ((x (_ BitVec 8))) (=> (S x) (S (bvadd x (_ bv1 8))))))
-            (assert (forall ((x (_ BitVec 8))) (=> (and (S x) (= x (_ bv0 8))) false)))
-        )", ok, err);
-        CHECK(ok);
-        SymexConfig sc;
-        sc.max_depth = 10;
-        SymexResult sr = ChcSymex::solve(prob, sc);
-        CHECK(sr.status == LBool::UNSAT);
-        std::string verr;
-        CHECK_MSG(ChcVerifier::verify_counterexample(prob, sr.cex, verr), verr);
-    }
+    SymexConfig dfs_cfg;
+    dfs_cfg.max_depth = 8;
+    dfs_cfg.use_dfs = true;
+    SymexResult r_dfs = ChcSymex::solve(prob, dfs_cfg);
+    CHECK(r_dfs.status == LBool::UNSAT);
+    CHECK_MSG(ChcVerifier::verify_counterexample(prob, r_dfs.cex, verr), verr);
 
     std::cout << "[PASS] test_symex_bfs_dfs_nonlinear_and_bv\n";
     ++g_passed;
 }
 
 void test_cegar_template_counting_loop_and_octagon() {
-    // 1. Counting loop to 100000: template interpolation must converge rapidly without unrolling!
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun L (Int) Bool)
-            (assert (L 0))
-            (assert (forall ((i Int)) (=> (and (L i) (< i 100000)) (L (+ i 1)))))
-            (assert (forall ((i Int)) (=> (and (L i) (or (< i 0) (> i 100000))) false)))
-        )", ok, err);
-        CHECK(ok);
+    // Counting loop to 100000: LoopDetector + template interpolation rapid convergence
+    // (End-to-end theory, BV, and HORN routing benchmarks live in tests/regress/chc/.)
+    Theory th;
+    th.set_logic(Logics::all_logic());
+    bool ok = false;
+    std::string err;
+    ChcProblem prob = parse_horn_script(th, R"(
+        (set-logic HORN)
+        (declare-fun L (Int) Bool)
+        (assert (L 0))
+        (assert (forall ((i Int)) (=> (and (L i) (< i 100000)) (L (+ i 1)))))
+        (assert (forall ((i Int)) (=> (and (L i) (or (< i 0) (> i 100000))) false)))
+    )", ok, err);
+    CHECK(ok);
 
-        auto linfo = LoopDetector::analyze(prob);
-        CHECK(linfo.size() == 1);
-        CHECK(linfo[0].is_cyclic);
+    auto linfo = LoopDetector::analyze(prob);
+    CHECK(linfo.size() == 1);
+    CHECK(linfo[0].is_cyclic);
 
-        CegarConfig cfg;
-        cfg.use_template_interp = true;
-        cfg.max_iterations = 20;
-        CegarResult cr = ChcCegar::solve(prob, cfg);
-        CHECK(cr.status == LBool::SAT);
-        CHECK(cr.refinements <= 10);
-        std::string verr;
-        CHECK_MSG(ChcVerifier::verify_solution(prob, cr.solution, verr), verr);
-    }
-
-    // 2. Two-variable octagon relational invariant (x == y, x >= 0)
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun P (Int Int) Bool)
-            (assert (P 0 0))
-            (assert (forall ((x Int) (y Int)) (=> (and (P x y) (< x 50000)) (P (+ x 1) (+ y 1)))))
-            (assert (forall ((x Int) (y Int)) (=> (and (P x y) (not (= x y))) false)))
-        )", ok, err);
-        CHECK(ok);
-        ChcSolver solver(th);
-        ChcSolveResult r = solver.solve_problem(prob);
-        CHECK(r.status == LBool::SAT);
-        std::string verr;
-        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
-    }
+    CegarConfig cfg;
+    cfg.use_template_interp = true;
+    cfg.max_iterations = 20;
+    CegarResult cr = ChcCegar::solve(prob, cfg);
+    CHECK(cr.status == LBool::SAT);
+    CHECK(cr.refinements <= 10);
+    std::string verr;
+    CHECK_MSG(ChcVerifier::verify_solution(prob, cr.solution, verr), verr);
 
     std::cout << "[PASS] test_cegar_template_counting_loop_and_octagon\n";
     ++g_passed;
 }
 
-void test_theories_lra_euf_arrays_adt() {
-    // 1. LRA CHC (Real arithmetic)
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun R (Real) Bool)
-            (assert (R 0.0))
-            (assert (forall ((x Real)) (=> (and (R x) (< x 10.0)) (R (+ x 0.5)))))
-            (assert (forall ((x Real)) (=> (and (R x) (< x 0.0)) false)))
-        )", ok, err);
-        CHECK(ok);
-        ChcSolver solver(th);
-        ChcSolveResult r = solver.solve_problem(prob);
-        CHECK(r.status == LBool::SAT);
-        std::string verr;
-        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
-    }
-
-    // 2. EUF CHC (uninterpreted functions)
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun f (Int) Int)
-            (declare-fun P (Int Int) Bool)
-            (assert (forall ((x Int)) (P x x)))
-            (assert (forall ((x Int) (y Int)) (=> (P x y) (P (f x) (f y)))))
-            (assert (forall ((x Int) (y Int)) (=> (and (P x y) (not (= (f x) (f y)))) false)))
-        )", ok, err);
-        CHECK(ok);
-        ChcSolver solver(th);
-        ChcSolveResult r = solver.solve_problem(prob);
-        CHECK(r.status == LBool::SAT);
-        std::string verr;
-        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
-    }
-
-    // 3. Array CHC
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun A ((Array Int Int) Int) Bool)
-            (assert (forall ((a (Array Int Int))) (=> (= (select a 0) 7) (A a 1))))
-            (assert (forall ((a (Array Int Int)) (i Int))
-                (=> (and (A a i) (>= i 1)) (A (store a i 99) (+ i 1)))))
-            (assert (forall ((a (Array Int Int)) (i Int))
-                (=> (and (A a i) (not (= (select a 0) 7))) false)))
-        )", ok, err);
-        CHECK(ok);
-        ChcSolver solver(th);
-        ChcSolveResult r = solver.solve_problem(prob);
-        CHECK(r.status == LBool::SAT);
-        std::string verr;
-        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
-    }
-
-    // 4. ADT CHC with `_size` invariant
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-datatype IList ((Nil) (Cons (hd Int) (tl IList))))
-            (declare-fun App (IList IList IList) Bool)
-            (assert (forall ((y IList)) (App Nil y y)))
-            (assert (forall ((x IList) (y IList) (r IList) (i Int))
-                (=> (App x y r) (App (Cons i x) y (Cons i r)))))
-            (assert (forall ((x IList) (y IList) (r IList))
-                (=> (and (App x y r) (not (= (+ (_size r) 1) (+ (_size x) (_size y))))) false)))
-        )", ok, err);
-        CHECK(ok);
-        ChcSolver solver(th);
-        ChcSolveResult r = solver.solve_problem(prob);
-        CHECK(r.status == LBool::SAT);
-        std::string verr;
-        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
-    }
-
-    std::cout << "[PASS] test_theories_lra_euf_arrays_adt\n";
-    ++g_passed;
-}
-
-void test_bv_chc_word_level_bitwise_and_nonlinear() {
-    // 1. 32-bit BV counting loop (100000 iterations) -> SAT with verified pure-BV invariant!
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun Inv ((_ BitVec 32)) Bool)
-            (assert (Inv (_ bv0 32)))
-            (assert (forall ((x (_ BitVec 32)))
-                (=> (and (Inv x) (bvult x (_ bv100000 32))) (Inv (bvadd x (_ bv1 32))))))
-            (assert (forall ((x (_ BitVec 32)))
-                (=> (and (Inv x) (bvugt x (_ bv100000 32))) false)))
-        )", ok, err);
-        CHECK(ok);
-        ChcSolver solver(th);
-        ChcSolveResult r = solver.solve_problem(prob);
-        CHECK(r.status == LBool::SAT);
-        std::string verr;
-        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
-        // Ensure back-translated model contains no Int artifacts
-        std::string mdl = solver.format_last_model();
-        CHECK(mdl.find("(_ BitVec 32)") != std::string::npos);
-    }
-
-    // 2. Bitwise CHC(BV) with `bvand` parity mask (safe)
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun Even ((_ BitVec 8)) Bool)
-            (assert (forall ((x (_ BitVec 8))) (Even (bvand x (_ bv254 8)))))
-            (assert (forall ((x (_ BitVec 8))) (=> (and (Even x) (= (bvand x (_ bv1 8)) (_ bv1 8))) false)))
-        )", ok, err);
-        CHECK(ok);
-        ChcSolver solver(th);
-        ChcSolveResult r = solver.solve_problem(prob);
-        CHECK(r.status == LBool::SAT);
-        std::string verr;
-        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
-    }
-
-    // 3. Bitwise CHC(BV) unsafe (lazy UF refinement + native BV CEX verification)
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun B ((_ BitVec 8)) Bool)
-            (assert (B (_ bv5 8)))
-            (assert (forall ((x (_ BitVec 8))) (=> (B x) (B (bvxor x (_ bv3 8))))))
-            (assert (forall ((x (_ BitVec 8))) (=> (and (B x) (= x (_ bv6 8))) false)))
-        )", ok, err);
-        CHECK(ok);
-        ChcSolver solver(th);
-        solver.params().engine = "cegar";
-        ChcSolveResult r = solver.solve_problem(prob);
-        CHECK(r.status == LBool::UNSAT);
-        std::string verr;
-        CHECK_MSG(ChcVerifier::verify_counterexample(prob, r.cex, verr), verr);
-    }
-
-    // 4. Signed 32-bit BV nonlinear McCarthy 91
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun mc ((_ BitVec 32) (_ BitVec 32)) Bool)
-            (assert (forall ((x (_ BitVec 32)))
-                (=> (bvsgt x (_ bv100 32)) (mc x (bvsub x (_ bv10 32))))))
-            (assert (forall ((x (_ BitVec 32)) (t (_ BitVec 32)) (r (_ BitVec 32)))
-                (=> (and (bvsle x (_ bv100 32)) (mc (bvadd x (_ bv11 32)) t) (mc t r))
-                    (mc x r))))
-            (assert (forall ((x (_ BitVec 32)) (r (_ BitVec 32)))
-                (=> (and (mc x r) (bvsle x (_ bv100 32)) (not (= r (_ bv91 32)))) false)))
-        )", ok, err);
-        CHECK(ok);
-        ChcSolver solver(th);
-        ChcSolveResult r = solver.solve_problem(prob);
-        CHECK(r.status == LBool::SAT);
-        std::string verr;
-        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
-    }
-
-    std::cout << "[PASS] test_bv_chc_word_level_bitwise_and_nonlinear\n";
-    ++g_passed;
-}
-
 void test_spacer_pdr_and_portfolio_and_incremental() {
-    // 1. Standalone Spacer-PDR on safe & unsafe LIA and nonlinear CHC
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem safe_prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun P (Int) Bool)
-            (assert (P 0))
-            (assert (forall ((x Int)) (=> (and (P x) (< x 100)) (P (+ x 1)))))
-            (assert (forall ((x Int)) (=> (and (P x) (< x 0)) false)))
-        )", ok, err);
-        CHECK(ok);
+    // Incremental ChcSolver Fixedpoint API (push/pop, register_relation, add_fact, add_rule, query, get_cover_delta)
+    Theory th;
+    th.set_logic(Logics::all_logic());
+    Sort* is = th.int_sort();
+    Sort* i1[1] = {is};
+    Sort* i2[2] = {is, is};
+    FunctionSymbol* P = th.declare_fun("P", i1, th.bool_sort());
+    TermVariable* x = th.create_term_variable("x", is);
 
-        SpacerConfig sc;
-        SpacerResult sr = ChcSpacer::solve(safe_prob, sc);
-        CHECK(sr.status == LBool::SAT);
-        std::string verr;
-        CHECK_MSG(ChcVerifier::verify_solution(safe_prob, sr.solution, verr), verr);
+    ChcSolver fp(th);
+    fp.register_relation(P);
+    fp.add_fact(P, std::array<Term*, 1>{th.numeral(0, is)});
+    fp.add_rule(th.forall(std::array<TermVariable*, 1>{x},
+                          th.mk_implies(th.term(P, x),
+                                        th.term(P, th.term(th.get_function("+", i2), x, th.numeral(1, is))))),
+                "step");
 
-        Theory th_u;
-        th_u.set_logic(Logics::all_logic());
-        ChcProblem unsafe_prob = parse_horn_script(th_u, R"(
-            (set-logic HORN)
-            (declare-fun P (Int) Bool)
-            (assert (P 0))
-            (assert (forall ((x Int)) (=> (P x) (P (+ x 2)))))
-            (assert (forall ((x Int)) (=> (and (P x) (= x 6)) false)))
-        )", ok, err);
-        CHECK(ok);
-        SpacerResult sr_u = ChcSpacer::solve(unsafe_prob, sc);
-        CHECK(sr_u.status == LBool::UNSAT);
-        CHECK_MSG(ChcVerifier::verify_counterexample(unsafe_prob, sr_u.cex, verr), verr);
-    }
+    // Query: exists x. P(x) /\ x < 0 => NOT derivable (UNSAT in Fixedpoint polarity!)
+    Term* q_neg = th.mk_and(th.term(P, x), th.term(th.get_function("<", i2), x, th.numeral(0, is)));
+    CHECK(fp.query(q_neg) == LBool::UNSAT);
+    Term* inv = fp.get_cover_delta(-1, P);
+    CHECK(inv != nullptr && inv != th.false_term());
 
-    // 2. Incremental ChcSolver Fixedpoint API (push/pop, register_relation, add_rule, update_rule, query)
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        Sort* is = th.int_sort();
-        Sort* i1[1] = {is};
-        Sort* i2[2] = {is, is};
-        FunctionSymbol* P = th.declare_fun("P", i1, th.bool_sort());
-        TermVariable* x = th.create_term_variable("x", is);
+    // Push a bad fact P(-5) -> now query IS derivable (SAT in Fixedpoint polarity!)
+    fp.push();
+    fp.add_fact(P, std::array<Term*, 1>{th.numeral(-5, is)});
+    CHECK(fp.query(q_neg) == LBool::SAT);
+    fp.pop();
 
-        ChcSolver fp(th);
-        fp.register_relation(P);
-        fp.add_fact(P, std::array<Term*, 1>{th.numeral(0, is)});
-        fp.add_rule(th.forall(std::array<TermVariable*, 1>{x},
-                              th.mk_implies(th.term(P, x),
-                                            th.term(P, th.term(th.get_function("+", i2), x, th.numeral(1, is))))),
-                    "step");
-
-        // Query: exists x. P(x) /\ x < 0 => NOT derivable (UNSAT in Fixedpoint polarity!)
-        Term* q_neg = th.mk_and(th.term(P, x), th.term(th.get_function("<", i2), x, th.numeral(0, is)));
-        CHECK(fp.query(q_neg) == LBool::UNSAT);
-        Term* inv = fp.get_cover_delta(-1, P);
-        CHECK(inv != nullptr && inv != th.false_term());
-
-        // Push a bad fact P(-5) -> now query IS derivable (SAT in Fixedpoint polarity!)
-        fp.push();
-        fp.add_fact(P, std::array<Term*, 1>{th.numeral(-5, is)});
-        CHECK(fp.query(q_neg) == LBool::SAT);
-        fp.pop();
-
-        // After pop, safe again!
-        CHECK(fp.query(q_neg) == LBool::UNSAT);
-    }
+    // After pop, safe again!
+    CHECK(fp.query(q_neg) == LBool::UNSAT);
 
     std::cout << "[PASS] test_spacer_pdr_and_portfolio_and_incremental\n";
-    ++g_passed;
-}
-
-void test_end_to_end_smtlib2_horn_routing() {
-    // 1. Standard `(set-logic HORN)` with `(check-sat)` and `(get-model)`
-    std::string out = run_smt2(R"(
-        (set-logic HORN)
-        (declare-fun Inv (Int) Bool)
-        (assert (Inv 0))
-        (assert (forall ((x Int)) (=> (Inv x) (Inv (+ x 2)))))
-        (assert (forall ((x Int)) (=> (and (Inv x) (< x 0)) false)))
-        (check-sat)
-        (get-model)
-    )");
-    CHECK(out.find("sat") != std::string::npos);
-    CHECK(out.find("define-fun Inv") != std::string::npos);
-
-    // 2. UNSAT `(set-logic HORN)`
-    std::string out_u = run_smt2(R"(
-        (set-logic HORN)
-        (declare-fun P (Int) Bool)
-        (assert (P 0))
-        (assert (forall ((x Int)) (=> (P x) (P (+ x 1)))))
-        (assert (forall ((x Int)) (=> (and (P x) (= x 3)) false)))
-        (check-sat)
-    )");
-    CHECK(trim(out_u) == "unsat");
-
-    // 3. Engine option override (`:chc.engine spacer`, `:chc.engine portfolio`)
-    std::string out_sp = run_smt2(R"(
-        (set-option :chc.engine spacer)
-        (set-logic HORN)
-        (declare-fun Inv (Int) Bool)
-        (assert (Inv 10))
-        (assert (forall ((x Int)) (=> (Inv x) (Inv (+ x 1)))))
-        (assert (forall ((x Int)) (=> (and (Inv x) (< x 5)) false)))
-        (check-sat)
-    )");
-    CHECK(trim(out_sp) == "sat");
-
-    // 4. Degenerate 0-relation `(set-logic HORN)` falls back gracefully to CDCL(T)
-    std::string out_deg = run_smt2(R"(
-        (set-logic HORN)
-        (assert (forall ((x Real)) false))
-        (check-sat)
-    )");
-    CHECK(trim(out_deg) == "unsat");
-
-    // 5. Empty `(set-logic HORN)` -> sat
-    std::string out_empty = run_smt2(R"(
-        (set-logic HORN)
-        (check-sat)
-    )");
-    CHECK(trim(out_empty) == "sat");
-
-    // 6. Query-free `(set-logic HORN)` with facts -> sat with valid `true` invariant (never `false`!)
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun P (Int) Bool)
-            (assert (forall ((x Int)) (P x)))
-        )", ok, err);
-        CHECK(ok);
-        ChcSolver solver(th);
-        ChcSolveResult r = solver.solve_problem(prob);
-        CHECK(r.status == LBool::SAT);
-        std::string verr;
-        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
-    }
-
-    // 7. Regression tests for review fixes:
-    //    - Bool (distinct (P x) true) and unary (+ x)
-    //    - Scaled-slope loop (I+1, J+2) in Int & Real (template invariance cost)
-    //    - Parity loop (x+2, x == 999999) in BV32 + non-mask bvand(x, 5)
-    //    - BV bvsdiv / bvashr / rotate_left / repeat
-    //    - SizeArgumentExtender with (= x (cons h t))
-    //    - Spacer on uninterpreted sort S (no leaked @uc_ model value)
-    //    - ChcVerifier rejects unbound free variable in invariant
-    //    - ChcTermTranslator binder cache isolation
-    {
-        // 7a. Bool distinct & unary plus
-        std::string out_dp = run_smt2(R"(
-            (set-logic HORN)
-            (declare-fun P (Int) Bool)
-            (assert (P (+ 0)))
-            (assert (forall ((x Int)) (=> (and (P x) (= x 1)) (distinct (P x) true))))
-            (check-sat)
-        )");
-        CHECK(trim(out_dp) == "sat");
-
-        // 7b. Scaled-slope Int loop (I+1, J+2) -> 2*I - J = 0
-        {
-            Theory th;
-            th.set_logic(Logics::all_logic());
-            bool ok = false;
-            std::string err;
-            ChcProblem prob = parse_horn_script(th, R"(
-                (set-logic HORN)
-                (declare-fun inv (Int Int) Bool)
-                (assert (inv 0 0))
-                (assert (forall ((I Int) (J Int)) (or (> I 1000) (not (inv I J)) (inv (+ I 1) (+ J 2)))))
-                (assert (forall ((I Int) (J Int)) (=> (inv I J) (<= J 3000))))
-            )", ok, err);
-            CHECK(ok);
-            ChcSolver solver(th);
-            ChcSolveResult r = solver.solve_problem(prob);
-            CHECK(r.status == LBool::SAT);
-            std::string verr;
-            CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
-        }
-
-        // 7c. Scaled-slope Real loop (I+1.0, J+2.0) -> 2*I - J = 0
-        {
-            Theory th;
-            th.set_logic(Logics::all_logic());
-            bool ok = false;
-            std::string err;
-            ChcProblem prob = parse_horn_script(th, R"(
-                (set-logic HORN)
-                (declare-fun inv (Real Real) Bool)
-                (assert (inv 0.0 0.0))
-                (assert (forall ((I Real) (J Real)) (or (> I 1000.0) (not (inv I J)) (inv (+ I 1.0) (+ J 2.0)))))
-                (assert (forall ((I Real) (J Real)) (=> (inv I J) (<= J 3000.0))))
-            )", ok, err);
-            CHECK(ok);
-            ChcSolver solver(th);
-            ChcSolveResult r = solver.solve_problem(prob);
-            CHECK(r.status == LBool::SAT);
-            std::string verr;
-            CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
-        }
-
-        // 7d. BV32 non-mask bvand(x, 5), bvsdiv, bvashr, rotate_left
-        {
-            Theory th;
-            th.set_logic(Logics::all_logic());
-            bool ok = false;
-            std::string err;
-            ChcProblem prob = parse_horn_script(th, R"(
-                (set-logic HORN)
-                (declare-fun P ((_ BitVec 32)) Bool)
-                (assert (P (_ bv0 32)))
-                (assert (forall ((x (_ BitVec 32)))
-                    (=> (and (P x) (bvult x (_ bv100 32))) (P (bvadd x (_ bv2 32))))))
-                (assert (forall ((x (_ BitVec 32)))
-                    (=> (and (P x) (= (bvand x (_ bv5 32)) (_ bv1 32))) false)))
-            )", ok, err);
-            CHECK(ok);
-            ChcSolver solver(th);
-            ChcSolveResult r = solver.solve_problem(prob);
-            CHECK(r.status == LBool::SAT);
-            std::string verr;
-            CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
-        }
-        {
-            Theory th;
-            th.set_logic(Logics::all_logic());
-            bool ok = false;
-            std::string err;
-            ChcProblem prob = parse_horn_script(th, R"(
-                (set-logic HORN)
-                (declare-fun P ((_ BitVec 32)) Bool)
-                (assert (forall ((x (_ BitVec 32))) (=> (bvsge x (_ bv0 32)) (P x))))
-                (assert (forall ((x (_ BitVec 32))) (=> (P x) (P (bvsdiv x (_ bv2 32))))))
-                (assert (forall ((x (_ BitVec 32))) (=> (P x) (P (bvashr x (_ bv1 32))))))
-                (assert (forall ((x (_ BitVec 32))) (=> (and (P x) (bvslt x (_ bv0 32))) false)))
-            )", ok, err);
-            CHECK(ok);
-            ChcSolver solver(th);
-            ChcSolveResult r = solver.solve_problem(prob);
-            CHECK(r.status == LBool::SAT);
-            std::string verr;
-            CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
-        }
-
-        // 7e. SizeArgumentExtender with (= x (cons h t))
-        {
-            Theory th;
-            th.set_logic(Logics::all_logic());
-            bool ok = false;
-            std::string err;
-            ChcProblem prob = parse_horn_script(th, R"(
-                (set-logic HORN)
-                (declare-datatypes ((IList 0)) (((nil) (cons (head Int) (tail IList)))))
-                (declare-fun P (IList) Bool)
-                (assert (P nil))
-                (assert (forall ((t IList) (h Int) (x IList)) (=> (and (P t) (= x (cons h t))) (P x))))
-                (assert (forall ((x IList) (t IList) (h Int))
-                    (=> (and (P x) (= x (cons h t)) (distinct (_size x) (+ 1 (_size t)))) false)))
-            )", ok, err);
-            CHECK(ok);
-            ChcSolver solver(th);
-            ChcSolveResult r = solver.solve_problem(prob);
-            CHECK(r.status == LBool::SAT);
-            std::string verr;
-            CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
-        }
-
-        // 7f. Spacer on uninterpreted sort S (no leaked model value!)
-        {
-            Theory th;
-            th.set_logic(Logics::all_logic());
-            bool ok = false;
-            std::string err;
-            ChcProblem prob = parse_horn_script(th, R"(
-                (set-logic HORN)
-                (declare-sort S 0)
-                (declare-fun c () S)
-                (declare-fun P (S) Bool)
-                (assert (P c))
-                (assert (forall ((x S)) (=> (P x) (P x))))
-                (assert (forall ((x S)) (=> (and (P x) (distinct x c)) false)))
-            )", ok, err);
-            CHECK(ok);
-            ChcSolver solver(th);
-            solver.params().engine = "spacer";
-            solver.params().preprocess = false;
-            ChcSolveResult r = solver.solve_problem(prob);
-            CHECK(r.status == LBool::SAT);
-            std::string verr;
-            CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
-        }
-
-        // 7g. ChcVerifier rejects unbound free variable in invariant
-        {
-            Theory th;
-            th.set_logic(Logics::all_logic());
-            bool ok = false;
-            std::string err;
-            ChcProblem prob = parse_horn_script(th, R"(
-                (set-logic HORN)
-                (declare-fun P (Int) Bool)
-                (assert (P 0))
-                (assert (forall ((x Int)) (=> (and (P x) (< x 0)) false)))
-            )", ok, err);
-            CHECK(ok);
-            ChcSolution bad_sol;
-            TermVariable* leaked = th.create_fresh_term_variable("leaked", th.int_sort());
-            bad_sol.set(0, prob.rels[0].fn, prob.rels[0].canonical_params,
-                        th.mk_eq(prob.rels[0].canonical_params[0], leaked));
-            std::string verr;
-            CHECK(!ChcVerifier::verify_solution(prob, bad_sol, verr));
-        }
-
-        // 7h. ChcTermTranslator binder cache isolation
-        {
-            Theory src(Logics::all_logic()), dst(Logics::all_logic());
-            TermVariable* x = src.create_term_variable("x", src.int_sort());
-            Term* eq = src.mk_eq(x, src.numeral(0, src.int_sort()));
-            Term* q = src.forall(std::array<TermVariable*, 1>{x}, eq);
-            ChcTermTranslator tr(src, dst);
-            FunctionSymbol* sk = dst.declare_fun("sk_x", {}, dst.int_sort());
-            tr.bind_var(x, dst.term(sk));
-            Term* dq = tr.translate_term(q);
-            Term* deq = tr.translate_term(eq);
-            CHECK(dq->is_quantified() && dq->as_quant()->subformula() != deq);
-            CHECK(deq->free_vars().empty());
-        }
-    }
-
-    std::cout << "[PASS] test_end_to_end_smtlib2_horn_routing\n";
     ++g_passed;
 }
 
@@ -1026,85 +508,7 @@ void test_e1_three_var_templates_and_loop_scoring() {
         CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
     }
 
-    // 2. Palindrome-style 3-variable recursive invariant: 2*d + lo - hi <= 3
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun Pal (Int Int Int) Bool)
-            (assert (forall ((lo Int) (hi Int))
-                (=> (and (>= lo 0) (>= hi 0) (>= lo hi) (<= (- lo hi) 1))
-                    (Pal lo hi 1))))
-            (assert (forall ((lo Int) (hi Int) (d Int))
-                (=> (and (>= lo 0) (< lo hi) (Pal (+ lo 1) (- hi 1) d))
-                    (Pal lo hi (+ d 1)))))
-            (assert (forall ((lo Int) (hi Int) (d Int))
-                (=> (and (Pal lo hi d) (> d (+ 2 (div (- hi lo) 2)))) false)))
-        )", ok, err);
-        CHECK_MSG(ok, err);
-
-        ChcSolver solver(th);
-        solver.params().engine = "cegar";
-        ChcSolveResult r = solver.solve_problem(prob);
-        CHECK(r.status == LBool::SAT);
-        std::string verr;
-        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
-    }
-
-    // 3. Conditional 3-variable relational equivalence (`n1 = n2 => r1 + s2 - r2 = 0`)
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun EqRec (Int Int Int Int Int) Bool)
-            (assert (forall ((n1 Int) (n2 Int) (s2 Int))
-                (=> (and (<= n1 0) (<= n2 0)) (EqRec n1 0 n2 s2 s2))))
-            (assert (forall ((n1 Int) (r1 Int) (n2 Int) (s2 Int) (r2 Int))
-                (=> (and (> n1 0) (> n2 0)
-                         (EqRec (- n1 1) r1 (- n2 1) (+ n2 s2) r2))
-                    (EqRec n1 (+ n1 r1) n2 s2 r2))))
-            (assert (forall ((n1 Int) (r1 Int) (n2 Int) (r2 Int))
-                (=> (and (= n1 n2) (EqRec n1 r1 n2 0 r2) (distinct r1 r2)) false)))
-        )", ok, err);
-        CHECK_MSG(ok, err);
-
-        ChcSolver solver(th);
-        solver.params().engine = "cegar";
-        ChcSolveResult r = solver.solve_problem(prob);
-        CHECK(r.status == LBool::SAT);
-        std::string verr;
-        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
-    }
-
-    // 4. Positive-scaling Real loop (`x' = x / 2` from `1.0`, safe against `0.0`)
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun I (Real) Bool)
-            (assert (I 1.0))
-            (assert (forall ((x Real)) (=> (I x) (I (/ x 2.0)))))
-            (assert (not (I 0.0)))
-        )", ok, err);
-        CHECK_MSG(ok, err);
-
-        ChcSolver solver(th);
-        solver.params().engine = "cegar";
-        ChcSolveResult r = solver.solve_problem(prob);
-        CHECK(r.status == LBool::SAT);
-        std::string verr;
-        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
-    }
-
+    // End-to-end 3-variable CEGAR benchmarks live in tests/regress/chc/chc_cegar_*.smt2.
     std::cout << "[PASS] test_e1_three_var_templates_and_loop_scoring\n";
     ++g_passed;
 }
@@ -1166,34 +570,8 @@ void test_e1_whole_tree_joint_template_interp_and_parser() {
         CHECK_MSG(ChcVerifier::verify_solution(prob, sol, verr), verr);
     }
 
-    // 2. Plain tree-interpolation fallback preserved when non-template array interpolants are required
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun AInv ((Array Int Int) Int) Bool)
-            (assert (forall ((a (Array Int Int)) (i Int))
-                (=> (= (select a i) 42) (AInv a i))))
-            (assert (forall ((a (Array Int Int)) (i Int))
-                (=> (AInv a i) (AInv (store a (+ i 1) 7) i))))
-            (assert (forall ((a (Array Int Int)) (i Int))
-                (=> (and (AInv a i) (distinct (select a i) 42)) false)))
-        )", ok, err);
-        CHECK_MSG(ok, err);
-
-        ChcSolver solver(th);
-        solver.params().engine = "cegar";
-        solver.params().template_interp = true;
-        ChcSolveResult r = solver.solve_problem(prob);
-        CHECK(r.status == LBool::SAT);
-        std::string verr;
-        CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), verr);
-    }
-
-    // 3. ChcParser peels vacuous universal tautologies without dropping genuine quantified axioms
+    // 2. ChcParser peels vacuous universal tautologies without dropping genuine quantified axioms
+    //    (Array tree-interpolation fallback benchmark lives in tests/regress/chc/chc_cegar_array_tree_interp_sat.smt2.)
     {
         Theory th;
         th.set_logic(Logics::all_logic());
@@ -1613,52 +991,8 @@ void test_e3_linear_loop_acceleration_and_soundness() {
         CHECK_MSG(ChcVerifier::verify_solution(prob, cr.solution, verr), verr);
     }
 
-    // 5. Adversarial soundness: non-convex disjunctive guard `(x <= 2 \/ x >= 8)` MUST NOT jump gap!
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun P (Int) Bool)
-            (assert (P 0))
-            (assert (forall ((x Int)) (=> (and (P x) (or (<= x 2) (>= x 8))) (P (+ x 1)))))
-            (assert (forall ((x Int)) (=> (and (P x) (= x 9)) false)))
-        )", ok, err);
-        CHECK_MSG(ok, err);
-
-        CegarConfig cfg;
-        cfg.use_loop_acceleration = true;
-        CegarResult cr = ChcCegar::solve(prob, cfg);
-        CHECK(cr.status == LBool::SAT);
-        std::string verr;
-        CHECK_MSG(ChcVerifier::verify_solution(prob, cr.solution, verr), verr);
-    }
-
-    // 6. Adversarial soundness: ResetConst variable in guard (`y` resets to 5, guard requires `y >= 8`)
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun P (Int Int) Bool)
-            (assert (P 0 10))
-            (assert (forall ((x Int) (y Int)) (=> (and (P x y) (< x 50) (>= y 8)) (P (+ x 1) 5))))
-            (assert (forall ((x Int) (y Int)) (=> (and (P x y) (= x 2)) false)))
-        )", ok, err);
-        CHECK_MSG(ok, err);
-
-        CegarConfig cfg;
-        cfg.use_loop_acceleration = true;
-        CegarResult cr = ChcCegar::solve(prob, cfg);
-        CHECK(cr.status == LBool::SAT);
-        std::string verr;
-        CHECK_MSG(ChcVerifier::verify_solution(prob, cr.solution, verr), verr);
-    }
-
+    // Additional non-convex disjunctive & ResetConst adversarial acceleration benchmarks live in
+    // tests/regress/chc/chc_cegar_accel_{nonconvex_or,resetconst}_sat.smt2.
     std::cout << "[PASS] test_e3_linear_loop_acceleration_and_soundness\n";
     ++g_passed;
 }
@@ -1734,463 +1068,8 @@ void test_spacer_s1_prop_solver_and_generalization_and_nonlinear_mbp() {
         CHECK(prop.reach_facts_for(0).size() == 1);
     }
 
-    // 2. High-fan-in relation (>6 defining clauses) exercising split per-clause persistent mode
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun S (Int Int) Bool)
-            (assert (S 0 0))
-            (assert (forall ((x Int) (y Int)) (=> (and (S x y) (= x 0)) (S 1 (+ y 1)))))
-            (assert (forall ((x Int) (y Int)) (=> (and (S x y) (= x 1)) (S 2 (+ y 1)))))
-            (assert (forall ((x Int) (y Int)) (=> (and (S x y) (= x 2)) (S 3 (+ y 1)))))
-            (assert (forall ((x Int) (y Int)) (=> (and (S x y) (= x 3)) (S 4 (+ y 1)))))
-            (assert (forall ((x Int) (y Int)) (=> (and (S x y) (= x 4)) (S 5 (+ y 1)))))
-            (assert (forall ((x Int) (y Int)) (=> (and (S x y) (= x 5)) (S 6 (+ y 1)))))
-            (assert (forall ((x Int) (y Int)) (=> (and (S x y) (= x 6)) (S 7 (+ y 1)))))
-            (assert (forall ((x Int) (y Int)) (=> (and (S x y) (not (= x y))) false)))
-        )", ok, err);
-        CHECK_MSG(ok, err);
-        SpacerConfig sc;
-        SpacerResult sr = ChcSpacer::solve(prob, sc);
-        CHECK(sr.status == LBool::SAT);
-        std::string verr;
-        CHECK_MSG(ChcVerifier::verify_solution(prob, sr.solution, verr), verr);
-    }
-
-    // 3. Constant-drift opposite-sign linear-combination widening + cross-relation CTG propagation
-    //    (two-phase bouncy counter: 2*A + C >= 0 and A >= B across itp1 -> itp2)
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun itp1 (Int Int Int) Bool)
-            (declare-fun itp2 (Int Int Int) Bool)
-            (assert (itp1 0 0 0))
-            (assert (forall ((a Int) (b Int) (c Int))
-                (=> (itp1 a b c) (itp1 (+ a 1) (+ b 1) (- c 2)))))
-            (assert (forall ((a Int) (b Int) (c Int))
-                (=> (itp1 a b c) (itp2 a b c))))
-            (assert (forall ((a Int) (b Int) (c Int))
-                (=> (itp2 a b c) (itp2 (- a 1) (- b 3) (+ c 2)))))
-            (assert (forall ((a Int) (b Int) (c Int))
-                (=> (and (itp2 a b c) (<= a 0) (or (> b 0) (< c 0))) false)))
-        )", ok, err);
-        CHECK_MSG(ok, err);
-        SpacerConfig sc;
-        sc.use_ctg = true;
-        sc.use_drift_widening = true;
-        SpacerResult sr = ChcSpacer::solve(prob, sc);
-        CHECK(sr.status == LBool::SAT);
-        std::string verr;
-        CHECK_MSG(ChcVerifier::verify_solution(prob, sr.solution, verr), verr);
-    }
-
-    // 4. Guarded relational invariant (verifies inductive-literal promotion avoids 200-step unrolling)
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun inv (Int Int Int Int Int) Bool)
-            (assert (forall ((e Int)) (=> (or (= e 0) (= e 1)) (inv 100 0 0 0 e))))
-            (assert (forall ((n Int) (a Int) (b Int) (d Int) (c Int))
-                (=> (and (inv n a b d c) (< d (* 2 n)))
-                    (inv n (ite (= c 0) (+ a 1) a) (ite (= c 0) b (+ b 1)) (+ d 1) (ite (= c 0) 1 0)))))
-            (assert (forall ((n Int) (a Int) (b Int) (d Int) (c Int))
-                (=> (and (inv n a b d c) (>= d (* 2 n)) (not (= (+ a b) d))) false)))
-        )", ok, err);
-        CHECK_MSG(ok, err);
-        SpacerConfig sc;
-        SpacerResult sr = ChcSpacer::solve(prob, sc);
-        CHECK(sr.status == LBool::SAT);
-        CHECK(sr.max_level_reached <= 5);
-        std::string verr;
-        CHECK_MSG(ChcVerifier::verify_solution(prob, sr.solution, verr), verr);
-    }
-
-    // 5. Multi-body nonlinear clause MBP: McCarthy 91 (SAT) directly via ChcSpacer
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun mc (Int Int) Bool)
-            (assert (forall ((x Int)) (=> (> x 100) (mc x (- x 10)))))
-            (assert (forall ((x Int) (t Int) (r Int))
-                (=> (and (<= x 100) (mc (+ x 11) t) (mc t r)) (mc x r))))
-            (assert (forall ((x Int) (r Int))
-                (=> (and (mc x r) (<= x 100) (not (= r 91))) false)))
-        )", ok, err);
-        CHECK_MSG(ok, err);
-        SpacerConfig sc;
-        SpacerResult sr = ChcSpacer::solve(prob, sc);
-        CHECK(sr.status == LBool::SAT);
-        std::string verr;
-        CHECK_MSG(ChcVerifier::verify_solution(prob, sr.solution, verr), verr);
-    }
-
-    // 6. Multi-body nonlinear clause MBP: 3-body SAT and 2-body UNSAT with verified CEX
-    {
-        // 6a. 3-body nonlinear SAT: P(x) /\ Q(y) /\ R(z) => S(x + y + z)
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun P (Int) Bool)
-            (declare-fun Q (Int) Bool)
-            (declare-fun R (Int) Bool)
-            (declare-fun S (Int) Bool)
-            (assert (P 1))
-            (assert (forall ((x Int)) (=> (P x) (P (+ x 2)))))
-            (assert (Q 2))
-            (assert (forall ((y Int)) (=> (Q y) (Q (+ y 2)))))
-            (assert (R 3))
-            (assert (forall ((z Int)) (=> (R z) (R (+ z 2)))))
-            (assert (forall ((x Int) (y Int) (z Int))
-                (=> (and (P x) (Q y) (R z)) (S (+ x y z)))))
-            (assert (forall ((s Int)) (=> (and (S s) (< s 6)) false)))
-        )", ok, err);
-        CHECK_MSG(ok, err);
-        SpacerConfig sc;
-        SpacerResult sr = ChcSpacer::solve(prob, sc);
-        CHECK(sr.status == LBool::SAT);
-        std::string verr;
-        CHECK_MSG(ChcVerifier::verify_solution(prob, sr.solution, verr), verr);
-
-        // 6b. 2-body nonlinear UNSAT (concrete derivation tree with branching)
-        Theory th_u;
-        th_u.set_logic(Logics::all_logic());
-        ChcProblem uprob = parse_horn_script(th_u, R"(
-            (set-logic HORN)
-            (declare-fun T (Int) Bool)
-            (assert (T 1))
-            (assert (forall ((a Int) (b Int))
-                (=> (and (T a) (T b) (< a 10) (< b 10)) (T (+ a b)))))
-            (assert (forall ((x Int)) (=> (and (T x) (= x 4)) false)))
-        )", ok, err);
-        CHECK_MSG(ok, err);
-        SpacerResult sr_u = ChcSpacer::solve(uprob, sc);
-        CHECK(sr_u.status == LBool::UNSAT);
-        CHECK_MSG(ChcVerifier::verify_counterexample(uprob, sr_u.cex, verr), verr);
-    }
-
-    // 7. Nonlinear arithmetic + INF_LEVEL constant-drift widening directly via ChcSpacer
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun Inv (Int Int) Bool)
-            (assert (Inv 5 1))
-            (assert (forall ((x Int) (y Int)) (=> (Inv x y) (Inv x (* x y)))))
-            (assert (forall ((x Int) (y Int)) (=> (and (Inv x y) (<= y 0)) false)))
-        )", ok, err);
-        CHECK_MSG(ok, err);
-        SpacerConfig sc;
-        SpacerResult sr = ChcSpacer::solve(prob, sc);
-        CHECK(sr.status == LBool::SAT);
-        std::string verr;
-        CHECK_MSG(ChcVerifier::verify_solution(prob, sr.solution, verr), verr);
-    }
-
-    // 8. Pure BV CHC under Spacer (verifies ChcPropSolver incremental BvTheory path)
-    {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, R"(
-            (set-logic HORN)
-            (declare-fun B ((_ BitVec 8)) Bool)
-            (assert (B (_ bv0 8)))
-            (assert (forall ((x (_ BitVec 8)))
-                (=> (and (B x) (bvult x (_ bv4 8))) (B (bvadd x (_ bv1 8))))))
-            (assert (forall ((x (_ BitVec 8)))
-                (=> (and (B x) (bvugt x (_ bv4 8))) false)))
-        )", ok, err);
-        CHECK_MSG(ok, err);
-        SpacerConfig sc;
-        SpacerResult sr = ChcSpacer::solve(prob, sc);
-        CHECK(sr.status == LBool::SAT);
-        std::string verr;
-        CHECK_MSG(ChcVerifier::verify_solution(prob, sr.solution, verr), verr);
-    }
-
+    // End-to-end Spacer S1 & E4 BV-Array/BV-ADT benchmarks live in tests/regress/chc/.
     std::cout << "[PASS] test_spacer_s1_prop_solver_and_generalization_and_nonlinear_mbp\n";
-    ++g_passed;
-}
-
-// =========================================================================
-// E4 Tests: BV-Array Relation Params, Multi-Ctor BV-ADTs, ADT/Array Preprocessor
-// =========================================================================
-
-void test_e4_bv_arrays_bv_adts_and_preprocessor() {
-    auto solve_and_verify = [](const std::string& smt2, LBool expected, bool preprocess = true,
-                               bool check_no_ubv_to_int = false, const std::string& label = "") {
-        Theory th;
-        th.set_logic(Logics::all_logic());
-        bool ok = false;
-        std::string err;
-        ChcProblem prob = parse_horn_script(th, smt2, ok, err);
-        CHECK_MSG(ok, label + " parse failed: " + err);
-        ChcSolver solver(th);
-        solver.params().preprocess = preprocess;
-        solver.params().timeout_ms = 5000;
-        ChcSolveResult r = solver.solve_problem(prob);
-        CHECK_MSG(r.status == expected, label + " unexpected status: " +
-                  std::string(lbool_to_string(r.status)) + " (" + r.reason_unknown + ")");
-        std::string verr;
-        if (expected == LBool::SAT) {
-            CHECK_MSG(ChcVerifier::verify_solution(prob, r.solution, verr), label + " sol verify: " + verr);
-            if (check_no_ubv_to_int) {
-                for (const RelSym& rs : prob.rels) {
-                    if (const RelInvariant* inv = r.solution.find(rs.id)) {
-                        if (inv->body) {
-                            std::string s = inv->body->to_string();
-                            CHECK_MSG(s.find("ubv_to_int") == std::string::npos,
-                                      label + " leaked ubv_to_int in invariant: " + s);
-                            CHECK_MSG(s.find("bvdt$") == std::string::npos,
-                                      label + " leaked shadow bvdt$ in invariant: " + s);
-                        }
-                    }
-                }
-            }
-        } else if (expected == LBool::UNSAT) {
-            CHECK_MSG(ChcVerifier::verify_counterexample(prob, r.cex, verr), label + " cex verify: " + verr);
-        }
-    };
-
-    // E4.1a: BV-Array relation params (const idx, sym idx, Bool-valued, Int-indexed, const array)
-    solve_and_verify(R"(
-        (set-logic HORN)
-        (declare-fun A ((Array (_ BitVec 32) (_ BitVec 32)) (_ BitVec 32)) Bool)
-        (assert (forall ((a (Array (_ BitVec 32) (_ BitVec 32))))
-            (=> (= (select a #x00000000) #x00000005) (A a #x00000001))))
-        (assert (forall ((a (Array (_ BitVec 32) (_ BitVec 32))) (i (_ BitVec 32)))
-            (=> (and (A a i) (bvuge i #x00000001) (bvult i #x0000000a))
-                (A (store a i #x0000002a) (bvadd i #x00000001)))))
-        (assert (forall ((a (Array (_ BitVec 32) (_ BitVec 32))) (i (_ BitVec 32)))
-            (=> (and (A a i) (distinct (select a #x00000000) #x00000005)) false)))
-    )", LBool::SAT, true, true, "e4_bv_arr_const_idx_sat");
-
-    solve_and_verify(R"(
-        (set-logic HORN)
-        (declare-fun A ((Array (_ BitVec 32) (_ BitVec 8)) (_ BitVec 32)) Bool)
-        (assert (forall ((a (Array (_ BitVec 32) (_ BitVec 8))) (k (_ BitVec 32)))
-            (=> (= (select a k) #x07) (A a k))))
-        (assert (forall ((a (Array (_ BitVec 32) (_ BitVec 8))) (k (_ BitVec 32)) (j (_ BitVec 32)))
-            (=> (and (A a k) (distinct j k)) (A (store a j #x09) k))))
-        (assert (forall ((a (Array (_ BitVec 32) (_ BitVec 8))) (k (_ BitVec 32)))
-            (=> (and (A a k) (distinct (select a k) #x07)) false)))
-    )", LBool::SAT, true, true, "e4_bv_arr_sym_idx_sat");
-
-    solve_and_verify(R"(
-        (set-logic HORN)
-        (declare-fun B ((Array (_ BitVec 8) Bool) (_ BitVec 8)) Bool)
-        (assert (forall ((a (Array (_ BitVec 8) Bool)) (k (_ BitVec 8)))
-            (=> (select a k) (B a k))))
-        (assert (forall ((a (Array (_ BitVec 8) Bool)) (k (_ BitVec 8)) (j (_ BitVec 8)))
-            (=> (and (B a k) (distinct j k)) (B (store a j false) k))))
-        (assert (forall ((a (Array (_ BitVec 8) Bool)) (k (_ BitVec 8)))
-            (=> (and (B a k) (not (select a k))) false)))
-    )", LBool::SAT, true, true, "e4_bv_arr_bool_val_sat");
-
-    solve_and_verify(R"(
-        (set-logic HORN)
-        (declare-fun C ((Array Int (_ BitVec 16)) Int) Bool)
-        (assert (forall ((a (Array Int (_ BitVec 16))))
-            (=> (bvule (select a 0) #x000a) (C a 1))))
-        (assert (forall ((a (Array Int (_ BitVec 16))) (i Int))
-            (=> (and (C a i) (>= i 1)) (C (store a i #x00ff) (+ i 1)))))
-        (assert (forall ((a (Array Int (_ BitVec 16))) (i Int))
-            (=> (and (C a i) (bvugt (select a 0) #x000a)) false)))
-    )", LBool::SAT, true, true, "e4_bv_arr_int_idx_sat");
-
-    // E4.1b: Nested BV-Array and multi-width BV-Array sort-aliasing disambiguation + const array
-    solve_and_verify(R"(
-        (set-logic HORN)
-        (declare-fun M ((Array (_ BitVec 8) (_ BitVec 8)) (Array (_ BitVec 32) (_ BitVec 32))) Bool)
-        (assert (M ((as const (Array (_ BitVec 8) (_ BitVec 8))) #x05)
-                   ((as const (Array (_ BitVec 32) (_ BitVec 32))) #x00000009)))
-        (assert (forall ((a (Array (_ BitVec 8) (_ BitVec 8))) (b (Array (_ BitVec 32) (_ BitVec 32))))
-            (=> (M a b) (M (store a #x01 #x02) (store b #x00000001 #x00000003)))))
-        (assert (forall ((a (Array (_ BitVec 8) (_ BitVec 8))) (b (Array (_ BitVec 32) (_ BitVec 32))))
-            (=> (and (M a b) (or (distinct (select a #x00) #x05) (distinct (select b #x00000000) #x00000009))) false)))
-    )", LBool::SAT, true, true, "e4_bv_arr_multiwidth_const_sat");
-
-    solve_and_verify(R"(
-        (set-logic HORN)
-        (declare-fun N ((Array (_ BitVec 8) (Array (_ BitVec 8) (_ BitVec 8))) (_ BitVec 8)) Bool)
-        (assert (forall ((m (Array (_ BitVec 8) (Array (_ BitVec 8) (_ BitVec 8)))))
-            (=> (= (select (select m #x00) #x00) #x03) (N m #x01))))
-        (assert (forall ((m (Array (_ BitVec 8) (Array (_ BitVec 8) (_ BitVec 8)))) (i (_ BitVec 8)))
-            (=> (and (N m i) (bvuge i #x01) (bvult i #x05))
-                (N (store m i (store (select m i) #x00 #x09)) (bvadd i #x01)))))
-        (assert (forall ((m (Array (_ BitVec 8) (Array (_ BitVec 8) (_ BitVec 8)))) (i (_ BitVec 8)))
-            (=> (and (N m i) (distinct (select (select m #x00) #x00) #x03)) false)))
-    )", LBool::SAT, true, true, "e4_bv_arr_nested_sat");
-
-    // E4.1c: BV-Array UNSAT counterexample verified via native BvArraySolver
-    solve_and_verify(R"(
-        (set-logic HORN)
-        (declare-fun U ((Array (_ BitVec 8) (_ BitVec 8)) (_ BitVec 8)) Bool)
-        (assert (forall ((a (Array (_ BitVec 8) (_ BitVec 8))))
-            (=> (= (select a #x00) #x01) (U a #x00))))
-        (assert (forall ((a (Array (_ BitVec 8) (_ BitVec 8))) (i (_ BitVec 8)))
-            (=> (and (U a i) (bvult i #x03))
-                (U (store a i (bvadd (select a i) #x01)) (bvadd i #x01)))))
-        (assert (forall ((a (Array (_ BitVec 8) (_ BitVec 8))) (i (_ BitVec 8)))
-            (=> (and (U a i) (= (select a #x00) #x02)) false)))
-    )", LBool::UNSAT, true, false, "e4_bv_arr_unsat_cex");
-
-    // E4.2a: Multi-constructor non-recursive BV-ADT (OptBV)
-    solve_and_verify(R"(
-        (set-logic HORN)
-        (declare-datatypes ((OptBV 0)) (((None) (Some (val (_ BitVec 16))))))
-        (declare-fun P (OptBV) Bool)
-        (assert (P None))
-        (assert (P (Some #x0000)))
-        (assert (forall ((x OptBV))
-            (=> (and (P x) ((_ is Some) x) (bvult (val x) #x0064))
-                (P (Some (bvadd (val x) #x0001))))))
-        (assert (forall ((x OptBV))
-            (=> (and (P x) ((_ is Some) x) (bvugt (val x) #x0064)) false)))
-    )", LBool::SAT, true, true, "e4_bv_adt_option_sat");
-
-    // E4.2b: Recursive multi-ctor BV-ADT (BVList) SAT & UNSAT with preprocess=false AND preprocess=true
-    const std::string bv_list_sat = R"(
-        (set-logic HORN)
-        (declare-datatypes ((BVList 0)) (((Nil) (Cons (hd (_ BitVec 8)) (tl BVList)))))
-        (declare-fun P (BVList) Bool)
-        (assert (P Nil))
-        (assert (forall ((l BVList) (v (_ BitVec 8)))
-            (=> (and (P l) (bvule v #x32)) (P (Cons v l)))))
-        (assert (forall ((l BVList))
-            (=> (and (P l) ((_ is Cons) l) (bvugt (hd l) #x32)) false)))
-    )";
-    solve_and_verify(bv_list_sat, LBool::SAT, false, true, "e4_bv_adt_list_sat_nopp");
-    solve_and_verify(bv_list_sat, LBool::SAT, true, true, "e4_bv_adt_list_sat_pp");
-
-    const std::string bv_list_unsat = R"(
-        (set-logic HORN)
-        (declare-datatypes ((BVList 0)) (((Nil) (Cons (hd (_ BitVec 8)) (tl BVList)))))
-        (declare-fun P (BVList) Bool)
-        (assert (P Nil))
-        (assert (forall ((l BVList))
-            (=> (P l) (P (Cons #x0a l)))))
-        (assert (forall ((l BVList))
-            (=> (and (P l) ((_ is Cons) l) (= (hd l) #x0a)) false)))
-    )";
-    solve_and_verify(bv_list_unsat, LBool::UNSAT, false, false, "e4_bv_adt_list_unsat_nopp");
-    solve_and_verify(bv_list_unsat, LBool::UNSAT, true, false, "e4_bv_adt_list_unsat_pp");
-
-    // E4.2c: Mutually recursive BV-ADTs (BvTree / BvForest) and parametric BV-ADT (Maybe (_ BitVec 8))
-    solve_and_verify(R"(
-        (set-logic HORN)
-        (declare-datatypes ((BvTree 0) (BvForest 0))
-            (((Leaf (lv (_ BitVec 8))) (Node (nv (_ BitVec 8)) (kids BvForest)))
-             ((FNil) (FCons (ft BvTree) (fr BvForest)))))
-        (declare-fun PT (BvTree) Bool)
-        (declare-fun PF (BvForest) Bool)
-        (assert (PF FNil))
-        (assert (forall ((v (_ BitVec 8))) (=> (bvule v #x10) (PT (Leaf v)))))
-        (assert (forall ((t BvTree) (f BvForest)) (=> (and (PT t) (PF f)) (PF (FCons t f)))))
-        (assert (forall ((v (_ BitVec 8)) (f BvForest)) (=> (and (PF f) (bvule v #x10)) (PT (Node v f)))))
-        (assert (forall ((t BvTree)) (=> (and (PT t) ((_ is Leaf) t) (bvugt (lv t) #x10)) false)))
-        (assert (forall ((t BvTree)) (=> (and (PT t) ((_ is Node) t) (bvugt (nv t) #x10)) false)))
-    )", LBool::SAT, false, true, "e4_bv_adt_mutual_rec_sat");
-
-    solve_and_verify(R"(
-        (set-logic HORN)
-        (declare-datatypes ((Maybe 1)) ((par (T) ((Nothing) (Just (fromJust T))))))
-        (declare-fun Q ((Maybe (_ BitVec 8))) Bool)
-        (assert (Q (as Nothing (Maybe (_ BitVec 8)))))
-        (assert (forall ((v (_ BitVec 8))) (=> (bvule v #x05) (Q (Just v)))))
-        (assert (forall ((m (Maybe (_ BitVec 8))))
-            (=> (and (Q m) ((_ is Just) m) (bvult (fromJust m) #x0a))
-                (Q (Just (bvadd (fromJust m) #x01))))))
-        (assert (forall ((m (Maybe (_ BitVec 8))))
-            (=> (and (Q m) ((_ is Just) m) (bvugt (fromJust m) #x0a)) false)))
-    )", LBool::SAT, false, true, "e4_bv_adt_param_sat");
-
-    // E4.2d: Multi-ctor ADT containing BV-Array + BV fields
-    solve_and_verify(R"(
-        (set-logic HORN)
-        (declare-datatypes ((Pkt 0))
-            (((Empty) (Data (buf (Array (_ BitVec 8) (_ BitVec 8))) (len (_ BitVec 8))))))
-        (declare-fun R (Pkt) Bool)
-        (assert (R Empty))
-        (assert (forall ((b (Array (_ BitVec 8) (_ BitVec 8))))
-            (=> (= (select b #x00) #x07) (R (Data b #x01)))))
-        (assert (forall ((p Pkt))
-            (=> (and (R p) ((_ is Data) p) (bvult (len p) #x0a))
-                (R (Data (store (buf p) (len p) #x63) (bvadd (len p) #x01))))))
-        (assert (forall ((p Pkt))
-            (=> (and (R p) ((_ is Data) p) (distinct (select (buf p) #x00) #x07)) false)))
-    )", LBool::SAT, true, true, "e4_bv_adt_arr_combo_sat");
-
-    // E4.3a: Recursive multi-ctor ADT constructor expansion (ctor-expansion1 pattern)
-    solve_and_verify(R"(
-        (set-logic HORN)
-        (declare-datatypes ((List 0)) (((empty_list) (cons_list (head Int) (tail List)))))
-        (declare-fun p (List) Bool)
-        (declare-fun q (List) Bool)
-        (assert (p empty_list))
-        (assert (forall ((x List)) (=> (p x) (q (cons_list 1 x)))))
-        (assert (forall ((x List)) (=> (and (p x) (not (= x empty_list))) false)))
-        (assert (forall ((x List)) (=> (and (q x) (= x empty_list)) false)))
-    )", LBool::SAT, true, false, "e4_ctor_expansion1_pattern");
-
-    // E4.3b: Forward unconstrained-arg slicing + array read-over-write splitting
-    solve_and_verify(R"(
-        (set-logic HORN)
-        (declare-datatypes ((Meta 0)) (((mk_meta (marr (Array Int Int)) (mtag Int)))))
-        (declare-fun Loop (Meta (Array Int Int) Int) Bool)
-        (assert (forall ((m Meta)) (Loop m ((as const (Array Int Int)) 5) 1)))
-        (assert (forall ((m Meta) (a (Array Int Int)) (i Int))
-            (=> (and (Loop m a i) (>= i 1) (< i 20))
-                (Loop m (store a i 99) (+ i 1)))))
-        (assert (forall ((m Meta) (a (Array Int Int)) (i Int))
-            (=> (and (Loop m a i) (= (select (marr m) 0) 123) (distinct (select a 0) 5)) false)))
-    )", LBool::SAT, true, false, "e4_forward_slice_and_row_split");
-
-    // E4.4: Flattened signed-negative BV arithmetic + repeated sign-bit concat lowering
-    solve_and_verify(R"(
-        (set-logic HORN)
-        (declare-fun S ((_ BitVec 8) (_ BitVec 32)) Bool)
-        (assert (forall ((x (_ BitVec 8)))
-            (=> (and (bvuge x #x00) (bvule x #x02)) (S x #x00000064))))
-        (assert (forall ((x (_ BitVec 8)) (y (_ BitVec 32)))
-            (=> (and (S x y) (bvuge y #x0000000a))
-                (S x
-                   (bvadd y (bvmul #xffffffff
-                       (concat ((_ extract 7 7) x) ((_ extract 7 7) x) ((_ extract 7 7) x) ((_ extract 7 7) x)
-                               ((_ extract 7 7) x) ((_ extract 7 7) x) ((_ extract 7 7) x) ((_ extract 7 7) x)
-                               ((_ extract 7 7) x) ((_ extract 7 7) x) ((_ extract 7 7) x) ((_ extract 7 7) x)
-                               ((_ extract 7 7) x) ((_ extract 7 7) x) ((_ extract 7 7) x) ((_ extract 7 7) x)
-                               ((_ extract 7 7) x) ((_ extract 7 7) x) ((_ extract 7 7) x) ((_ extract 7 7) x)
-                               ((_ extract 7 7) x) ((_ extract 7 7) x) ((_ extract 7 7) x) ((_ extract 7 7) x)
-                               x)))))))
-        (assert (forall ((x (_ BitVec 8)) (y (_ BitVec 32)))
-            (=> (and (S x y) (or (bvsgt y #x00000064) (bvslt y #x00000000))) false)))
-    )", LBool::SAT, true, true, "e4_bv_signed_neg_and_flat_concat");
-
-    std::cout << "[PASS] test_e4_bv_arrays_bv_adts_and_preprocessor\n";
     ++g_passed;
 }
 
@@ -2233,10 +1112,7 @@ int run_chc_tests() {
     test_preprocessor_and_back_translation();
     test_symex_bfs_dfs_nonlinear_and_bv();
     test_cegar_template_counting_loop_and_octagon();
-    test_theories_lra_euf_arrays_adt();
-    test_bv_chc_word_level_bitwise_and_nonlinear();
     test_spacer_pdr_and_portfolio_and_incremental();
-    test_end_to_end_smtlib2_horn_routing();
     // E1 tests
     test_e1_karr_affine_preanalysis_and_export();
     test_e1_three_var_templates_and_loop_scoring();
@@ -2247,8 +1123,6 @@ int run_chc_tests() {
     test_e3_linear_loop_acceleration_and_soundness();
     // S1 tests
     test_spacer_s1_prop_solver_and_generalization_and_nonlinear_mbp();
-    // E4 tests
-    test_e4_bv_arrays_bv_adts_and_preprocessor();
     // S2 tests
     test_s2_adaptive_portfolio_and_cross_module_synergies();
     // Quic3 + Quantified Verifier tests

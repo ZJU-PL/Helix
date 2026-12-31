@@ -1,0 +1,4 @@
+sat
+(objectives
+ ((+ (to_real i) r) (+ 3 (* (- 1) epsilon)))
+)

@@ -1,0 +1,10 @@
+; @args: chc.engine=ice chc.preprocess=false
+(set-logic HORN)
+(set-info :status sat)
+(declare-fun R (Real Real) Bool)
+(assert (R 0.0 0.0))
+(assert (forall ((x Real) (y Real))
+  (=> (and (R x y) (<= x 10.0)) (R (+ x 0.5) (+ y 1.0)))))
+(assert (forall ((x Real) (y Real))
+  (=> (and (R x y) (> x y)) false)))
+(check-sat)

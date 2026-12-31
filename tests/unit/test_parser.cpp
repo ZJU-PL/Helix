@@ -201,100 +201,6 @@ static void test_deep_iterative_nesting() {
     ++g_passed;
 }
 
-static void test_qualified_annot_match_and_recovery() {
-    // Parametric datatype (par (T) ...), nested match, quoted keyword-like symbol |let|
-    {
-        std::string smt = R"(
-            (set-logic ALL)
-            (declare-datatype Pair (par (A B) ((mk (fst A) (snd B)))))
-            (declare-fun |let| (Int) Int)
-            (declare-const p (Pair Int Int))
-            (assert (= (match p (((mk a b) (match p (((mk c d) (+ a d))))))) 10))
-            (assert (= (fst p) 4))
-            (assert (= (snd p) 6))
-            (assert (= (|let| 1) 2))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(smt)) == "sat");
-    }
-
-    // Annotations (:named, :pattern, nested annotations inside pattern) and quantifier shadowing
-    {
-        std::string smt = R"(
-            (set-logic UFLIA)
-            (declare-fun f (Int) Int)
-            (assert (! (forall ((x Int))
-                          (! (= (f x) (let ((x (+ x 1))) x))
-                             :pattern ((f x))))
-                       :named ax1))
-            (assert (= (f 5) 5))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(smt)) == "unsat");
-    }
-
-    // Error recovery inside let scope must unwind var_bindings_ cleanly via RAII StackGuard.
-    {
-        std::string smt = R"(
-            (set-option :continue-on-error true)
-            (set-logic QF_LIA)
-            (declare-const x Int)
-            (assert (let ((x 99)) (+ x :bad)))
-            (assert (= x 1))
-            (check-sat)
-        )";
-        std::string r = trim(run_smt2(smt));
-        CHECK(r.find("(error") != std::string::npos);
-        CHECK(r.rfind("sat") == r.size() - 3);
-    }
-
-    // Error recovery across parens inside strings, quoted symbols, comments, and nested errors.
-    {
-        std::string smt = R"(
-            (set-option :continue-on-error true)
-            (set-logic QF_LIA)
-            (declare-const x Int)
-            (assert (bad "paren ) inside str" |paren ) in sym| ; paren ) in comment
-                :bad))
-            (assert (()))
-            (assert (= x 42))
-            (check-sat)
-        )";
-        std::string r = trim(run_smt2(smt));
-        CHECK(r.find("(error") != std::string::npos);
-        CHECK(r.rfind("sat") == r.size() - 3);
-    }
-
-    // Standalone indexed/as identifiers and zero-arg app
-    {
-        std::string smt = R"(
-            (set-logic QF_ABV)
-            (declare-const a (Array (_ BitVec 8) (_ BitVec 8)))
-            (assert (= a ((as const (Array (_ BitVec 8) (_ BitVec 8))) (_ bv5 8))))
-            (assert (= (select a #x01) #x05))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(smt)) == "sat");
-    }
-
-    // Mutual datatypes via declare-datatypes
-    {
-        std::string smt = R"(
-            (set-logic ALL)
-            (declare-datatypes ((Even 0) (Odd 0))
-                (((zero) (esucc (epred Odd)))
-                 ((osucc (opred Even)))))
-            (declare-const e Even)
-            (assert (= e (esucc (osucc zero))))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(smt)) == "sat");
-    }
-
-    std::cout << "[PASS] test_qualified_annot_match_and_recovery\n";
-    ++g_passed;
-}
-
 static void test_print_success_default_and_opt_in() {
     auto run_default = [](const std::string& smt) {
         SilentLogger log;
@@ -316,34 +222,7 @@ static void test_print_success_default_and_opt_in() {
 }
 
 static void test_chc_define_fun_rec() {
-    // 1. Int sum: safe (sum(n) >= 0) & unsafe (sum(n) = 6) + user relation get-model hides internal @rec_
-    {
-        std::string sum_with_rel = R"(
-            (set-logic HORN)
-            (define-fun-rec sum ((n Int)) Int
-              (ite (<= n 0) 0 (+ n (sum (- n 1)))))
-            (declare-fun P (Int) Bool)
-            (assert (forall ((n Int)) (=> (= n (sum 3)) (P n))))
-            (assert (forall ((x Int)) (=> (P x) (P (+ x 1)))))
-            (assert (forall ((x Int)) (=> (and (P x) (< x 0)) false)))
-            (check-sat)
-            (get-model)
-        )";
-        std::string out = trim(run_smt2(sum_with_rel));
-        CHECK(out.rfind("sat\n", 0) == 0);
-        CHECK(out.find("define-fun P") != std::string::npos);
-        CHECK(out.find("@rec_") == std::string::npos);
-    }
-
-    // 2. Int fact: safe (fact(n) >= 1) & unsafe (fact(4) = 24)
-
-    // 3. Nested recursive calls (McCarthy 91), nested ite inside expression, let, and define-fun expansion
-
-    // 4. Mutual define-funs-rec Bool is_even / is_odd: safe & unsafe queries, plus or/and form
-
-    // 5. ADT len over List: safe & unsafe queries, plus BitVec and Real define-fun-rec
-
-    // 6. Base-case-less SCC soundness guard (direct ChcParser check + HORN check-sat never returns sat)
+    // Base-case-less SCC soundness guard (direct ChcParser check + HORN check-sat never returns sat)
     {
         auto check_rejected = [](const std::string& script) {
             SilentLogger log;
@@ -383,179 +262,12 @@ static void test_chc_define_fun_rec() {
         )");
     }
 
-    // 7. Non-HORN SMT regression: define-fun-rec / define-funs-rec still assert standard axioms
-
     std::cout << "[PASS] test_chc_define_fun_rec\n";
     ++g_passed;
 }
 
 static void test_native_fixedpoint_syntax() {
-    // 1. Bare 0-ary rel query: safe (unsat) + get-model prints verified invariant
-    {
-        std::string smt = R"(
-            (declare-rel Inv (Int) :print-certificate true)
-            (declare-rel Bad ())
-            (declare-var x Int)
-            (rule (Inv 0) init)
-            (rule (=> (and (Inv x) (< x 100)) (Inv (+ x 1))) step)
-            (rule (=> (and (Inv x) (< x 0)) Bad) err)
-            (query Bad :print-answer true)
-            (get-model)
-        )";
-        std::string out = trim(run_smt2(smt));
-        CHECK(out.rfind("unsat\n", 0) == 0);
-        CHECK(out.find("define-fun Inv") != std::string::npos);
-        CHECK(out.find("define-fun Bad") != std::string::npos);
-    }
-
-    // 2. Bare 0-ary rel query: unsafe (sat) and get-model rejects cleanly
-    {
-        std::string smt = R"(
-            (set-option :continue-on-error true)
-            (declare-rel Inv (Int))
-            (declare-rel Bad ())
-            (declare-var x Int)
-            (rule (Inv 0))
-            (rule (=> (Inv x) (Inv (+ x 1))))
-            (rule (=> (and (Inv x) (= x 4)) Bad))
-            (query Bad)
-            (get-model)
-        )";
-        std::string out = trim(run_smt2(smt));
-        CHECK(out.rfind("sat\n", 0) == 0);
-        CHECK(out.find("(error \"No model available\")") != std::string::npos);
-    }
-
-    // 3. Bare k-ary rel query (reachable sat & unreachable unsat)
-    {
-        std::string sat_k = R"(
-            (declare-rel P (Int Int))
-            (declare-var a Int)
-            (declare-var b Int)
-            (rule (P 1 2))
-            (query P)
-        )";
-        CHECK(trim(run_smt2(sat_k)) == "sat");
-
-        std::string unsat_k = R"(
-            (declare-rel P (Int Int))
-            (declare-var a Int)
-            (declare-var b Int)
-            (rule (=> (P a b) (P (+ a 1) (+ b 1))))
-            (query P)
-        )";
-        CHECK(trim(run_smt2(unsat_k)) == "unsat");
-    }
-
-    // 4. Formula query wrapping free fp_vars + unused declare-var + let/forall shadowing
-    {
-        std::string smt = R"(
-            (declare-rel P (Int))
-            (declare-var x Int)
-            (declare-var unused Int)
-            (rule (let ((x 0)) (P x)))
-            (rule (=> (and (P x) (< x 10)) (P (+ x 1))))
-            (query (and (P x) (< x 0)))
-            (get-model)
-            (query (and (P x) (= x 5)))
-        )";
-        std::string out = trim(run_smt2(smt));
-        CHECK(out.rfind("unsat\n", 0) == 0);
-        CHECK(out.find("define-fun P") != std::string::npos);
-        CHECK(out.rfind("\nsat") == out.size() - 4);
-    }
-
-    // 5. declare-var does not pollute declare-const
-    {
-        std::string smt = R"(
-            (declare-var fp_only Int)
-            (assert (= fp_only 5))
-        )";
-        std::string out = trim(run_smt2(smt));
-        CHECK(out.find("(error") != std::string::npos);
-    }
-
-    // 6. push/pop scoping of declare-rel, declare-var, and rule
-    {
-        std::string smt = R"(
-            (declare-rel P (Int))
-            (declare-var x Int)
-            (rule (P 0))
-            (rule (=> (P x) (P (+ x 1))))
-            (query (and (P x) (< x 0)))
-            (push 1)
-            (declare-var y Int)
-            (rule (P (- 3)))
-            (query (and (P y) (< y 0)))
-            (pop 1)
-            (query (and (P x) (< x 0)))
-        )";
-        CHECK(trim(run_smt2(smt)) == "unsat\nsat\nunsat");
-
-        std::string pop_rollback = R"(
-            (set-option :continue-on-error true)
-            (declare-rel P (Int))
-            (push 1)
-            (declare-rel Q (Int))
-            (declare-var y Int)
-            (rule (Q 0))
-            (query Q)
-            (pop 1)
-            (query Q)
-            (rule (P y))
-        )";
-        std::string out = trim(run_smt2(pop_rollback));
-        CHECK(out.rfind("sat\n", 0) == 0);
-        CHECK(out.find("Unknown function symbol: Q") != std::string::npos);
-        CHECK(out.find("Unknown function symbol: y") != std::string::npos);
-    }
-
-    // 7. Combined define-fun-rec + Fixedpoint query + get-model omits @rec_
-    {
-        std::string smt = R"(
-            (define-fun-rec sum ((n Int)) Int (ite (<= n 0) 0 (+ n (sum (- n 1)))))
-            (declare-rel Bad ())
-            (declare-var n Int)
-            (rule (=> (< (sum n) 0) Bad))
-            (query Bad)
-            (get-model)
-            (query (= (sum 3) 6))
-        )";
-        std::string out = trim(run_smt2(smt));
-        CHECK(out.rfind("unsat\n", 0) == 0);
-        CHECK(out.find("define-fun Bad") != std::string::npos);
-        CHECK(out.find("@rec_") == std::string::npos);
-        CHECK(out.rfind("\nsat") == out.size() - 4);
-    }
-
-    // 8. Relation-free existential formula queries (both satisfiable/reachable and unsatisfiable)
-    {
-        std::string rel_free_sat = R"(
-            (declare-rel P (Int))
-            (declare-var x Int)
-            (rule (P 0))
-            (query (= x 0))
-        )";
-        CHECK(trim(run_smt2(rel_free_sat)) == "sat");
-
-        std::string rel_free_unsat = R"(
-            (declare-rel P (Int))
-            (declare-var x Int)
-            (rule (P 0))
-            (query (and (= x 0) (= x 1)))
-        )";
-        CHECK(trim(run_smt2(rel_free_unsat)) == "unsat");
-
-        std::string rel_free_nested_ex = R"(
-            (declare-rel P (Int))
-            (declare-var x Int)
-            (rule (P 0))
-            (query (exists ((y Int)) (and (= x 2) (= y (+ x 1)))))
-        )";
-        CHECK(trim(run_smt2(rel_free_nested_ex)) == "sat");
-    }
-
-    // 9. SMTLIB2Parser::had_error() tracks errors even under :continue-on-error true
+    // SMTLIB2Parser::had_error() tracks errors even under :continue-on-error true
     {
         SilentLogger log;
         helix::OptionMap opts(log, false);
@@ -572,80 +284,7 @@ static void test_native_fixedpoint_syntax() {
         CHECK(parser.had_error());
     }
 
-    // 10. HORN polarity (sat=safe, unsat=unsafe) remains unchanged
-    {
-        std::string horn_safe = R"(
-            (set-logic HORN)
-            (declare-fun P (Int) Bool)
-            (assert (P 0))
-            (assert (forall ((x Int)) (=> (P x) (P (+ x 1)))))
-            (assert (forall ((x Int)) (=> (and (P x) (< x 0)) false)))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(horn_safe)) == "sat");
-
-        std::string horn_unsafe = R"(
-            (set-logic HORN)
-            (declare-fun P (Int) Bool)
-            (assert (P 0))
-            (assert (forall ((x Int)) (=> (P x) (P (+ x 1)))))
-            (assert (forall ((x Int)) (=> (and (P x) (= x 2)) false)))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(horn_unsafe)) == "unsat");
-    }
-
     std::cout << "[PASS] test_native_fixedpoint_syntax\n";
-    ++g_passed;
-}
-
-static void test_legacy_declare_datatypes() {
-    // 1. Legacy 2.0 monomorphic List with unparenthesized nullary ctor in Fixedpoint & HORN
-    {
-        std::string fp_list = R"(
-            (declare-datatypes () ((MyList nil (cons (hd Int) (tl MyList)))))
-            (declare-rel R (MyList Int))
-            (declare-rel Bad ())
-            (declare-var xs MyList)
-            (declare-var n Int)
-            (rule (R nil 0))
-            (rule (=> (R xs n) (R (cons 1 xs) (+ n 1))))
-            (rule (=> (and (R xs n) (< n 0)) Bad))
-            (query Bad)
-        )";
-        CHECK(trim(run_smt2(fp_list)) == "unsat");
-
-        std::string horn_len = R"(
-            (set-logic HORN)
-            (declare-datatypes () ((List nil (cons (hd Int) (tl List)))))
-            (define-fun-rec len ((xs List)) Int
-              (match xs ((nil 0) ((cons h t) (+ 1 (len t))))))
-            (assert (forall ((xs List)) (=> (< (len xs) 0) false)))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(horn_len)) == "sat");
-    }
-
-    // 2. Legacy 2.0 mutual datatypes + parametric datatypes alongside 2.6 syntax
-    {
-        std::string smt = R"(
-            (set-logic ALL)
-            (declare-datatypes () ((Even zero (esucc (epred Odd))) (Odd (osucc (opred Even)))))
-            (declare-datatypes (T) ((MyBox (mk_box (unbox T)))))
-            (declare-datatypes ((Opt 0)) (((none) (some (val Int)))))
-            (declare-const e Even)
-            (declare-const b (MyBox Int))
-            (declare-const o Opt)
-            (assert (= e (esucc (osucc zero))))
-            (assert (= (unbox b) 42))
-            (assert (= o (some 7)))
-            (assert (= (val o) 7))
-            (check-sat)
-        )";
-        CHECK(trim(run_smt2(smt)) == "sat");
-    }
-
-    std::cout << "[PASS] test_legacy_declare_datatypes\n";
     ++g_passed;
 }
 
@@ -659,97 +298,7 @@ static void test_model_diagnostics() {
         return n;
     };
 
-    // 1. block-model (:literals, :values) and block-model-values full LIA enumeration
-    {
-        std::string smt = R"(
-            (set-option :produce-models true)
-            (set-option :model-check-mode true)
-            (set-logic QF_LIA)
-            (declare-const x Int)
-            (assert (or (= x 4) (= x 5) (= x 6) (= x 7)))
-            (check-sat)
-            (block-model :literals)
-            (check-sat)
-            (block-model :values)
-            (check-sat)
-            (block-model-values ((+ x 1)))
-            (check-sat)
-            (block-model :values)
-            (check-sat)
-        )";
-        std::string out = trim(run_smt2(smt));
-        CHECK(out == "sat\nsat\nsat\nsat\nunsat");
-    }
-
-    // 2. block-model :literals on compound Bool connectives (ite, xor, =>, distinct)
-    //    plus push/pop scoping and model invalidation after block-model
-    {
-        std::string smt = R"(
-            (set-option :produce-models true)
-            (set-logic QF_LIA)
-            (declare-const a Bool)
-            (declare-const b Bool)
-            (declare-const x Int)
-            (assert (ite a (= x 1) (= x 2)))
-            (assert (=> b (= x 1)))
-            (assert (xor a b))
-            (push 1)
-            (check-sat)
-            (block-model :literals)
-            (check-sat)
-            (pop 1)
-            (check-sat)
-        )";
-        // Only (a=true, b=false, x=1) satisfies all 3: (a=false, b=true) demands both x=2 and x=1.
-        // Inside push: blocking its literals yields unsat; after pop: blocker is removed -> sat!
-        std::string out = trim(run_smt2(smt));
-        CHECK(out == "sat\nunsat\nsat");
-    }
-
-    // 3. block-model invalidates current model (subsequent get-value / get-model must error)
-    {
-        std::string smt = R"(
-            (set-option :produce-models true)
-            (set-option :continue-on-error true)
-            (set-logic QF_LIA)
-            (declare-const x Int)
-            (assert (= x 0))
-            (check-sat)
-            (block-model :values)
-            (get-value (x))
-        )";
-        std::string out = run_smt2(smt);
-        CHECK(out.find("sat\n") != std::string::npos);
-        CHECK(out.find("error") != std::string::npos);
-    }
-
-    // 4. block-model :values on QF_UF uninterpreted sort (non-closed @k domain elements)
-    //    3 elements have exactly Bell(3) = 5 equivalence-class partitions!
-    {
-        std::string smt = R"(
-            (set-option :produce-models true)
-            (set-option :model-check-mode true)
-            (set-logic QF_UF)
-            (declare-sort U 0)
-            (declare-const a U)
-            (declare-const b U)
-            (declare-const c U)
-            (assert (or (= a b) (not (= a b))))
-            (assert (or (= b c) (not (= b c))))
-            (check-sat) (block-model :values)
-            (check-sat) (block-model :values)
-            (check-sat) (block-model :values)
-            (check-sat) (block-model :values)
-            (check-sat) (block-model :values)
-            (check-sat)
-        )";
-        std::string out = trim(run_smt2(smt));
-        CHECK(out == "sat\nsat\nsat\nsat\nsat\nunsat");
-    }
-
-    // 5. block-model-values on QF_BV and QF_S
-
-    // 6. :model-cores simple (disjunctive relevance + constant UF + singular/absorbing args)
+    // 1. :model-cores simple (disjunctive relevance + constant UF + singular/absorbing args)
     {
         std::string smt = R"(
             (set-option :produce-models true)
@@ -774,7 +323,7 @@ static void test_model_diagnostics() {
         CHECK(out.find("define-fun x ") == std::string::npos);
     }
 
-    // 7. :model-cores non-implied on linear & BV chains + explicit (get-model-core)
+    // 2. :model-cores non-implied on linear & BV chains + explicit (get-model-core)
     {
         std::string smt_lia = R"(
             (set-option :produce-models true)
@@ -811,67 +360,6 @@ static void test_model_diagnostics() {
         std::string out_bv = run_smt2(smt_bv);
         CHECK(out_bv.find("sat\n") == 0);
         CHECK(count_substr(out_bv, "(define-fun ") == 1);
-    }
-
-    // 8. get-timeout-core: empty -> sat, satisfiable -> sat + follow-up get-model,
-    //    unsat -> minimal core (:named and :print-cores-full), assuming mode, and real timeout!
-    {
-        // 8a. Empty assertions -> sat
-        CHECK(trim(run_smt2("(set-logic ALL)\n(get-timeout-core)\n")) == "sat");
-
-        // 8b. Satisfiable + immediate get-model & get-value
-        std::string tc_sat = R"(
-            (set-option :produce-models true)
-            (set-logic QF_LIA)
-            (declare-const x Int)
-            (assert (> x 10))
-            (get-timeout-core)
-            (get-model)
-            (get-value ((> x 10)))
-        )";
-        std::string out_sat = run_smt2(tc_sat);
-        CHECK(out_sat.find("sat\n") == 0);
-        CHECK(out_sat.find("define-fun x") != std::string::npos);
-        CHECK(out_sat.find("true)") != std::string::npos);
-
-        // 8c. Unsat with irrelevant assertions -> isolates minimal :named core
-        std::string tc_unsat = R"(
-            (set-logic QF_LIA)
-            (declare-const x Int)
-            (declare-const y Int)
-            (assert (! (> x 0) :named a1))
-            (assert (! (< y 0) :named a2))
-            (assert (! false :named a3))
-            (get-timeout-core)
-        )";
-        CHECK(trim(run_smt2(tc_unsat)) == "unsat\n(\na3\n)");
-
-        // 8d. get-timeout-core-assuming with :print-cores-full true
-        std::string tc_assump = R"(
-            (set-option :print-cores-full true)
-            (set-logic QF_UF)
-            (declare-const A Bool)
-            (declare-const B Bool)
-            (assert A)
-            (get-timeout-core-assuming (B (not A)))
-        )";
-        CHECK(trim(run_smt2(tc_assump)) == "unsat\n(\n(not A)\n)");
-
-        // 8e. Genuine hard NIA timeout isolated from irrelevant easy assertions
-        std::string tc_to = R"(
-            (set-option :timeout-core-timeout 120)
-            (set-logic QF_NIA)
-            (declare-const a Int)
-            (declare-const b Int)
-            (declare-const p Int)
-            (declare-const q Int)
-            (assert (! (> a 0) :named easy1))
-            (assert (! (< b 10) :named easy2))
-            (assert (! (and (> p 1) (> q 1) (= (* p q) 1000000007)) :named hard_prime))
-            (get-timeout-core)
-        )";
-        std::string out_to = trim(run_smt2(tc_to));
-        CHECK(out_to == "unknown\n(\nhard_prime\n)");
     }
 
     std::cout << "[PASS] test_model_diagnostics\n";
@@ -1591,16 +1079,6 @@ static void test_sygus_abduct_find_synth_parser() {
         CHECK(g_str.nt(0).rules[0].payload->as_var()->name() == "my var");
         CHECK(g_str.nt(0).rules[1].kind == GrammarRule::Kind::CONSTANT);
         CHECK(g_str.nt(0).rules[1].payload->as_const()->raw_string() == "a\"b");
-
-        // Coexistence: declare-var + CHC rule/query still works cleanly on HelixSolver
-        std::string fp_coexist = R"(
-            (declare-rel Inv (Int))
-            (declare-var x Int)
-            (rule (Inv 0))
-            (rule (=> (Inv x) (Inv (+ x 1))))
-            (query (and (Inv x) (< x 0)))
-        )";
-        CHECK(trim(run_smt2(fp_coexist)) == "unsat");
     }
 
     std::cout << "[PASS] test_sygus_abduct_find_synth_parser\n";
@@ -1611,11 +1089,9 @@ int run_parser_tests() {
     test_stream_chunk_boundaries();
     test_interactive_stream_mode();
     test_deep_iterative_nesting();
-    test_qualified_annot_match_and_recovery();
     test_print_success_default_and_opt_in();
     test_chc_define_fun_rec();
     test_native_fixedpoint_syntax();
-    test_legacy_declare_datatypes();
     test_model_diagnostics();
     test_sygus_abduct_find_synth_parser();
     std::cout << "All " << g_passed << " parser tests passed!\n";

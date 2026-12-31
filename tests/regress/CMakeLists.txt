@@ -8,6 +8,11 @@ file(GLOB_RECURSE _helix_regress_files
     "*.smt2"
     "*.sy"
     "*.sl"
+    "*.p"
+    "*.tptp"
+    "*.wcnf"
+    "*.opb"
+    "*.lp"
 )
 list(SORT _helix_regress_files)
 
@@ -19,7 +24,7 @@ if(HELIX_ENABLE_ASAN)
 endif()
 
 foreach(_rel IN LISTS _helix_regress_files)
-    string(REGEX REPLACE "\\.(smt2|sy|sl)$" "" _stem "${_rel}")
+    string(REGEX REPLACE "\\.(smt2|sy|sl|p|tptp|wcnf|opb|lp)$" "" _stem "${_rel}")
     string(REPLACE "/" "." _dotted "${_stem}")
     set(_test_name "helix.regress.${_dotted}")
 
@@ -40,6 +45,8 @@ foreach(_rel IN LISTS _helix_regress_files)
         list(APPEND _test_extra_opts "--check-abducts")
     elseif(_dir STREQUAL "sygus_inst" OR _dir MATCHES "^sygus_inst/")
         list(APPEND _test_extra_opts "--sygus-inst=on")
+    elseif(_dir STREQUAL "opt" OR _dir MATCHES "^opt/")
+        list(APPEND _test_extra_opts "-o" "opt.validate=true")
     endif()
 
     add_test(

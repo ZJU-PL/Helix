@@ -1,0 +1,6 @@
+(set-option :continue-on-error true)
+(set-logic QF_LIA)
+(declare-const x Int)
+(assert (let ((x 99)) (+ x :bad)))
+(assert (= x 1))
+(check-sat)

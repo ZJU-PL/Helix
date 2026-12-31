@@ -8,14 +8,11 @@
 
 #include <algorithm>
 #include <iostream>
-#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
 
 using namespace helix;
-using helix_test::run_smt2;
-using helix_test::trim;
 
 #ifdef HELIX_HAS_LIBPOLY
 using namespace helix::mcsat;
@@ -241,163 +238,8 @@ static void test_mcsat_standalone_modes() {
     ++g_passed;
 }
 
-static void test_smt2_qf_nra_algebraic() {
-    const std::string smt = R"(
-        (set-logic QF_NRA)
-        (set-option :produce-models true)
-        (declare-const x Real)
-        (declare-const y Real)
-        (assert (= (* x x) 2.0))
-        (assert (> x 0.0))
-        (assert (= (* y y y) 2.0))
-        (check-sat)
-        (get-value (x y))
-    )";
-    std::string out = run_smt2(smt, {{":model-check-mode", "true"}});
-    CHECK(out.find("sat\n") == 0);
-    CHECK(out.find("(root-obj (+ (* x x) (- 2.0)) 2)") != std::string::npos);
-    CHECK(out.find("(root-obj (+ (* (* x x) x) (- 2.0)) 1)") != std::string::npos);
-
-    // Degree-4 algebraic root: x^4 - 2*x^2 = 1 /\ x > 0
-    const std::string deg4 = R"(
-        (set-logic QF_NRA)
-        (set-option :produce-models true)
-        (declare-const x Real)
-        (assert (= (- (* x x x x) (* 2.0 x x)) 1.0))
-        (assert (> x 0.0))
-        (check-sat)
-        (get-model)
-    )";
-    std::string out4 = run_smt2(deg4, {{":model-check-mode", "true"}});
-    CHECK(out4.find("sat\n") == 0);
-    CHECK(out4.find("(root-obj (+ (+ (* (* (* x x) x) x) (* (- 2.0) (* x x))) (- 1.0)) 2)") != std::string::npos);
-
-    std::cout << "[PASS] test_smt2_qf_nra_algebraic\n";
-    ++g_passed;
-}
-
-static void test_smt2_ite_and_deep_let() {
-    // Nested arith ITE inside nonlinear polynomial + preprocessor interaction
-
-    // define-fun + distinct + chainable inequalities + xor + =>
-
-    // Deeply nested let chain (3000 levels) - regression test against stack overflow
-    {
-        std::ostringstream ss;
-        ss << "(set-logic QF_NRA)\n(declare-const x Real)\n(assert ";
-        ss << "(let ((e0 (* x x)))\n";
-        for (int i = 1; i <= 3000; ++i) {
-            ss << "(let ((e" << i << " (or (= e0 2.0) (> x 0.0))))\n";
-        }
-        ss << "e3000";
-        for (int i = 0; i <= 3000; ++i) ss << ")";
-        ss << ")\n(check-sat)\n";
-        CHECK(trim(run_smt2(ss.str(), {{":model-check-mode", "true"}})) == "sat");
-    }
-
-    std::cout << "[PASS] test_smt2_ite_and_deep_let\n";
-    ++g_passed;
-}
-
-static void test_smt2_incremental_and_assumptions() {
-    // check-sat-assuming + get-unsat-assumptions
-    const std::string assumps = R"(
-        (set-logic QF_NRA)
-        (set-option :produce-unsat-assumptions true)
-        (declare-const x Real) (declare-const y Real)
-        (declare-const a Bool) (declare-const b Bool) (declare-const c Bool)
-        (assert (= (+ (* x x) (* y y)) 1.0))
-        (assert (=> a (> x 2.0)))
-        (assert (=> b (> y 0.0)))
-        (assert (=> c (< x 5.0)))
-        (check-sat-assuming (a b c))
-        (get-unsat-assumptions)
-        (check-sat-assuming (b c))
-    )";
-    std::string out = run_smt2(assumps, {{":model-check-mode", "true"}});
-    CHECK(out.find("unsat\n") == 0);
-    CHECK(out.find("(a)") != std::string::npos);
-    CHECK(out.rfind("sat") != std::string::npos);
-
-    // reset-assertions
-
-    std::cout << "[PASS] test_smt2_incremental_and_assumptions\n";
-    ++g_passed;
-}
-
-static void test_smt2_options_and_edge_cases() {
-    // :mcsat=on forces MCSAT on QF_LRA / QF_LIA
-
-    // :mcsat=off falls back to CDCL(T) nonlinear solver
-
-    // :mcsat-na-mgcd and :mcsat-na-nlsat options
-
-    // Edge cases: empty assertions, true, false, unconstrained variables in get-model, ALL logic
-    CHECK(trim(run_smt2("(set-logic QF_NRA)(check-sat)")) == "sat");
-    CHECK(trim(run_smt2("(set-logic QF_NRA)(assert true)(check-sat)")) == "sat");
-    CHECK(trim(run_smt2("(set-logic QF_NRA)(assert false)(check-sat)")) == "unsat");
-
-    std::string unconst = run_smt2(R"(
-        (set-logic QF_NRA)
-        (set-option :produce-models true)
-        (declare-const x Real)
-        (declare-const b Bool)
-        (check-sat)
-        (get-model)
-    )", {{":model-check-mode", "true"}});
-    CHECK(unconst.find("sat\n") == 0);
-    CHECK(unconst.find("define-fun x") != std::string::npos);
-    CHECK(unconst.find("define-fun b") != std::string::npos);
-
-    // ALL logic with nonlinear arithmetic routes to MCSAT in auto mode
-
-    std::cout << "[PASS] test_smt2_options_and_edge_cases\n";
-    ++g_passed;
-}
-
 static void test_mcsat_review_regressions() {
-    // 1. Preprocessor cyclic BOOL_EQ referencing ARITH_ITE (must be UNSAT, no stack overflow)
-
-    // Two-step mutual cycle through nested ARITH_ITE
-
-    // 2. Preprocessor model reconstruction for eliminated BOOL_VAR referencing ARITH_ITE
-    {
-        std::string out = run_smt2(R"(
-            (set-logic QF_NIA)
-            (set-option :produce-models true)
-            (declare-const b Bool)
-            (declare-const c Bool)
-            (assert (= b (= 0 (ite c 1 2))))
-            (check-sat)
-            (get-value (b))
-        )", {{":model-check-mode", "true"}});
-        CHECK(out.find("sat\n") == 0);
-        CHECK(out.find("(b false)") != std::string::npos);
-    }
-
-    // 3. ALL logic get-model with unused non-arith/bool declared constants
-    {
-        std::string out = run_smt2(R"(
-            (set-logic ALL)
-            (set-option :produce-models true)
-            (declare-const x Real)
-            (declare-const bv (_ BitVec 4))
-            (declare-sort U 0)
-            (declare-const u U)
-            (assert (= (* x x) 2.0))
-            (assert (> x 0.0))
-            (check-sat)
-            (get-model)
-        )", {{":model-check-mode", "true"}});
-        CHECK(out.find("sat\n") == 0);
-        CHECK(out.find("(root-obj (+ (* x x) (- 2.0)) 2)") != std::string::npos);
-        CHECK(out.find("define-fun bv") != std::string::npos);
-        CHECK(out.find("define-fun u") != std::string::npos);
-    }
-
-    // 4. Unsynced push followed by pop preserves synced lower scopes
-
-    // 5. check_all_sat on QF_NRA with irrational roots
+    // 1. check_all_sat on QF_NRA with irrational roots
     {
         DefaultLogger log;
         log.set_loglevel(LogProxy::LOGLEVEL_ERROR);
@@ -422,7 +264,7 @@ static void test_mcsat_review_regressions() {
         CHECK(models.size() == 4);
     }
 
-    // 6. Iterative McsatTermTable::substitute on deep Boolean chain (no stack overflow)
+    // 2. Iterative McsatTermTable::substitute on deep Boolean chain (no stack overflow)
     {
         McsatTermTable tt;
         TermId v0 = tt.mk_bool_var("v0");
@@ -1034,198 +876,12 @@ static void test_bool_explain_evaluation_and_conflict() {
         for (int v : ok) CHECK(v == 1);
     }
 
-    // Regression: NaPlugin::learn() Pass 0 must not invoke LibPoly's
-    // lp_polynomial_constraint_get_feasible_set on an already-assigned univariate
-    // variable (LibPoly clears lp_assignment_[top] when isolating >= 2 roots).
-
-    // Improvements regression tests:
-    // 1. Algebraic model-check polynomial evaluation (must not blow up in lp_value_add)
-
-    // 2. Direct constant-divisor div elimination (including negative dividend & negative divisor)
-
-    // 3. Symbolic variable-divisor mod reduction (sound for both b != 0 and b == 0)
-    {
-        // When x2 = 0, (mod (+ (* x2 x1) 1) x2) = (mod 1 0), which is uninterpreted and CAN != 1!
-    }
-
-    // 4. Nested constant-modulus congruence collapse & small-modulus constant-residue detection
-
-    // 5. Nonzero factor cancellation + sparse linear-in-v nonlinear-RHS elimination
-
     std::cout << "[PASS] test_bool_explain_evaluation_and_conflict\n";
     ++g_passed;
 }
 
-static void test_mcsat_eq_uf_basic() {
-    // 1. Pure QF_UF (:mcsat=on): congruence chain, diamond, multi-arg, predicates, negated Bool args
-
-    // Negated Bool argument inside UF
-
-    // SAT QF_UF with get-model, get-value, TERM_ITE, distinct, and --check-models
-    {
-        std::string out = run_smt2(R"(
-            (set-logic QF_UF)
-            (set-option :produce-models true)
-            (declare-sort U 0)
-            (declare-fun f (U) U)
-            (declare-fun P (U) Bool)
-            (declare-const a U) (declare-const b U) (declare-const c U)
-            (declare-const flag Bool)
-            (assert (distinct a b c))
-            (assert (= (f a) b))
-            (assert (= (f b) c))
-            (assert (= (ite flag a b) (f a)))
-            (assert (P (f a)))
-            (assert (not (P a)))
-            (check-sat)
-            (get-model)
-        )", {{":mcsat", "on"}, {":model-check-mode", "true"}});
-        CHECK(out.find("sat\n") == 0);
-        CHECK(out.find("define-fun f") != std::string::npos);
-        CHECK(out.find("define-fun P") != std::string::npos);
-    }
-
-    std::cout << "[PASS] test_mcsat_eq_uf_basic\n";
-    ++g_passed;
-}
-
-static void test_mcsat_uf_nl_arith() {
-    // 1. QF_UFNRA: algebraic root equality forces UF congruence!
-
-    // 2. QF_UFNRA SAT with algebraic real args and algebraic real UF return + --check-models
-    {
-        std::string out = run_smt2(R"(
-            (set-logic QF_UFNRA)
-            (set-option :produce-models true)
-            (declare-fun f (Real) Real)
-            (declare-const x Real)
-            (assert (= (* x x) 2.0)) (assert (> x 0.0))
-            (assert (= (* (f x) (f x)) 3.0)) (assert (> (f x) 0.0))
-            (check-sat)
-            (get-model)
-        )", {{":model-check-mode", "true"}});
-        CHECK(out.find("sat\n") == 0);
-        CHECK(out.find("define-fun f") != std::string::npos);
-    }
-
-    // 3. Compound polynomial argument purification in UF
-
-    // 4. QF_UFNIA UNSAT & SAT with nonlinear arithmetic + UF
-
-    // 5. QF_UFNIRA mixed Int/Real: non-integer Real equated to Int must be UNSAT!
-
-    // 6. ROOT_ATOM + UF arithmetic propagation interaction
-
-    std::cout << "[PASS] test_mcsat_uf_nl_arith\n";
-    ++g_passed;
-}
-
-static void test_mcsat_weq_arrays() {
-    // 1. ROW1 & ROW2 & multi-step weak-eq chain (QF_AX, :mcsat=on)
-
-    // 2. Extensionality (EXT): store-select identity, commuting stores, double-write
-
-    // 3. Extensionality SAT: distinguishable arrays with --check-models & get-model
-    {
-        std::string out = run_smt2(R"(
-            (set-logic QF_ALIA)
-            (set-option :produce-models true)
-            (declare-const a (Array Int Int))
-            (declare-const b (Array Int Int))
-            (declare-const i Int) (declare-const v Int)
-            (assert (not (= a (store a i v))))
-            (assert (not (= a b)))
-            (assert (= (select (store a i v) i) 42))
-            (check-sat)
-            (get-model)
-        )", {{":mcsat", "on"}, {":model-check-mode", "true"}});
-        CHECK(out.find("sat\n") == 0);
-        CHECK(out.find("define-fun a") != std::string::npos);
-        CHECK(out.find("define-fun b") != std::string::npos);
-    }
-
-    // 4. CONST_ARRAY: ROW_CONST, EXT_CONST, infinite index impossibility
-
-    // 5. Finite Bool-indexed arrays (EXT_BOOL): 5 distinct (Array Bool Bool) is UNSAT, 4 is SAT!
-
-    // 6. Bool-codomain pigeonhole: 3 distinct arrays differing at a single index over Bool -> UNSAT!
-
-    // 7. Nested arrays (Array Int (Array Int Int))
-
-    // 8. Combined QF_AUFNRA & QF_AUFNIA (NL arith + UF + Arrays)
-
-    {
-        std::string out = run_smt2(R"(
-            (set-logic QF_AUFNIA)
-            (set-option :produce-models true)
-            (declare-fun f (Int) Int)
-            (declare-const a (Array Int Int))
-            (declare-const x Int) (declare-const y Int)
-            (assert (= (* x y) 12))
-            (assert (> x 1)) (assert (> y 1))
-            (assert (= (select (store a x (f y)) x) 99))
-            (assert (= (f x) (+ x y)))
-            (assert (not (= (select a x) 99)))
-            (check-sat)
-            (get-model)
-        )", {{":model-check-mode", "true"}});
-        CHECK(out.find("sat\n") == 0);
-        CHECK(out.find("define-fun f") != std::string::npos);
-        CHECK(out.find("define-fun a") != std::string::npos);
-    }
-
-    std::cout << "[PASS] test_mcsat_weq_arrays\n";
-    ++g_passed;
-}
-
-static void test_mcsat_uf_weq_incremental() {
-    // 1. Push/pop with UF, Arrays, and ROW1 inside popped scope
-
-    // 2. Incremental variable elimination in batch 1, then UF references that variable in batch 2!
-
-    // 3. check-sat-assuming + get-unsat-assumptions on QF_UFNRA
-    {
-        std::string out = run_smt2(R"(
-            (set-logic QF_UFNRA)
-            (set-option :produce-unsat-assumptions true)
-            (declare-fun f (Real) Real)
-            (declare-const x Real) (declare-const y Real)
-            (declare-const p1 Bool) (declare-const p2 Bool) (declare-const p3 Bool)
-            (assert (=> p1 (and (= (* x x) 2.0) (> x 0.0))))
-            (assert (=> p2 (and (= (* y y) 2.0) (> y 0.0))))
-            (assert (=> p3 (not (= (f x) (f y)))))
-            (check-sat-assuming (p1 p2 p3))
-            (get-unsat-assumptions)
-            (check-sat-assuming (p1 p2))
-        )", {{":model-check-mode", "true"}});
-        CHECK(out.find("unsat\n") == 0);
-        CHECK(out.find("p1") != std::string::npos);
-        CHECK(out.find("p2") != std::string::npos);
-        CHECK(out.find("p3") != std::string::npos);
-        CHECK(out.find("\nsat") != std::string::npos);
-    }
-
-    // 4. Regression: [backjump-learn] must resolve theory propagation in NaPlugin eval conflicts
-    //    (must not stop on tautology P \/ ~P and falsely declare UNSAT).
-
-    // 5. Regression: Preprocessor must not eliminate v = (select (select a i) j) and drop the select
-    //    from McsatSolver (would break model construction / --check-models).
-
-    // 6. Regression (yinyang opfuzz Y4b): Preprocessor must not eliminate Bool vars
-    //    defined in terms of SELECT/UF terms (ModelEvaluator would default them to false).
-
-    // 7. Regression (yinyang opfuzz Y4a): Bool-indexed array extensionality separation
-    //    in HelixMcsatBridge::ensure_uf_array_model.
-
-    // 8. Regression (yinyang C2 - ufnra_00 stack overflow): Preprocessor must not create
-    //    indirect substitution cycles (x -> y, y -> x) across incremental UF re-materialization.
-
-    std::cout << "[PASS] test_mcsat_uf_weq_incremental\n";
-    ++g_passed;
-}
-
 static void test_mcsat_na_bound() {
-    // 1. Standalone QF_NRA with na_bound=true: small solution, larger solution (B grows), UNSAT.
+    // Standalone QF_NRA with na_bound=true: small solution, larger solution (B grows).
     {
         McsatSolver solver;
         solver.options().na_bound = true;
@@ -1246,35 +902,6 @@ static void test_mcsat_na_bound() {
         CHECK(solver.get_value(x, vx) && solver.get_value(y, vy));
         CHECK(vx.is_lp() && vy.is_lp());
     }
-
-    // 2. SMT-LIB QF_NIA with :mcsat-na-bound true (needs B growth to B >= 5), plus model check
-    //    and verifying internal __mcsat_B does NOT leak into get-model output.
-    {
-        std::string out = run_smt2(R"(
-            (set-logic QF_NIA)
-            (set-option :produce-models true)
-            (declare-const x Int) (declare-const y Int) (declare-const z Int)
-            (assert (> x 0)) (assert (> y 0)) (assert (> z 0))
-            (assert (= (+ (* x x) (* y y)) (* z z)))
-            (check-sat)
-            (get-model)
-        )", {{":mcsat", "on"}, {":mcsat-na-bound", "true"}, {":model-check-mode", "true"}});
-        CHECK(out.find("sat\n") == 0);
-        CHECK(out.find("__mcsat_B") == std::string::npos);
-    }
-
-    // 3. :mcsat-na-bound-min and :mcsat-na-bound-max semantics.
-    //    x >= 10 /\ x^2 = 100 -> SAT with max=10, UNSAT with max=9.
-
-    // Direct definitional equality (= x 5) must also respect :mcsat-na-bound-max 3 when :mcsat=on.
-
-    // min > max is immediately UNSAT.
-
-    // min <= max with feasible solution in range.
-
-    // 4. UNSAT QF_NRA with unbounded na_bound (soundness/completeness check).
-
-    // 5. Incremental push/pop with :mcsat-na-bound true.
 
     std::cout << "[PASS] test_mcsat_na_bound\n";
     ++g_passed;
@@ -1536,45 +1163,6 @@ static void test_mcsat_finite_fields() {
         CHECK(roots[0] == r1 && roots[1] == r2 && roots[2] == r3);
     }
 
-    // 2. SMT-LIB QF_FF: all 3 literal syntaxes (#fKmP, (_ ffK p), (as ffK (_ FiniteField p))),
-    //    all operators (ff.add, ff.sub, ff.neg, ff.mul, ff.bitsum, ite, distinct), quadratic residue/non-residue.
-
-    // 3. Algebraic multivariate conflicts:
-    //    (a) a*x = 1 /\ a = 0 -> UNSAT (zero leading coefficient reduction)
-
-    //    (b) Multiplicity-2 root with disequality: (x - y)^2 = 0 /\ x != y -> UNSAT!
-
-    //    (c) Coupled nonlinear system over F_17: x + y = 5, x*y = 6 -> SAT ({2, 3}),
-    //        and x + y = 1, x*y = 1 in F_5 -> x^2 - x + 1 = 0 has discriminant -3 = 2 (non-residue mod 5) -> UNSAT!
-
-    // 4. Small-field pigeonhole in F_2 and F_3.
-
-    // 5. 254-bit BN254 R1CS bit-decomposition circuit with ff.bitsum + model check!
-    {
-        std::string out = run_smt2(R"(
-            (set-logic QF_FF)
-            (set-option :produce-models true)
-            (define-sort F () (_ FiniteField 21888242871839275222246405745257275088548364400416034343698204186575808495617))
-            (declare-const b0 F) (declare-const b1 F) (declare-const b2 F) (declare-const b3 F)
-            (declare-const x F)
-            (assert (= (ff.mul b0 (ff.sub b0 (as ff1 F))) (as ff0 F)))
-            (assert (= (ff.mul b1 (ff.sub b1 (as ff1 F))) (as ff0 F)))
-            (assert (= (ff.mul b2 (ff.sub b2 (as ff1 F))) (as ff0 F)))
-            (assert (= (ff.mul b3 (ff.sub b3 (as ff1 F))) (as ff0 F)))
-            (assert (= x (ff.bitsum b0 b1 b2 b3)))
-            (assert (= x (as ff13 F)))
-            (check-sat)
-            (get-model)
-        )", {{":model-check-mode", "true"}});
-        CHECK(out.find("sat\n") == 0);
-        CHECK(out.find("define-fun b0") != std::string::npos);
-        CHECK(out.find("define-fun x") != std::string::npos);
-    }
-
-    // 6. Multiple distinct prime fields (F_5 and F_7) + ITE + incremental push/pop + assumptions!
-
-    // 7. Combined ALL: UF + Arrays over Finite Fields!
-
     std::cout << "[PASS] test_mcsat_finite_fields\n";
     ++g_passed;
 }
@@ -1697,16 +1285,8 @@ int run_mcsat_tests() {
     test_mcsat_standalone_nia();
     test_mcsat_standalone_incremental_and_assumptions();
     test_mcsat_standalone_modes();
-    test_smt2_qf_nra_algebraic();
-    test_smt2_ite_and_deep_let();
-    test_smt2_incremental_and_assumptions();
-    test_smt2_options_and_edge_cases();
     test_mcsat_review_regressions();
     test_bool_explain_evaluation_and_conflict();
-    test_mcsat_eq_uf_basic();
-    test_mcsat_uf_nl_arith();
-    test_mcsat_weq_arrays();
-    test_mcsat_uf_weq_incremental();
     test_mcsat_na_bound();
     test_mcsat_l2o();
     test_mcsat_fm_resolution_fast_path();

@@ -1,0 +1,8 @@
+(set-logic QF_NIA)
+(set-option :produce-models true)
+(set-option :model-check-mode true)
+(declare-const b Bool)
+(declare-const c Bool)
+(assert (= b (= 0 (ite c 1 2))))
+(check-sat)
+(get-value (b))

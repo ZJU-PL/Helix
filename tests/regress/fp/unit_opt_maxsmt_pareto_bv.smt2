@@ -1,0 +1,15 @@
+; @args: -o opt.validate=true
+(set-option :model-check-mode true)
+
+(set-option :opt.priority pareto)
+(set-logic QF_BVFP)
+(declare-const b (_ BitVec 3))
+(declare-const x Float16)
+(assert (= x ((_ to_fp_unsigned 5 11) RNE b)))
+(assert-soft (fp.leq x ((_ to_fp 5 11) RNE 3.0)) :weight 1 :id c)
+(maximize b)
+(check-sat)
+(get-objectives)
+(check-sat)
+(get-objectives)
+(check-sat)

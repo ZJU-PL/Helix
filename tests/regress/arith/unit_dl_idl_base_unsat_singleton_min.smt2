@@ -1,0 +1,10 @@
+; @args: -o diff-logic-fast=true
+(set-logic QF_IDL)
+(set-option :produce-unsat-assumptions true)
+(set-option :core.minimize true)
+(declare-const x0 Int) (declare-const x1 Int)
+(assert (> x0 (- 1)))
+(assert (xor (not (= x0 x0)) (< x1 x1)))
+(assert (not (< x1 x1)))
+(check-sat-assuming ((< x0 (- 5))))
+(get-unsat-assumptions)

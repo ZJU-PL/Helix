@@ -1,0 +1,7 @@
+(set-logic QF_FPLRA)
+(define-fun to16 ((a Real)) Float16 ((_ to_fp 5 11) RNE a))
+(declare-const r Real)
+(declare-const x Float16)
+(assert (= x (to16 r)))
+(set-info :status unknown)
+(check-sat)

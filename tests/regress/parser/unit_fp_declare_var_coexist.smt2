@@ -1,0 +1,5 @@
+(declare-rel Inv (Int))
+(declare-var x Int)
+(rule (Inv 0))
+(rule (=> (Inv x) (Inv (+ x 1))))
+(query (and (Inv x) (< x 0)))

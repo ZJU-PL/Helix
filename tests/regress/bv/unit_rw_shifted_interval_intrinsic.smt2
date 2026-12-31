@@ -1,0 +1,8 @@
+(set-logic QF_BV)
+(declare-fun x () (_ BitVec 8))
+(define-fun y () (_ BitVec 64) (bvadd (_ bv140133921092240 64) (bvmul (_ bv8 64) ((_ zero_extend 56) (bvand x (_ bv63 8))))))
+(assert (bvuge y (_ bv140133921092000 64)))
+(assert (bvule y (_ bv140133921092900 64)))
+(assert (bvult y (_ bv140133921092240 64)))
+(set-info :status unsat)
+(check-sat)

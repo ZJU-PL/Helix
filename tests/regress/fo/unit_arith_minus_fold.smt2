@@ -1,0 +1,8 @@
+(set-logic UFLIA)
+(set-option :fo-sup-mode "only")
+(declare-fun f (Int) Int)
+(declare-const a Int)
+(assert (forall ((x Int)) (= (f (- (+ x 10) x)) (- (* 3 4) 2))))
+(assert (not (= (f 10) 10)))
+(set-info :status unsat)
+(check-sat)

@@ -1,0 +1,5 @@
+@no-error
+@contains unsat
+@contains define-fun Bad
+@not-contains @rec_
+@contains sat

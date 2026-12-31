@@ -1,0 +1,11 @@
+(set-logic UFDTLIA)
+(set-option :induct-mode "only")
+(declare-datatype List ((nil) (cons (head Int) (tail List))))
+(define-fun-rec app ((xs List) (ys List)) List
+    (match xs ((nil ys) ((cons h t) (cons h (app t ys))))))
+(declare-const xs List)
+(declare-const ys List)
+(declare-const zs List)
+(assert (not (= (app (app xs ys) zs) (app xs (app ys zs)))))
+(set-info :status unsat)
+(check-sat)

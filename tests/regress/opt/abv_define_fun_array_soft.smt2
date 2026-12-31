@@ -1,0 +1,8 @@
+(set-logic QF_ABV)
+(declare-const a (Array (_ BitVec 8) (_ BitVec 8)))
+(declare-const b (Array (_ BitVec 8) (_ BitVec 8)))
+(declare-const k (_ BitVec 8))
+(define-fun eq_arr () Bool (= (store a k (_ bv1 8)) (store b k (_ bv1 8))))
+(assert-soft eq_arr :weight 7 :id g)
+(check-sat)
+(get-objectives)

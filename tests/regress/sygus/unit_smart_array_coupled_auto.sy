@@ -1,0 +1,13 @@
+; @args: --sygus-enum=auto
+(set-logic ALIA)
+(synth-fun f ((a (Array Int Int)) (i Int) (v Int)) (Array Int Int)
+  ((A (Array Int Int)))
+  ((A (Array Int Int) (a (store A i v)))))
+(synth-fun g ((a (Array Int Int)) (i Int)) Int
+  ((I Int))
+  ((I Int (i (select a I)))))
+(declare-var arr (Array Int Int))
+(declare-var idx Int)
+(declare-var val Int)
+(constraint (= (g (f arr idx val) idx) val))
+(check-synth)

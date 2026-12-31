@@ -1,0 +1,7 @@
+(define-fun-rec sum ((n Int)) Int (ite (<= n 0) 0 (+ n (sum (- n 1)))))
+(declare-rel Bad ())
+(declare-var n Int)
+(rule (=> (< (sum n) 0) Bad))
+(query Bad)
+(get-model)
+(query (= (sum 3) 6))

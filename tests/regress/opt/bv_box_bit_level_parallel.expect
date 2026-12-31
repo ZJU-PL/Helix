@@ -1,0 +1,7 @@
+@no-error
+@contains sat
+@contains (a 100)
+@contains (b 10)
+@contains ((diff a b) 90)
+@contains define-fun a
+@contains define-fun b

@@ -1,0 +1,7 @@
+(declare-const x Int)
+(declare-const y Int)
+(assert (>= x 0))
+(maximize x)
+(maximize y)
+(check-sat)
+(get-objectives)

@@ -1,0 +1,8 @@
+(declare-rel Inv (Int) :print-certificate true)
+(declare-rel Bad ())
+(declare-var x Int)
+(rule (Inv 0) init)
+(rule (=> (and (Inv x) (< x 100)) (Inv (+ x 1))) step)
+(rule (=> (and (Inv x) (< x 0)) Bad) err)
+(query Bad :print-answer true)
+(get-model)

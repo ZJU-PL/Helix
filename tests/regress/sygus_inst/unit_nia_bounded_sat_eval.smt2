@@ -1,0 +1,6 @@
+(set-logic NIA)
+(set-option :sygus-inst "only")
+(set-option :sygus-inst-mode "priority-eval")
+(assert (forall ((x Int)) (=> (and (>= x 0) (<= x 2)) (< (* x x) 5))))
+(set-info :status sat)
+(check-sat)

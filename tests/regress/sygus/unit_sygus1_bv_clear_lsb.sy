@@ -1,0 +1,6 @@
+(set-logic BV)
+(synth-fun clear_lsb ((x (BitVec 8))) (BitVec 8)
+  ((Start (BitVec 8) (x #x00 #x01 (bvand Start Start) (bvsub Start Start)))))
+(declare-var a (BitVec 8))
+(constraint (= (clear_lsb a) (bvand a (bvsub a #x01))))
+(check-synth)

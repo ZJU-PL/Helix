@@ -1,0 +1,10 @@
+; @args: -t 400
+(set-logic UFLIA)
+(set-option :fo-sup-mode "only")
+(declare-const a Int)
+(declare-const b Int)
+(assert (= a 0))
+(assert (= b 1))
+(assert (forall ((x Int)) (not (= (+ (* 2 x) a) b))))
+(set-info :status unknown)
+(check-sat)

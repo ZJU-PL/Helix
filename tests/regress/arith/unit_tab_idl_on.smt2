@@ -1,0 +1,10 @@
+; @args: -o diff-logic-fast=true -o theory-aware-branching=true
+(set-logic QF_IDL)
+(set-option :produce-models true)
+(set-option :model-check-mode true)
+(declare-const a Int) (declare-const b Int) (declare-const c Int) (declare-const d Int)
+(assert (or (<= (- a b) 2) (<= (- b c) 3)))
+(assert (or (<= (- c d) 1) (<= (- d a) (- 2))))
+(assert (or (<= (- b d) 0) (<= (- d b) (- 1))))
+(assert (<= (- a c) 5))
+(set-info :status sat) (check-sat)

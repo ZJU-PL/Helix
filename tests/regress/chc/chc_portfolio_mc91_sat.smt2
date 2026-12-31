@@ -1,0 +1,10 @@
+; @args: chc.engine=portfolio
+(set-logic HORN)
+(set-info :status sat)
+(declare-fun Mc (Int Int) Bool)
+(assert (forall ((x Int)) (=> (> x 100) (Mc x (- x 10)))))
+(assert (forall ((x Int) (y Int) (z Int))
+  (=> (and (<= x 100) (Mc (+ x 11) y) (Mc y z)) (Mc x z))))
+(assert (forall ((x Int) (r Int))
+  (=> (and (<= x 101) (Mc x r) (distinct r 91)) false)))
+(check-sat)

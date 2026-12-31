@@ -1,0 +1,4 @@
+@no-error
+@contains unsat
+@contains a_i
+@contains a_bad

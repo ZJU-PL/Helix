@@ -1,0 +1,4 @@
+@contains unsupported
+@contains (define-fun f
+@contains (define-fun g
+@no-error

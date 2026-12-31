@@ -1,0 +1,10 @@
+; @args: chc.engine=spacer chc.preprocess=false
+(set-logic HORN)
+(set-info :status sat)
+(declare-fun mc (Int Int) Bool)
+(assert (forall ((x Int)) (=> (> x 100) (mc x (- x 10)))))
+(assert (forall ((x Int) (t Int) (r Int))
+  (=> (and (<= x 100) (mc (+ x 11) t) (mc t r)) (mc x r))))
+(assert (forall ((x Int) (r Int))
+  (=> (and (mc x r) (<= x 100) (not (= r 91))) false)))
+(check-sat)

@@ -1,0 +1,15 @@
+; @args: --sygus-enum=smart
+(set-logic LRA)
+(synth-fun f ((x Real)) Real
+  ((S Real) (C Real))
+  ((S Real (x (+ S C)))
+   (C Real ((Constant Real)))))
+(synth-fun g ((y Real)) Real
+  ((S Real) (C Real))
+  ((S Real (y (+ S C)))
+   (C Real ((Constant Real)))))
+(declare-var a Real)
+(declare-var b Real)
+(assume (>= a 0.0))
+(constraint (= (+ (f a) (g b)) (+ a b 2.5)))
+(check-synth)

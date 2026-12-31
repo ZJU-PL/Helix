@@ -1,0 +1,8 @@
+(set-logic QF_SLIA)
+(declare-const r RegLan)
+(declare-const s String)
+(assert (= r (re.++ (str.to_re "a") (re.* (str.to_re "b")))))
+(assert (str.in_re s r))
+(assert-soft (<= (str.len s) 3) :weight 4 :id g)
+(check-sat)
+(get-objectives)

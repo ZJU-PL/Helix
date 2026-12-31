@@ -1,0 +1,11 @@
+; @args: chc.engine=portfolio
+(set-logic HORN)
+(set-info :status sat)
+(declare-fun Even ((_ BitVec 8)) Bool)
+(assert (Even #x00))
+(assert (Even #x02))
+(assert (forall ((x (_ BitVec 8)) (y (_ BitVec 8)))
+  (=> (and (Even x) (Even y)) (Even (bvadd x y)))))
+(assert (forall ((x (_ BitVec 8)))
+  (=> (and (Even x) (= (bvand x #x01) #x01)) false)))
+(check-sat)

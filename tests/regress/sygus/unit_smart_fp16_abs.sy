@@ -1,0 +1,8 @@
+; @args: --sygus-enum=smart
+(set-logic ALL)
+(synth-fun f ((x (_ FloatingPoint 5 11))) (_ FloatingPoint 5 11)
+  ((F (_ FloatingPoint 5 11)))
+  ((F (_ FloatingPoint 5 11) (x (fp.neg F) (fp.abs F)))))
+(declare-var a (_ FloatingPoint 5 11))
+(constraint (= (f a) (fp.abs a)))
+(check-synth)

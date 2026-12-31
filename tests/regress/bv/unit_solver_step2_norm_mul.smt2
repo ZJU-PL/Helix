@@ -1,0 +1,7 @@
+(set-logic QF_BV)
+(declare-const x (_ BitVec 8))
+(declare-const y (_ BitVec 8))
+(assert (distinct (bvmul (bvmul x (_ bv3 8)) (bvmul (_ bv5 8) x))
+                  (bvmul (bvmul x x) (_ bv15 8))))
+(set-info :status unsat)
+(check-sat)
