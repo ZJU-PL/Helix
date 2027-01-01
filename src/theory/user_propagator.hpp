@@ -35,8 +35,9 @@ public:
     using FinalCallback   = std::function<void(void* user_ctx, void* cb_handle)>;
     using EqCallback      = std::function<void(void* user_ctx, void* cb_handle, Term* lhs, Term* rhs)>;
     using DiseqCallback   = std::function<void(void* user_ctx, void* cb_handle, Term* lhs, Term* rhs)>;
-    using CreatedCallback = std::function<void(void* user_ctx, void* cb_handle, Term* app)>;
-    using DecideCallback  = std::function<void(void* user_ctx, void* cb_handle, Term* expr, unsigned bit, bool is_pos)>;
+    using CreatedCallback   = std::function<void(void* user_ctx, void* cb_handle, Term* app)>;
+    using DecideCallback    = std::function<void(void* user_ctx, void* cb_handle, Term* expr, unsigned bit, bool is_pos)>;
+    using OnBindingCallback = std::function<bool(void* user_ctx, void* cb_handle, Term* quant, Term* inst)>;
 
     UserPropagatorTheory(DPLLEngine& engine,
                          CClosure& cc,
@@ -56,6 +57,9 @@ public:
     void set_diseq_cb(DiseqCallback cb) { diseq_eh_ = std::move(cb); }
     void set_created_cb(CreatedCallback cb) { created_eh_ = std::move(cb); }
     void set_decide_cb(DecideCallback cb) { decide_eh_ = std::move(cb); }
+    void set_on_binding_cb(OnBindingCallback cb) { on_binding_eh_ = std::move(cb); }
+
+    bool invoke_on_binding(Term* quant, Term* inst);
 
     bool is_active() const noexcept { return active_; }
 
@@ -149,6 +153,7 @@ private:
     DiseqCallback diseq_eh_;
     CreatedCallback created_eh_;
     DecideCallback decide_eh_;
+    OnBindingCallback on_binding_eh_;
 
     // Watched expressions (undoable across scopes)
     std::vector<Term*> pending_register_;

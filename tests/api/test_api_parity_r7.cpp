@@ -1369,6 +1369,130 @@ void test_pb_mus_and_on_clause_cpp_api() {
     std::cout << "[PASS] test_pb_mus_and_on_clause_cpp_api\n";
 }
 
+void test_prefer_lookahead_cube_and_on_binding() {
+    helix::context c;
+
+    // 1. C++ API prefer() + reset_preferences() + DiffLogic set_initial_value()
+    {
+        helix::solver s(c, "QF_LIA");
+        helix::expr x = c.int_const("px");
+        s.add(x == 1 || x == 2 || x == 3);
+        s.prefer(x == 3);
+        check(s.check() == helix::sat, "prefer sat");
+        check(s.get_model().eval(x, true).get_numeral_int() == 3, "prefer chose x == 3");
+        s.reset_preferences();
+        s.prefer(x == 2);
+        check(s.check() == helix::sat, "prefer after reset sat");
+        check(s.get_model().eval(x, true).get_numeral_int() == 2, "prefer chose x == 2");
+    }
+    {
+        helix::solver sdl(c, "QF_IDL");
+        helix::expr x = c.int_const("dlx");
+        sdl.add(x >= 0 && x <= 20);
+        sdl.set_initial_value(x, 14);
+        check(sdl.check() == helix::sat, "QF_IDL set_initial_value sat");
+        check(sdl.get_model().eval(x, true).get_numeral_int() == 14, "QF_IDL guided x == 14");
+    }
+
+    // 2. White-box lookahead cubes() with automatic theory-atom splitting (empty vars!)
+    {
+        helix::solver s(c, "QF_LIA");
+        helix::expr x = c.int_const("cx");
+        helix::expr y = c.int_const("cy");
+        s.add(x <= 0 || x >= 10);
+        s.add(y <= 0 || y >= 10);
+        s.add(!(x <= 0 && y <= 0));
+        helix::expr_vector auto_vars(c);
+        auto gen = s.cubes(auto_vars);
+        gen.set_cutoff(2);
+        helix::expr_vector disj(c);
+        unsigned n = 0;
+        for (const auto& cb : gen) {
+            ++n;
+            disj.push_back(helix::mk_and(cb));
+        }
+        check(n >= 2 && n <= 4, "lookahead auto-cubed theory atoms into 2..4 cubes");
+        check(auto_vars.size() >= 1, "lookahead populated split variables");
+        helix::solver chk(c, "QF_LIA");
+        chk.add(x <= 0 || x >= 10);
+        chk.add(y <= 0 || y >= 10);
+        chk.add(!(x <= 0 && y <= 0));
+        chk.add(!helix::mk_or(disj));
+        check(chk.check() == helix::unsat, "lookahead cubes cover all models");
+    }
+
+    // 3. UserPropagator on_binding callback: observe, block, and selectively filter instances!
+    struct BindingFilterProp : public helix::user_propagator_base {
+        std::string deny_substr;
+        unsigned calls = 0;
+        unsigned allowed = 0;
+        unsigned blocked = 0;
+
+        BindingFilterProp(helix::solver* s, std::string deny)
+            : helix::user_propagator_base(s), deny_substr(std::move(deny)) {
+            register_on_binding();
+        }
+        void push() override {}
+        void pop(unsigned) override {}
+        bool on_binding(helix::expr const& q, helix::expr const& inst) override {
+            ++calls;
+            check(q.is_quantifier(), "on_binding q is quantifier");
+            std::string is = inst.to_string();
+            if (!deny_substr.empty() && is.find(deny_substr) != std::string::npos) {
+                ++blocked;
+                return false;
+            }
+            ++allowed;
+            return true;
+        }
+    };
+
+    helix::sort is = c.int_sort();
+    helix::func_decl P = c.function("OB_P", is, c.bool_sort());
+    helix::func_decl Q = c.function("OB_Q", is, c.bool_sort());
+    helix::expr a = c.int_const("ob_a");
+    helix::expr b = c.int_const("ob_b");
+    helix::expr xv = c.int_const("ob_x");
+    helix::expr ax = helix::forall(xv, helix::implies(P(xv), Q(xv)));
+
+    // 3a. Allow all bindings -> UNSAT and callback observed instantiation
+    {
+        helix::solver s(c, "UFLIA");
+        BindingFilterProp prop(&s, "");
+        s.add(ax);
+        s.add(P(a));
+        s.add(!Q(a));
+        check(s.check() == helix::unsat, "on_binding allow -> UNSAT");
+        check(prop.calls > 0 && prop.allowed > 0 && prop.blocked == 0, "on_binding observed allowed binding");
+    }
+
+    // 3b. Block binding for `ob_a` -> must NOT falsely claim UNSAT!
+    {
+        helix::solver s(c, "UFLIA");
+        BindingFilterProp prop(&s, "ob_a");
+        s.add(ax);
+        s.add(P(a));
+        s.add(!Q(a));
+        helix::check_result r = s.check();
+        check(r != helix::unsat, "on_binding blocking required instance avoids UNSAT");
+        check(prop.blocked > 0, "on_binding blocked ob_a instance");
+    }
+
+    // 3c. Selective filter: block `ob_a`, allow `ob_b` -> still proves UNSAT via `ob_b`!
+    {
+        helix::solver s(c, "UFLIA");
+        BindingFilterProp prop(&s, "ob_a");
+        s.add(ax);
+        s.add(P(a));
+        s.add(P(b));
+        s.add(!Q(b));
+        check(s.check() == helix::unsat, "on_binding selective filter still proves UNSAT via ob_b");
+        check(prop.allowed > 0, "on_binding allowed ob_b instance");
+    }
+
+    std::cout << "[PASS] test_prefer_lookahead_cube_and_on_binding\n";
+}
+
 } // namespace
 
 int run_api_parity_r7_tests() {
@@ -1382,6 +1506,7 @@ int run_api_parity_r7_tests() {
     test_campaign_regressions();
     test_optimize_cpp_api();
     test_pb_mus_and_on_clause_cpp_api();
+    test_prefer_lookahead_cube_and_on_binding();
     std::cout << "All API parity round 7 tests passed!\n";
     return 0;
 }

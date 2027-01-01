@@ -3378,6 +3378,33 @@ void HELIX_API Helix_solver_propagate_decide(Helix_context c, Helix_solver s, He
     HELIX_API_CATCH_VOID(c)
 }
 
+void HELIX_API Helix_solver_propagate_on_binding(Helix_context c, Helix_solver s,
+                                                 Helix_on_binding_eh on_binding_eh) {
+    HELIX_RESET_ERR(c);
+    HELIX_API_TRY
+        if (!s || !to_solver(s)->uprop) {
+            to_ctx(c)->set_error(HELIX_INVALID_ARG, "user propagator not initialized");
+            return;
+        }
+        auto* br = to_solver(s)->uprop.get();
+        br->on_binding_eh = on_binding_eh;
+        if (!on_binding_eh) {
+            br->sr->solver->set_user_prop_on_binding(nullptr);
+            return;
+        }
+        br->sr->solver->set_user_prop_on_binding(
+            [br, on_binding_eh](void* uctx, void* cb, Term* q, Term* inst) -> bool {
+                Term* cq = solver_to_ctx_term(br->ctx, br->sr, q);
+                Term* ci = solver_to_ctx_term(br->ctx, br->sr, inst);
+                ast_ref* aq = br->ctx->wrap_term(cq);
+                ast_ref* ai = br->ctx->wrap_term(ci);
+                UPropAstPin pin_q(br->ctx, aq);
+                UPropAstPin pin_i(br->ctx, ai);
+                return on_binding_eh(uctx, cb, of_ast_ref(aq), of_ast_ref(ai));
+            });
+    HELIX_API_CATCH_VOID(c)
+}
+
 void HELIX_API Helix_solver_propagate_register(Helix_context c, Helix_solver s, Helix_ast e) {
     HELIX_RESET_ERR(c);
     HELIX_API_TRY

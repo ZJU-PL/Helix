@@ -1816,6 +1816,21 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& filename) {
                     out_stream() << ")\n";
                     out_stream().flush();
                 }
+            } else if (c == "set-initial-value") {
+                Term* var = parse_term(lex);
+                Term* val = parse_term(lex);
+                expect(lex, TokKind::RParen, "')'");
+                script_.set_initial_value(var, val);
+                print_success();
+            } else if (c == "prefer") {
+                Term* fml = parse_term(lex);
+                expect(lex, TokKind::RParen, "')'");
+                script_.prefer(fml);
+                print_success();
+            } else if (c == "reset-preferences") {
+                expect(lex, TokKind::RParen, "')'");
+                script_.reset_preferences();
+                print_success();
             } else if (c == "assert-soft") {
                 Term* f = parse_term(lex);
                 Rational weight = Rational::one();

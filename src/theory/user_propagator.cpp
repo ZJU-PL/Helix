@@ -565,6 +565,23 @@ Clause* UserPropagatorTheory::get_unit_clause(Literal lit) {
     return engine_.make_theory_clause(std::move(cl), nullptr);
 }
 
+bool UserPropagatorTheory::invoke_on_binding(Term* quant, Term* inst) {
+    if (!active_ || !on_binding_eh_) return true;
+    force_push();
+    bool prev = in_callback_;
+    in_callback_ = true;
+    bool allow = true;
+    try {
+        allow = on_binding_eh_(user_ctx_, cb_handle_, quant, inst);
+    } catch (...) {
+        in_callback_ = prev;
+        throw;
+    }
+    in_callback_ = prev;
+    sync_registered_exprs();
+    return allow;
+}
+
 bool UserPropagatorTheory::select_decision(Literal& in_out_lit) {
     if (!active_) return false;
     if (!decide_eh_ && !next_split_expr_) return false;

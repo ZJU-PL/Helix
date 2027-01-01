@@ -113,9 +113,23 @@ public:
     }
     bool is_verified() const noexcept { return mbqi_verified_ || is_sygus_inst_verified(); }
 
+    // UserPropagator on_binding callback: invoked before emitting a quantifier instantiation.
+    // Returning false suppresses that instantiation (matching Z3 Z3_solver_propagate_on_binding).
+    using OnBindingCallback = std::function<bool(Term* quant, Term* inst)>;
+    void set_on_binding_cb(OnBindingCallback cb) { on_binding_cb_ = std::move(cb); }
+
 private:
     friend class CegqiEngine;
     friend class SygusInstEngine;
+
+    bool allow_binding(Term* quant, Term* inst) {
+        if (!on_binding_cb_) return true;
+        if (!on_binding_cb_(quant, inst)) {
+            hit_incomplete_ = true;
+            return false;
+        }
+        return true;
+    }
 
     // Quantified linear bound constraint: `c * var + rest <= 0` (or `< 0`).
     struct QuantBoundConstraint {
@@ -279,6 +293,7 @@ private:
     int32_t last_decide_level_ = 0;
     std::unique_ptr<CegqiEngine> cegqi_;
     std::unique_ptr<SygusInstEngine> sygus_inst_;
+    OnBindingCallback on_binding_cb_;
 };
 
 } // namespace helix

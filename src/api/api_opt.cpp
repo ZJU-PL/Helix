@@ -419,6 +419,11 @@ public:
                            std::vector<Term*>& out_consequences) override {
         return inner_.get_consequences(assumptions, variables, out_consequences);
     }
+    void set_initial_value(Term* var, Term* value) override {
+        inner_.set_initial_value(var, value);
+    }
+    void prefer(Term* formula) override { inner_.prefer(formula); }
+    void reset_preferences() override { inner_.reset_preferences(); }
     std::string echo(const std::string& msg) override { return inner_.echo(msg); }
     void reset() override {
         inner_.reset();

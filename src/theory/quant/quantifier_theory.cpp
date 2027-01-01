@@ -834,6 +834,7 @@ bool QuantifierTheory::emit_quant_inst(size_t qidx,
         for (const auto& [k, v] : subst) full[k] = v;
         raw_pos_inst = substitute_term(th_, orig_formula->subformula(), full);
     }
+    if (!allow_binding(orig_formula, raw_pos_inst)) return false;
     const size_t cc_terms_before = cc_.all_terms().size();
     clausifier_.add_quant_inst(guard_lit, orig_formula, orig_positive, raw_pos_inst, source, guard_pf);
     // Tag all newly clausified/normalized CC terms (e.g. `(+ (- 1) k)` from `(- k 1)`, lifted `@AUX` ITEs)
@@ -1038,6 +1039,7 @@ void QuantifierTheory::register_quantified(Literal guard_lit, QuantifiedFormula*
         }
         if (qe.vars.empty()) {
             Term* raw_pos_inst = substitute_term(th_, qe.formula->subformula(), qe.der_subst);
+            if (!allow_binding(qe.formula, raw_pos_inst)) return;
             clausifier_.add_quant_inst(qe.guard_lit, qe.formula, qe.positive, raw_pos_inst, qe.source, qe.guard_pf);
             return;
         }
@@ -2370,6 +2372,7 @@ bool QuantifierTheory::try_enum_inst() {
                 }
                 if (!inst_seen_.insert(inst).second) return;
                 Term* raw_pos_inst = build_raw_pos_inst(subst);
+                if (!allow_binding(orig_formula, raw_pos_inst)) return;
                 ++quants_[qidx].inst_count;
                 added_any = true;
                 emitted_for_q = true;
@@ -3131,6 +3134,7 @@ bool QuantifierTheory::try_mbqi(bool& out_added_inst) {
                     for (auto& [k, v] : full) v = substitute_term(th_, v, cegar_subst);
                     for (const auto& [k, v] : cegar_subst) full[k] = v;
                     Term* raw_pos_inst = substitute_term(th_, qe.formula->subformula(), full);
+                    if (!allow_binding(qe.formula, raw_pos_inst)) return false;
                     const SourceAnnotation* src = qe.source;
                     ++quants_[qi].inst_count;
                     ++mbqi_cegar_total_;

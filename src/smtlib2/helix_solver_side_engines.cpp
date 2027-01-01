@@ -186,6 +186,19 @@ std::optional<LBool> HelixSolver::try_check_sat_diff_logic(
                                        ? static_cast<uint64_t>(options_.resource_limit())
                                        : 0ULL);
     dl_solver_->set_theory_aware_branching(options_.theory_aware_branching());
+    {
+        std::vector<Term*> dl_prefs;
+        dl_prefs.reserve(preferred_formulas_.size() + initial_values_.size());
+        for (Term* pf : preferred_formulas_) dl_prefs.push_back(pf);
+        for (const auto& [var, val] : initial_values_) {
+            if (var->sort()->real_sort()->is_bool_sort()) {
+                dl_prefs.push_back(val == theory_.true_term() ? var : theory_.mk_not(var));
+            } else {
+                dl_prefs.push_back(theory_.mk_eq(var, val));
+            }
+        }
+        dl_solver_->set_preferred_terms(dl_prefs);
+    }
     const bool is_int_dl = (theory_.logic().name() == "QF_IDL");
     const bool track_assumps = options_.produce_unsat_assumptions();
     dl::DlResult dlr;

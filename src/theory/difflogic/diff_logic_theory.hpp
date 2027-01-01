@@ -67,6 +67,9 @@ public:
     void set_random_seed(uint64_t seed) noexcept { random_seed_ = seed; }
     void set_resource_limit(uint64_t limit) noexcept { resource_limit_ = limit; }
     void set_theory_aware_branching(bool enabled) noexcept { theory_aware_branching_ = enabled; }
+    void set_preferred_terms(std::span<Term* const> prefs) {
+        preferred_terms_.assign(prefs.begin(), prefs.end());
+    }
 
     DlResult solve(std::span<Term* const> assertions,
                    std::span<const size_t> assertion_marks,
@@ -106,6 +109,7 @@ private:
     uint64_t random_seed_ = 0;
     uint64_t resource_limit_ = 0;
     bool theory_aware_branching_ = false;
+    std::vector<Term*> preferred_terms_;
     std::unordered_map<Term*, Rational, TermPtrHash, TermPtrEq> model_vals_;
     std::unordered_map<Term*, bool, TermPtrHash, TermPtrEq> bool_vals_;
     std::vector<Term*> unsat_assumptions_;

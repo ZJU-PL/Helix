@@ -655,10 +655,30 @@ void DPLLEngine::push() {
     ++stack_level_;
 }
 
+void DPLLEngine::set_preferred_literals(std::vector<Literal> lits) {
+    preferred_lits_ = std::move(lits);
+    pref_head_ = 0;
+    pref_head_marks_.clear();
+    for (Literal pl : preferred_lits_) {
+        if (pl.is_null()) continue;
+        DPLLAtom* a = pl.get_atom();
+        if (a->index_in_engine < 0) add_atom(a);
+        a->preferred_sign = pl.is_negated();
+        a->has_saved_phase = true;
+    }
+}
+
+void DPLLEngine::clear_preferred_literals() noexcept {
+    preferred_lits_.clear();
+    pref_head_ = 0;
+    pref_head_marks_.clear();
+}
+
 void DPLLEngine::pop(uint32_t levels) {
     for (uint32_t k = 0; k < levels; ++k) {
         if (stack_level_ == 0) break;
         clear_assumptions();
+        clear_preferred_literals();
         backtrack_all();
         for (ITheory* th : theories_) th->pop();
         --stack_level_;
@@ -791,6 +811,7 @@ bool DPLLEngine::set_literal_internal(Literal lit, Clause* reason, ITheory* lazy
 
 void DPLLEngine::decide(Literal lit) {
     level_limits_.push_back(trail_.size());
+    pref_head_marks_.push_back(pref_head_);
     ++decide_level_;
     for (ITheory* th : theories_) th->increased_decide_level(decide_level_);
     ++num_decisions_;
@@ -821,6 +842,10 @@ void DPLLEngine::backtrack_to(int target_level) {
     while (decide_level_ > target_level) {
         const size_t limit = level_limits_.back();
         level_limits_.pop_back();
+        if (!pref_head_marks_.empty()) {
+            pref_head_ = pref_head_marks_.back();
+            pref_head_marks_.pop_back();
+        }
         if (theories_.empty()) {
             while (trail_.size() > limit) {
                 const Literal lit = trail_.back();
@@ -948,6 +973,8 @@ void DPLLEngine::backtrack_all() {
         backtrack_one_literal();
     }
     level_limits_.clear();
+    pref_head_ = 0;
+    pref_head_marks_.clear();
     deferred_asserting_.clear();
     decide_level_ = 0;
     base_level_ = 0;
@@ -1915,6 +1942,7 @@ bool DPLLEngine::apply_assumptions() {
             return false;
         }
         level_limits_.push_back(trail_.size());
+        pref_head_marks_.push_back(pref_head_);
         ++decide_level_;
         base_level_ = decide_level_;
         for (ITheory* th : theories_) th->increased_decide_level(decide_level_);
@@ -1942,6 +1970,24 @@ Literal DPLLEngine::pick_branch_literal() {
             if (sugg.get_atom()->index_in_engine < 0) [[unlikely]] add_atom(sugg.get_atom());
             if (is_undecided(sugg)) return sugg;
         }
+    }
+    while (pref_head_ < preferred_lits_.size()) {
+        Literal pl = preferred_lits_[pref_head_];
+        if (!pl.is_null() && pl.get_atom()->index_in_engine >= 0 && is_undecided(pl)) {
+            Literal chosen = pl;
+            for (ITheory* th : theories_) {
+                Literal orig = chosen;
+                if (th->select_decision(chosen) && !chosen.is_null()) {
+                    if (chosen.get_atom()->index_in_engine < 0) [[unlikely]] {
+                        add_atom(chosen.get_atom());
+                    }
+                    if (is_undecided(chosen)) return chosen;
+                    chosen = orig;
+                }
+            }
+            return chosen;
+        }
+        ++pref_head_;
     }
     while (!atom_queue_.empty()) {
         const int32_t idx = atom_queue_.pop();

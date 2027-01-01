@@ -1610,45 +1610,86 @@ Helix_ast_vector HELIX_API Helix_solver_cube(Helix_context c, Helix_solver s, He
             sr->cube_queue.clear();
             sr->cube_pos = 0;
             ++sr->model_epoch;
-            LBool r0 = hs.check_sat();
-            if (r0 == LBool::UNSAT) return false_cube();
-            std::vector<Term*> split;
-            std::unordered_set<Term*> seen;
+
+            std::vector<Term*> solver_vars;
             if (vars) {
+                std::unordered_set<Term*> seen;
                 for (ast_ref* ar : to_ast_vec(vars)->items) {
-                    if (ar && ar->kind == ast_kind_tag::Term && is_uninterp_const(ar->term) &&
-                        ar->term->sort()->is_bool_sort() && seen.insert(ar->term).second) {
-                        split.push_back(ar->term);
+                    if (ar && ar->kind == ast_kind_tag::Term &&
+                        ar->term->sort()->real_sort()->is_bool_sort() && seen.insert(ar->term).second) {
+                        ensure_rec_axioms(ctx, sr, ar->term);
+                        solver_vars.push_back(ctx_to_solver_term(ctx, sr, ar->term));
                     }
                 }
             }
-            if (split.empty()) {
-                for (Term* a : solver_assertions_ctx(ctx, sr)) collect_bool_consts(a, split, seen);
-                std::stable_sort(split.begin(), split.end(), [](Term* x, Term* y) {
-                    return x->as_app()->function()->name() < y->as_app()->function()->name();
-                });
-            }
-            unsigned depth_cap = (backtrack_level == UINT_MAX) ? 3u : std::min(backtrack_level, 3u);
-            size_t d = std::min<size_t>(split.size(), depth_cap);
-            if (d == 0) {
-                sr->cube_queue.push_back({});
+
+            // White-box lookahead cubing on Core DPLLEngine (Z3 smt_lookahead equivalent)
+            std::vector<std::vector<Term*>> raw_cubes;
+            std::vector<Term*> split_vars;
+            auto wb = hs.generate_cubes(solver_vars, backtrack_level, raw_cubes, &split_vars);
+            if (wb.has_value()) {
+                if (!*wb || raw_cubes.empty()) return false_cube();
+                sr->cube_queue.reserve(raw_cubes.size());
+                for (const auto& rc : raw_cubes) {
+                    std::vector<Term*> cc;
+                    cc.reserve(rc.size());
+                    for (Term* t : rc) cc.push_back(solver_to_ctx_term(ctx, sr, t));
+                    sr->cube_queue.push_back(std::move(cc));
+                }
+                if (vars && to_ast_vec(vars)->items.empty() && !split_vars.empty()) {
+                    auto* vr = to_ast_vec(vars);
+                    for (Term* sv : split_vars) {
+                        Term* csv = solver_to_ctx_term(ctx, sr, sv);
+                        ast_ref* ar = ctx->wrap_term(csv);
+                        if (ctx->user_ref_count()) ar->inc_ref();
+                        vr->items.push_back(ar);
+                    }
+                }
+                sr->cube_active = true;
+                sr->cube_sig_assertions = sig_n;
+                sr->cube_sig_level = sig_l;
             } else {
-                for (size_t mask = 0; mask < (size_t{1} << d); ++mask) {
-                    std::vector<Term*> cube;
-                    std::vector<Term*> scube;
-                    for (size_t i = 0; i < d; ++i) {
-                        Term* l = ((mask >> i) & 1u) ? th.mk_not(split[i]) : split[i];
-                        cube.push_back(l);
-                        scube.push_back(ctx_to_solver_term(ctx, sr, l));
+                // Fallback for non-Core backends (e.g. FastBV / FP)
+                LBool r0 = hs.check_sat();
+                if (r0 == LBool::UNSAT) return false_cube();
+                std::vector<Term*> split;
+                std::unordered_set<Term*> seen;
+                if (vars) {
+                    for (ast_ref* ar : to_ast_vec(vars)->items) {
+                        if (ar && ar->kind == ast_kind_tag::Term && is_uninterp_const(ar->term) &&
+                            ar->term->sort()->is_bool_sort() && seen.insert(ar->term).second) {
+                            split.push_back(ar->term);
+                        }
                     }
-                    if (hs.check_sat_assuming(scube) == LBool::UNSAT) continue;
-                    sr->cube_queue.push_back(std::move(cube));
                 }
-                if (sr->cube_queue.empty()) return false_cube();
+                if (split.empty()) {
+                    for (Term* a : solver_assertions_ctx(ctx, sr)) collect_bool_consts(a, split, seen);
+                    std::stable_sort(split.begin(), split.end(), [](Term* x, Term* y) {
+                        return x->as_app()->function()->name() < y->as_app()->function()->name();
+                    });
+                }
+                unsigned depth_cap = (backtrack_level == UINT_MAX) ? 3u : std::min(backtrack_level, 3u);
+                size_t d = std::min<size_t>(split.size(), depth_cap);
+                if (d == 0) {
+                    sr->cube_queue.push_back({});
+                } else {
+                    for (size_t mask = 0; mask < (size_t{1} << d); ++mask) {
+                        std::vector<Term*> cube;
+                        std::vector<Term*> scube;
+                        for (size_t i = 0; i < d; ++i) {
+                            Term* l = ((mask >> i) & 1u) ? th.mk_not(split[i]) : split[i];
+                            cube.push_back(l);
+                            scube.push_back(ctx_to_solver_term(ctx, sr, l));
+                        }
+                        if (hs.check_sat_assuming(scube) == LBool::UNSAT) continue;
+                        sr->cube_queue.push_back(std::move(cube));
+                    }
+                    if (sr->cube_queue.empty()) return false_cube();
+                }
+                sr->cube_active = true;
+                sr->cube_sig_assertions = sig_n;
+                sr->cube_sig_level = sig_l;
             }
-            sr->cube_active = true;
-            sr->cube_sig_assertions = sig_n;
-            sr->cube_sig_level = sig_l;
         }
         if (sr->cube_pos < sr->cube_queue.size()) {
             const auto& cube = sr->cube_queue[sr->cube_pos++];
@@ -1687,6 +1728,32 @@ void HELIX_API Helix_solver_set_initial_value(Helix_context c, Helix_solver s, H
         }
         auto* sr = to_solver(s);
         sr->solver->set_initial_value(ctx_to_solver_term(ctx, sr, tv), ctx_to_solver_term(ctx, sr, tval));
+    HELIX_API_CATCH_VOID(c)
+}
+
+void HELIX_API Helix_solver_prefer(Helix_context c, Helix_solver s, Helix_ast formula) {
+    HELIX_RESET_ERR(c);
+    auto* ctx = to_ctx(c);
+    if (!s) { ctx->set_error(HELIX_INVALID_ARG, "null solver"); return; }
+    HELIX_API_TRY
+        Term* tf = get_term(c, formula);
+        if (!tf) return;
+        if (!tf->sort()->real_sort()->is_bool_sort()) {
+            ctx->set_error(HELIX_SORT_ERROR, "prefer requires a Boolean formula");
+            return;
+        }
+        auto* sr = to_solver(s);
+        sr->solver->prefer(ctx_to_solver_term(ctx, sr, tf));
+    HELIX_API_CATCH_VOID(c)
+}
+
+void HELIX_API Helix_solver_reset_preferences(Helix_context c, Helix_solver s) {
+    HELIX_RESET_ERR(c);
+    auto* ctx = to_ctx(c);
+    if (!s) { ctx->set_error(HELIX_INVALID_ARG, "null solver"); return; }
+    HELIX_API_TRY
+        auto* sr = to_solver(s);
+        sr->solver->reset_preferences();
     HELIX_API_CATCH_VOID(c)
 }
 

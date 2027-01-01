@@ -81,6 +81,27 @@ DPLLEngine::ConsequenceStatus DPLLEngine::run_consequences(
     if (unsat_) return ConsequenceStatus::Unknown;
     if (chunk_size == 0) chunk_size = 100;
 
+    // Temporarily suspend user preference literals so they never override consequence refutations.
+    std::vector<Literal> saved_prefs;
+    saved_prefs.swap(preferred_lits_);
+    const size_t saved_pref_head = pref_head_;
+    std::vector<size_t> saved_pref_marks;
+    saved_pref_marks.swap(pref_head_marks_);
+    pref_head_ = 0;
+    struct RestorePrefs {
+        std::vector<Literal>& dst_lits;
+        size_t& dst_head;
+        std::vector<size_t>& dst_marks;
+        std::vector<Literal>& src_lits;
+        size_t src_head;
+        std::vector<size_t>& src_marks;
+        ~RestorePrefs() {
+            dst_lits.swap(src_lits);
+            dst_head = src_head;
+            dst_marks.swap(src_marks);
+        }
+    } pref_guard{preferred_lits_, pref_head_, pref_head_marks_, saved_prefs, saved_pref_head, saved_pref_marks};
+
     const size_t num_assumps = assumptions_.size();
     const size_t num_ant_words = (num_assumps + 63u) >> 6;
 

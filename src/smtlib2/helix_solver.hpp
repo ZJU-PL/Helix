@@ -116,12 +116,14 @@ public:
     void ensure_opt_ctx();
     chc::ChcSolver* chc_solver() const noexcept { return chc_solver_.as<chc::ChcSolver>(); }
     sygus::SygusSolver* sygus_solver() const noexcept { return sygus_solver_.as<sygus::SygusSolver>(); }
-    // Initial-value (phase) hint for the next check-sat calls: `var` is Bool-sorted (preferred
-    // polarity) or a theory term (preferred equality atom `var = value`). Hints are search guidance
-    // only and never change satisfiability.
-    void set_initial_value(Term* var, Term* value);
+    // Initial-value & preferred-formula (phase/decision) hints for the next check-sat calls.
+    // Hints are search guidance only and never change satisfiability.
+    void set_initial_value(Term* var, Term* value) override;
     void clear_initial_values() noexcept { initial_values_.clear(); }
     size_t num_initial_values() const noexcept { return initial_values_.size(); }
+    void prefer(Term* formula) override;
+    void reset_preferences() override;
+    size_t num_preferences() const noexcept { return preferred_formulas_.size(); }
     LBool check_sat() override;
     LBool check_sat_assuming(std::span<Term* const> assumptions) override;
     std::vector<Term*> get_assertions() const override;
@@ -152,6 +154,7 @@ public:
     void set_user_prop_diseq(UserPropagatorTheory::DiseqCallback cb);
     void set_user_prop_created(UserPropagatorTheory::CreatedCallback cb);
     void set_user_prop_decide(UserPropagatorTheory::DecideCallback cb);
+    void set_user_prop_on_binding(UserPropagatorTheory::OnBindingCallback cb);
     void register_user_prop_expr(Term* e);
     void register_user_prop_created_fun(FunctionSymbol* fn);
     std::vector<GetValueResult> get_value(std::span<Term* const> terms) override;
@@ -208,6 +211,13 @@ public:
     LBool get_consequences(std::span<Term* const> assumptions,
                            std::span<Term* const> variables,
                            std::vector<Term*>& out_consequences) override;
+    // White-box lookahead cubing on the core CDCL(T) engine (Z3 smt_lookahead equivalent).
+    // Returns std::nullopt when the active logic requires a non-Core fallback (e.g. FastBV/FP).
+    // Otherwise returns true if satisfiable cubes were generated, or false if UNSAT.
+    std::optional<bool> generate_cubes(std::span<Term* const> vars,
+                                       uint32_t cutoff,
+                                       std::vector<std::vector<Term*>>& out_cubes,
+                                       std::vector<Term*>* out_split_vars = nullptr);
     void reset() override;
     void reset_assertions() override;
     void register_named_term(std::string_view name, Term* term) override;
@@ -462,6 +472,7 @@ private:
         UserPropagatorTheory::DiseqCallback diseq_eh;
         UserPropagatorTheory::CreatedCallback created_eh;
         UserPropagatorTheory::DecideCallback decide_eh;
+        UserPropagatorTheory::OnBindingCallback on_binding_eh;
         std::vector<Term*> watched_exprs;
         std::vector<FunctionSymbol*> created_funs;
     };
@@ -471,6 +482,8 @@ private:
     std::unordered_map<Literal, Term*, LiteralHash> assump_lit_to_term_;
     std::vector<std::pair<Term*, Term*>> initial_values_;
     std::vector<size_t> initial_value_marks_;
+    std::vector<Term*> preferred_formulas_;
+    std::vector<size_t> preferred_marks_;
     std::vector<RecFunDef> rec_fun_defs_;
     std::vector<size_t> rec_fun_def_marks_;
     std::vector<Term*> rec_fun_axioms_;

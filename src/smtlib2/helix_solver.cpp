@@ -193,6 +193,14 @@ void HelixSolver::reapply_user_prop_to_engine() {
     if (saved_uprop_.diseq_eh) user_prop_->set_diseq_cb(saved_uprop_.diseq_eh);
     if (saved_uprop_.created_eh) user_prop_->set_created_cb(saved_uprop_.created_eh);
     if (saved_uprop_.decide_eh) user_prop_->set_decide_cb(saved_uprop_.decide_eh);
+    if (saved_uprop_.on_binding_eh) {
+        user_prop_->set_on_binding_cb(saved_uprop_.on_binding_eh);
+        if (quant_) {
+            quant_->set_on_binding_cb([this](Term* q, Term* inst) {
+                return user_prop_ ? user_prop_->invoke_on_binding(q, inst) : true;
+            });
+        }
+    }
     for (FunctionSymbol* fn : saved_uprop_.created_funs) user_prop_->register_created_fun(fn);
     for (Term* e : saved_uprop_.watched_exprs) user_prop_->register_expr(e);
 }
@@ -243,6 +251,20 @@ void HelixSolver::set_user_prop_created(UserPropagatorTheory::CreatedCallback cb
 void HelixSolver::set_user_prop_decide(UserPropagatorTheory::DecideCallback cb) {
     saved_uprop_.decide_eh = std::move(cb);
     if (user_prop_) user_prop_->set_decide_cb(saved_uprop_.decide_eh);
+}
+
+void HelixSolver::set_user_prop_on_binding(UserPropagatorTheory::OnBindingCallback cb) {
+    saved_uprop_.on_binding_eh = std::move(cb);
+    if (user_prop_) user_prop_->set_on_binding_cb(saved_uprop_.on_binding_eh);
+    if (quant_) {
+        if (saved_uprop_.on_binding_eh) {
+            quant_->set_on_binding_cb([this](Term* q, Term* inst) {
+                return user_prop_ ? user_prop_->invoke_on_binding(q, inst) : true;
+            });
+        } else {
+            quant_->set_on_binding_cb(nullptr);
+        }
+    }
 }
 
 void HelixSolver::register_user_prop_expr(Term* e) {
@@ -721,6 +743,7 @@ void HelixSolver::push(uint32_t levels) {
         named_assertion_marks_.push_back(named_assertions_.size());
         named_term_marks_.push_back(named_term_order_.size());
         initial_value_marks_.push_back(initial_values_.size());
+        preferred_marks_.push_back(preferred_formulas_.size());
         rec_fun_def_marks_.push_back(rec_fun_defs_.size());
         rec_fun_axiom_marks_.push_back(rec_fun_axioms_.size());
         fp_rel_marks_.push_back(fp_rels_order_.size());
@@ -779,6 +802,10 @@ void HelixSolver::pop(uint32_t levels) {
         if (!initial_value_marks_.empty()) {
             initial_values_.resize(initial_value_marks_.back());
             initial_value_marks_.pop_back();
+        }
+        if (!preferred_marks_.empty()) {
+            preferred_formulas_.resize(preferred_marks_.back());
+            preferred_marks_.pop_back();
         }
         size_t rdm = rec_fun_def_marks_.back();
         rec_fun_def_marks_.pop_back();
@@ -896,6 +923,22 @@ void HelixSolver::set_initial_value(Term* var, Term* value) {
     }
     initial_values_.emplace_back(var, value);
     if (opt_ctx_ && hooks.opt_set_initial_value) hooks.opt_set_initial_value(opt_ctx_, var, value);
+}
+
+void HelixSolver::prefer(Term* formula) {
+    ensure_logic();
+    if (!formula || !formula->sort()->real_sort()->is_bool_sort()) {
+        throw SMTLIBException("prefer requires a Boolean formula");
+    }
+    preferred_formulas_.push_back(formula);
+}
+
+void HelixSolver::reset_preferences() {
+    if (stack_level_ > 0) {
+        throw SMTLIBException("reset-preferences can only be invoked at base level");
+    }
+    preferred_formulas_.clear();
+    preferred_marks_.clear();
 }
 
 LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* const> assumptions) {
@@ -1043,9 +1086,10 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         }
     }
 
+    const bool has_prefs = !preferred_formulas_.empty() || !initial_values_.empty();
     if (core_deferred_) {
-        flush_core_deferred(!has_assumptions || assumptions.empty());
-    } else if (core_preproc_applied_ && has_assumptions && !assumptions.empty()) {
+        flush_core_deferred((!has_assumptions || assumptions.empty()) && !has_prefs);
+    } else if (core_preproc_applied_ && ((has_assumptions && !assumptions.empty()) || has_prefs)) {
         resync_assertions_to_engine(assertions_.size());
     }
 
@@ -1063,13 +1107,24 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         engine_->set_assumptions(std::move(lits));
     }
 
-    for (const auto& [var, val] : initial_values_) {
-        Term* hint = var->sort()->is_bool_sort() ? var : theory_.mk_eq(var, val);
-        Literal l = clausifier_->to_literal(hint);
-        if (l.is_null()) continue;
-        bool want_true = !var->sort()->is_bool_sort() || val == theory_.true_term();
-        // preferred_sign == true selects the negative polarity of the atom.
-        engine_->set_preferred_sign(l.get_atom(), want_true ? l.is_negated() : !l.is_negated());
+    engine_->clear_preferred_literals();
+    if (has_prefs && !options_.produce_proofs() && !options_.produce_interpolants()) {
+        std::vector<Literal> pref_lits;
+        pref_lits.reserve(preferred_formulas_.size() + initial_values_.size());
+        for (Term* pf : preferred_formulas_) {
+            Literal l = clausifier_->to_literal(pf);
+            if (!l.is_null()) pref_lits.push_back(l);
+        }
+        for (const auto& [var, val] : initial_values_) {
+            Term* hint = var->sort()->real_sort()->is_bool_sort() ? var : theory_.mk_eq(var, val);
+            Literal l = clausifier_->to_literal(hint);
+            if (l.is_null()) continue;
+            bool want_true = !var->sort()->real_sort()->is_bool_sort() || val == theory_.true_term();
+            pref_lits.push_back(want_true ? l : l.negate());
+        }
+        if (!pref_lits.empty()) {
+            engine_->set_preferred_literals(std::move(pref_lits));
+        }
     }
 
     if (quant_) {
@@ -1165,6 +1220,8 @@ std::vector<Term*> HelixSolver::get_assertions() const {
 void HelixSolver::reset() {
     initial_values_.clear();
     initial_value_marks_.clear();
+    preferred_formulas_.clear();
+    preferred_marks_.clear();
     assertions_.clear();
     assertion_names_.clear();
     assertion_marks_.clear();
@@ -1217,6 +1274,8 @@ void HelixSolver::reset() {
 void HelixSolver::reset_assertions() {
     initial_values_.clear();
     initial_value_marks_.clear();
+    preferred_formulas_.clear();
+    preferred_marks_.clear();
     assertions_.clear();
     assertion_names_.clear();
     assertion_marks_.clear();

@@ -2083,6 +2083,7 @@ DlResult DiffLogicSolver::solve(std::span<Term* const> assertions,
     impl_->eng->set_theory_aware_branching(theory_aware_branching_);
     impl_->eng->backtrack_all();
     impl_->eng->clear_assumptions();
+    impl_->eng->clear_preferred_literals();
     impl_->assump_lit_to_term.clear();
     impl_->assump_orig_indices.clear();
 
@@ -2186,6 +2187,37 @@ DlResult DiffLogicSolver::solve(std::span<Term* const> assertions,
             impl_->assump_orig_indices.push_back(static_cast<uint32_t>(i));
         }
         if (!alits.empty()) impl_->eng->set_assumptions(std::move(alits));
+    }
+
+    if (!preferred_terms_.empty()) {
+        std::vector<Literal> plits;
+        plits.reserve(preferred_terms_.size());
+        for (Term* raw_p : preferred_terms_) {
+            Term* t = normalize_term(raw_p);
+            if (!t) continue;
+            const size_t saved_vars = impl_->id_to_var.size();
+            std::unordered_set<Term*, TermPtrHash, TermPtrEq> pvis;
+            Impl::ProfileStats pst;
+            if (!impl_->validate_term(t, pvis, pst)) {
+                while (impl_->id_to_var.size() > saved_vars) {
+                    impl_->var_ids.erase(impl_->id_to_var.back());
+                    impl_->id_to_var.pop_back();
+                }
+                continue;
+            }
+            impl_->ensure_matrix_dim();
+            if (impl_->overflowed()) {
+                reset();
+                return DlResult::UNSUPPORTED;
+            }
+            Literal pl = impl_->encode(t);
+            if (!pl.is_null() && pl != impl_->true_lit && pl != impl_->false_lit) {
+                plits.push_back(pl);
+            }
+        }
+        if (!plits.empty()) {
+            impl_->eng->set_preferred_literals(std::move(plits));
+        }
     }
 
     bool sat = impl_->eng->solve();

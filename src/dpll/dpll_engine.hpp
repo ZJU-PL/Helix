@@ -163,6 +163,15 @@ public:
                                        std::vector<FixedConsequence>& out_fixed,
                                        uint32_t chunk_size = 100);
 
+    // Z3-style white-box lookahead cubing (src/dpll/dpll_lookahead.cpp)
+    Literal lookahead_choose(std::span<const Literal> candidate_lits,
+                             uint32_t budget,
+                             bool& out_unsat);
+    bool run_lookahead_cubes(std::span<const Literal> candidate_lits,
+                             uint32_t max_depth,
+                             uint32_t budget,
+                             std::vector<std::vector<Literal>>& out_cubes);
+
     // State queries
     bool is_unsat() const noexcept { return unsat_; }
     Clause* get_proof() const noexcept { return unsat_clause_; }
@@ -188,6 +197,8 @@ public:
     bool is_false(Literal lit) const noexcept { return lit.get_atom()->is_false(lit); }
     bool is_undecided(Literal lit) const noexcept { return lit.get_atom()->is_undecided(); }
     void set_preferred_sign(DPLLAtom* a, bool neg) noexcept { a->preferred_sign = neg; }
+    void set_preferred_literals(std::vector<Literal> lits);
+    void clear_preferred_literals() noexcept;
     void bump_atom_activity(DPLLAtom* a);
 
     // Statistics
@@ -335,6 +346,11 @@ private:
     // Assumptions
     std::vector<Literal> assumptions_;
     std::vector<Literal> unsat_assumptions_;
+
+    // Ordered soft preference literals (for `(prefer ...)` and `(set-initial-value ...)`)
+    std::vector<Literal> preferred_lits_;
+    size_t pref_head_ = 0;
+    std::vector<size_t> pref_head_marks_;
 
     std::vector<std::string> core_id_to_name_;
     std::unordered_map<std::string, uint32_t, StringHash, std::equal_to<>> core_name_to_id_;

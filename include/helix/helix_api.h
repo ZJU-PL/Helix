@@ -1050,6 +1050,8 @@ HELIX_API Helix_ast_vector Helix_solver_cube(Helix_context c, Helix_solver s, He
                                              unsigned backtrack_level);
 HELIX_API Helix_string Helix_solver_to_dimacs_string(Helix_context c, Helix_solver s, bool include_names);
 HELIX_API void Helix_solver_set_initial_value(Helix_context c, Helix_solver s, Helix_ast v, Helix_ast val);
+HELIX_API void Helix_solver_prefer(Helix_context c, Helix_solver s, Helix_ast formula);
+HELIX_API void Helix_solver_reset_preferences(Helix_context c, Helix_solver s);
 HELIX_API void Helix_solver_solve_for(Helix_context c, Helix_solver s, Helix_ast_vector variables,
                                       Helix_ast_vector terms, Helix_ast_vector guards);
 HELIX_API void Helix_solver_import_model_converter(Helix_context c, Helix_solver src, Helix_solver dst);
@@ -1073,6 +1075,7 @@ typedef void (*Helix_final_eh)(void* user_ctx, Helix_solver_callback cb);
 typedef void (*Helix_eq_eh)(void* user_ctx, Helix_solver_callback cb, Helix_ast lx, Helix_ast ly);
 typedef void (*Helix_created_eh)(void* user_ctx, Helix_solver_callback cb, Helix_ast t);
 typedef void (*Helix_decide_eh)(void* user_ctx, Helix_solver_callback cb, Helix_ast t, unsigned idx, bool phase);
+typedef bool (*Helix_on_binding_eh)(void* user_ctx, Helix_solver_callback cb, Helix_ast q, Helix_ast inst);
 
 HELIX_API void Helix_solver_propagate_init(Helix_context c, Helix_solver s,
                                            void* user_ctx,
@@ -1085,6 +1088,7 @@ HELIX_API void Helix_solver_propagate_eq(Helix_context c, Helix_solver s, Helix_
 HELIX_API void Helix_solver_propagate_diseq(Helix_context c, Helix_solver s, Helix_eq_eh diseq_eh);
 HELIX_API void Helix_solver_propagate_created(Helix_context c, Helix_solver s, Helix_created_eh created_eh);
 HELIX_API void Helix_solver_propagate_decide(Helix_context c, Helix_solver s, Helix_decide_eh decide_eh);
+HELIX_API void Helix_solver_propagate_on_binding(Helix_context c, Helix_solver s, Helix_on_binding_eh on_binding_eh);
 HELIX_API void Helix_solver_propagate_register(Helix_context c, Helix_solver s, Helix_ast e);
 HELIX_API void Helix_solver_propagate_register_cb(Helix_context c, Helix_solver_callback cb, Helix_ast e);
 HELIX_API bool Helix_solver_propagate_consequence(Helix_context c, Helix_solver_callback cb,

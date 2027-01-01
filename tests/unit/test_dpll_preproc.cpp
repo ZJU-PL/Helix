@@ -776,6 +776,189 @@ static void test_get_consequences_whitebox_and_fallback() {
     ++g_passed;
 }
 
+static void test_prefer_and_initial_values() {
+    auto run_script = [](const std::string& input) -> std::string {
+        HelixSolver solver;
+        std::ostringstream oss;
+        SMTLIB2Parser parser(solver, solver.options(), oss);
+        parser.parse_string(input);
+        return oss.str();
+    };
+
+    // 1. Ordered (prefer ...) + (reset-preferences) on disjunctive QF_LIA + conflicting first preference
+    {
+        std::string out = run_script(R"(
+            (set-logic QF_LIA)
+            (set-option :produce-models true)
+            (declare-const x Int)
+            (declare-const y Int)
+            (assert (or (= x 1) (= x 2) (= x 3)))
+            (assert (and (<= 0 y) (<= y 10)))
+            (prefer (= x 3))
+            (prefer (= y 99))
+            (prefer (= y 6))
+            (check-sat)
+            (get-value (x y))
+            (reset-preferences)
+            (prefer (= x 2))
+            (check-sat)
+            (get-value (x))
+        )");
+        CHECK(out.find("sat\n((x 3)\n (y 6))\nsat\n((x 2))\n") == 0);
+    }
+
+    // 2. DiffLogic (QF_IDL / QF_RDL) native (set-initial-value ...) + (prefer ...)
+    {
+        std::string idl_out = run_script(R"(
+            (set-logic QF_IDL)
+            (set-option :produce-models true)
+            (declare-const x Int)
+            (declare-const y Int)
+            (assert (and (<= 0 x) (<= x 20)))
+            (assert (or (= y 1) (= y 4)))
+            (set-initial-value x 17)
+            (prefer (= y 4))
+            (check-sat)
+            (get-value (x y))
+        )");
+        CHECK(idl_out.find("sat\n((x 17)\n (y 4))\n") == 0);
+
+        std::string rdl_out = run_script(R"(
+            (set-logic QF_RDL)
+            (set-option :produce-models true)
+            (declare-const r Real)
+            (assert (and (<= 0.0 r) (<= r 10.0)))
+            (set-initial-value r 3.5)
+            (check-sat)
+            (get-value (r))
+        )");
+        CHECK(rdl_out.find("sat\n((r (/ 7.0 2.0)))\n") == 0);
+    }
+
+    // 3. Preferences must NEVER fool get-consequences into falsely marking unfixed vars as fixed!
+    {
+        std::string csq_out = run_script(R"(
+            (set-logic QF_LIA)
+            (declare-const x Int)
+            (declare-const y Int)
+            (assert (or (= x 1) (= x 3)))
+            (assert (= y 5))
+            (prefer (= x 3))
+            (get-consequences () (x y))
+        )");
+        CHECK(csq_out == "sat\n((= y 5))\n");
+    }
+
+    // 4. Scoped push/pop of preferences & error when reset-preferences called inside scope
+    {
+        std::string scope_out = run_script(R"(
+            (set-logic QF_LIA)
+            (set-option :produce-models true)
+            (declare-const x Int)
+            (assert (or (= x 1) (= x 2)))
+            (push 1)
+            (prefer (= x 2))
+            (check-sat)
+            (get-value (x))
+            (reset-preferences)
+            (pop 1)
+            (prefer (= x 1))
+            (check-sat)
+            (get-value (x))
+        )");
+        CHECK(scope_out.find("sat\n((x 2))\n(error \"reset-preferences can only be invoked at base level\")\nsat\n((x 1))\n") == 0);
+    }
+
+    std::cout << "[PASS] test_prefer_and_initial_values\n";
+    ++g_passed;
+}
+
+static void test_whitebox_lookahead_cubes() {
+    // 1. Auto-cubing over theory atoms (empty vars!) on QF_LIA + failed-literal pruning
+    {
+        HelixSolver s;
+        s.set_logic("QF_LIA");
+        Theory& th = s.theory();
+        Sort* bs = th.bool_sort();
+        Sort* is = th.int_sort();
+        auto mk_bool = [&](const char* nm) { return th.term(th.declare_fun(nm, {}, bs)); };
+        auto mk_int = [&](const char* nm) { return th.term(th.declare_fun(nm, {}, is)); };
+        Sort* i2[2] = {is, is};
+        FunctionSymbol* leq = th.get_function(smtlib::LEQ, i2);
+        FunctionSymbol* geq = th.get_function(smtlib::GEQ, i2);
+
+        Term* p = mk_bool("p");
+        Term* q = mk_bool("q");
+        Term* x = mk_int("x");
+        Term* y = mk_int("y");
+        Term* zero = th.numeral(0, is);
+        Term* ten = th.numeral(10, is);
+
+        Term* x_le_0 = th.term(leq, x, zero);
+        Term* x_ge_10 = th.term(geq, x, ten);
+        Term* y_le_0 = th.term(leq, y, zero);
+        Term* y_ge_10 = th.term(geq, y, ten);
+
+        // `p` is a failed literal: (p => q) /\ (p => ~q) forces ~p!
+        s.assert_term(th.mk_implies(p, q));
+        s.assert_term(th.mk_implies(p, th.mk_not(q)));
+        s.assert_term(th.mk_or(x_le_0, x_ge_10));
+        s.assert_term(th.mk_or(y_le_0, y_ge_10));
+        s.assert_term(th.mk_not(th.mk_and(x_le_0, y_le_0)));
+
+        std::vector<std::vector<Term*>> cubes;
+        std::vector<Term*> split_vars;
+        auto res = s.generate_cubes({}, /*cutoff=*/2u, cubes, &split_vars);
+        CHECK(res.has_value() && *res);
+        CHECK(cubes.size() >= 2 && cubes.size() <= 4);
+        CHECK(!split_vars.empty());
+
+        // Verify: (a) F /\ not(\/ cubes) is UNSAT (partition covers ALL models of F),
+        //         (b) every cube is SAT with F, and (c) failed literal `p` never appears positively!
+        std::vector<Term*> cube_conjs;
+        for (const auto& cb : cubes) {
+            Term* conj = cb.empty() ? static_cast<Term*>(th.true_term())
+                                    : (cb.size() == 1 ? cb[0] : th.mk_and(cb));
+            cube_conjs.push_back(conj);
+            for (Term* l : cb) {
+                CHECK(l != p);
+            }
+            s.push(1);
+            s.assert_term(conj);
+            CHECK(s.check_sat() == LBool::SAT);
+            s.pop(1);
+        }
+        Term* disj = (cube_conjs.size() == 1) ? cube_conjs[0] : th.mk_or(cube_conjs);
+        s.push(1);
+        s.assert_term(th.mk_not(disj));
+        CHECK(s.check_sat() == LBool::UNSAT);
+        s.pop(1);
+
+        // Verify clean solver restoration after cubing
+        CHECK(s.check_sat() == LBool::SAT);
+    }
+
+    // 2. UNSAT formula yields false / 0 cubes
+    {
+        HelixSolver s;
+        s.set_logic("QF_LIA");
+        Theory& th = s.theory();
+        Sort* is = th.int_sort();
+        Term* x = th.term(th.declare_fun("ux", {}, is));
+        Sort* i2[2] = {is, is};
+        FunctionSymbol* lt = th.get_function(smtlib::LT, i2);
+        FunctionSymbol* gt = th.get_function(smtlib::GT, i2);
+        s.assert_term(th.term(lt, x, th.numeral(0, is)));
+        s.assert_term(th.term(gt, x, th.numeral(5, is)));
+        std::vector<std::vector<Term*>> cubes;
+        auto res = s.generate_cubes({}, 2u, cubes);
+        CHECK(res.has_value() && !*res && cubes.empty());
+    }
+
+    std::cout << "[PASS] test_whitebox_lookahead_cubes\n";
+    ++g_passed;
+}
+
 int run_dpll_preproc_tests() {
     test_truth_table3();
     test_dpll_binary_watches_and_pop();
@@ -786,6 +969,8 @@ int run_dpll_preproc_tests() {
     test_tidy_quantifiers();
     test_dpll_timeout_during_final_check();
     test_get_consequences_whitebox_and_fallback();
+    test_prefer_and_initial_values();
+    test_whitebox_lookahead_cubes();
     std::cout << "All " << g_passed << " dpll/preproc tests passed!\n";
     return 0;
 }

@@ -225,6 +225,7 @@ struct solver_ref final : public object {
         Helix_eq_eh diseq_eh = nullptr;
         Helix_created_eh created_eh = nullptr;
         Helix_decide_eh decide_eh = nullptr;
+        Helix_on_binding_eh on_binding_eh = nullptr;
         size_t synced_funs = 0;
     };
     std::unique_ptr<user_prop_bridge> uprop;

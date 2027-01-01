@@ -598,4 +598,79 @@ LBool HelixSolver::get_consequences(std::span<Term* const> assumptions,
     return record_check_sat_result(final_res);
 }
 
+std::optional<bool> HelixSolver::generate_cubes(std::span<Term* const> vars,
+                                                uint32_t cutoff,
+                                                std::vector<std::vector<Term*>>& out_cubes,
+                                                std::vector<Term*>* out_split_vars) {
+    out_cubes.clear();
+    if (out_split_vars) out_split_vars->clear();
+    ensure_logic();
+
+    // Non-Core logics (BV, FP, HORN) delegate to caller's fallback.
+    if (bv_deferred_ || chc_deferred_ ||
+        theory_.logic().is_bit_vector() || theory_.logic().is_floating_point() ||
+        theory_.logic().name() == "HORN") {
+        return std::nullopt;
+    }
+
+    // Flush deferred assertions into Core DPLLEngine without core preprocessing so all
+    // user variables and theory atoms remain directly inspectable.
+    if (core_deferred_) {
+        flush_core_deferred(/*allow_preproc=*/false);
+    } else if (core_preproc_applied_) {
+        resync_assertions_to_engine(assertions_.size());
+    }
+
+    if (!engine_) return std::nullopt;
+    if (engine_->is_unsat()) return false;
+
+    // Wrap cubing in a clean push/pop scope so temporary failed-literal learnt clauses
+    // and newly internalized candidate atoms never pollute the user's solver state.
+    push(1);
+    struct PopGuard {
+        HelixSolver& s;
+        ~PopGuard() { s.pop(1); }
+    } pop_guard{*this};
+
+    engine_->clear_assumptions();
+    if (!engine_->propagate() || engine_->is_unsat()) {
+        return false;
+    }
+
+    std::vector<Literal> cand_lits;
+    cand_lits.reserve(vars.size());
+    for (Term* raw_v : vars) {
+        Term* v = strip_annotations(raw_v);
+        if (!v || !v->sort()->real_sort()->is_bool_sort()) continue;
+        Literal l = clausifier_->to_literal(v);
+        if (!l.is_null()) {
+            if (l.get_atom()->index_in_engine < 0) engine_->add_atom(l.get_atom());
+            cand_lits.push_back(l);
+        }
+    }
+
+    const uint32_t depth = (cutoff == UINT32_MAX) ? 2u : std::min<uint32_t>(cutoff, 8u);
+    std::vector<std::vector<Literal>> raw_cubes;
+    if (!engine_->run_lookahead_cubes(cand_lits, depth, /*budget=*/2000u, raw_cubes)) {
+        return false;
+    }
+
+    std::unordered_set<Term*, TermPtrHash, TermPtrEq> seen_split;
+    out_cubes.reserve(raw_cubes.size());
+    for (const auto& rc : raw_cubes) {
+        std::vector<Term*> tc;
+        tc.reserve(rc.size());
+        for (Literal l : rc) {
+            Term* atom_t = l.get_atom() ? l.get_atom()->get_smt_formula(theory_) : nullptr;
+            if (!atom_t) continue;
+            if (out_split_vars && seen_split.insert(atom_t).second) {
+                out_split_vars->push_back(atom_t);
+            }
+            tc.push_back(l.is_negated() ? theory_.mk_not(atom_t) : atom_t);
+        }
+        out_cubes.push_back(std::move(tc));
+    }
+    return !out_cubes.empty();
+}
+
 } // namespace helix

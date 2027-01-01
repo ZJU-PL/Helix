@@ -1689,6 +1689,15 @@ public:
     void set_initial_value(const expr& var, bool b) {
         set_initial_value(var, ctx().bool_val(b));
     }
+    void prefer(const expr& formula) {
+        check_context(*this, formula);
+        Helix_solver_prefer(ctx(), s_, formula);
+        check_error();
+    }
+    void reset_preferences() {
+        Helix_solver_reset_preferences(ctx(), s_);
+        check_error();
+    }
     void solve_for(const expr_vector& vars, expr_vector& terms, expr_vector& guards) {
         expr_vector variables(ctx());
         for (unsigned i = 0; i < vars.size(); ++i) {
@@ -1852,6 +1861,13 @@ class user_propagator_base {
             self->next_split(et, idx, phase ? HELIX_L_TRUE : HELIX_L_FALSE);
         }
     }
+    static bool on_binding_cb(void* ctx, Helix_solver_callback cb, Helix_ast q, Helix_ast inst) {
+        auto* self = static_cast<user_propagator_base*>(ctx);
+        self->cb_ = cb;
+        expr eq(*self->c_, q);
+        expr ei(*self->c_, inst);
+        return self->on_binding(eq, ei);
+    }
 
 public:
     explicit user_propagator_base(solver* s) : s_(s), c_(&s->ctx()) {
@@ -1871,6 +1887,7 @@ public:
     virtual void diseq(expr const&, expr const&) {}
     virtual void created(expr const&) {}
     virtual void decide(expr&, unsigned&, bool&) {}
+    virtual bool on_binding(expr const&, expr const&) { return true; }
 
     void register_fixed() {
         if (s_) Helix_solver_propagate_fixed(*c_, *s_, fixed_cb);
@@ -1889,6 +1906,9 @@ public:
     }
     void register_decide() {
         if (s_) Helix_solver_propagate_decide(*c_, *s_, decide_cb);
+    }
+    void register_on_binding() {
+        if (s_) Helix_solver_propagate_on_binding(*c_, *s_, on_binding_cb);
     }
 
     void add(expr const& e) {

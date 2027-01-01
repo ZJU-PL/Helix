@@ -192,6 +192,18 @@ public:
         out_consequences.clear();
         throw UnsupportedOperationException("get-consequences is not supported");
     }
+    virtual void set_initial_value(Term* var, Term* value) {
+        (void)var;
+        (void)value;
+        throw UnsupportedOperationException("set-initial-value is not supported");
+    }
+    virtual void prefer(Term* formula) {
+        (void)formula;
+        throw UnsupportedOperationException("prefer is not supported");
+    }
+    virtual void reset_preferences() {
+        throw UnsupportedOperationException("reset-preferences is not supported");
+    }
     virtual std::string echo(const std::string& msg) { return msg; }
     virtual void reset() = 0;
     virtual void reset_assertions() = 0;
