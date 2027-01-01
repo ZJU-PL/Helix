@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <deque>
+#include <numeric>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -271,15 +272,364 @@ struct BlockBranch {
     ReId ry = kInvalidRe;
 };
 
-// Parse a PCP invariant disjunct list into (has_incomp, vector<BlockBranch>) over (x, y).
+struct PairConstBranch {
+    UString x;
+    UString y;
+};
+
+struct SuffixBranch {
+    bool x_ahead = true; // true: X = Y ++ s, false: Y = X ++ s
+    uint32_t min_len = 1;
+    uint32_t mod_m = 1;  // <= 1 means no modular constraint
+    uint32_t mod_r = 0;
+    ReId suf_re = kInvalidRe;
+};
+
+struct KmpStateEntry {
+    UString kx;
+    UString ky;
+    int64_t min_diff = 1;
+};
+
+struct KmpCountBranch {
+    UString u;
+    UString marker; // single char not occurring in u or any tile
+    bool y_minus_x = true;
+    std::vector<KmpStateEntry> states;
+};
+
+struct ParsedPcpInv {
+    bool has_incomp = false;
+    std::vector<BlockBranch> blocks;
+    std::vector<PairConstBranch> consts;
+    std::vector<SuffixBranch> suffixes;
+    std::vector<KmpCountBranch> kmp_counts;
+};
+
+ReId mk_len_filter_re(SymbolicDerive& derive, uint32_t min_len, uint32_t mod_m, uint32_t mod_r) {
+    if (mod_m <= 1) {
+        if (min_len == 0) return kReAll;
+        ReId head = derive.mk_loop(kReAllChar, min_len, min_len);
+        return derive.mk_concat(head, kReAll);
+    }
+    const uint32_t cur_mod = min_len % mod_m;
+    const uint32_t pad = (mod_r + mod_m - cur_mod) % mod_m;
+    const uint32_t first_len = min_len + pad;
+    ReId head = (first_len == 0) ? kReEps : derive.mk_loop(kReAllChar, first_len, first_len);
+    ReId step = derive.mk_loop(kReAllChar, mod_m, mod_m);
+    return derive.mk_concat(head, derive.mk_star(step));
+}
+
+bool matches_len_filter(size_t len, uint32_t min_len, uint32_t mod_m, uint32_t mod_r) {
+    if (len < min_len) return false;
+    if (mod_m <= 1) return true;
+    return (len % mod_m) == (mod_r % mod_m);
+}
+
+// Compute all non-empty proper prefixes of `u` and execute greedy left-to-right
+// non-overlapping scan (equivalent to `str.replace_all(w, u, marker)`).
+std::pair<UString, int64_t> kmp_scan_nonov(const UString& u, const UString& init_st, const UString& w) {
+    const size_t ulen = u.size();
+    UString st = init_st;
+    int64_t count = 0;
+    for (size_t i = 0; i < w.size(); ++i) {
+        uint32_t ch = w[i];
+        UString s = st.concat(UString(std::span<const uint32_t>(&ch, 1)));
+        if (s == u) {
+            st = UString{};
+            ++count;
+        } else {
+            UString next_st;
+            const size_t lim = std::min(s.size(), ulen - 1);
+            for (size_t k = lim; k > 0; --k) {
+                if (s.substr(s.size() - k, k) == u.substr(0, k)) {
+                    next_st = u.substr(0, k);
+                    break;
+                }
+            }
+            st = std::move(next_st);
+        }
+    }
+    return {st, count};
+}
+
+// Exact regular language on `M(w) = str.replace_all(w, u, marker)` recognizing
+// words whose KMP unmatched suffix state equals proper prefix `p` of `u`.
+ReId build_kmp_state_re(SymbolicDerive& derive, const UString& u, const UString& p) {
+    ReId pos = p.empty() ? kReAll : derive.mk_concat(kReAll, derive.mk_string(p));
+    std::vector<ReId> parts;
+    parts.push_back(pos);
+    for (size_t k = p.size() + 1; k < u.size(); ++k) {
+        UString q = u.substr(0, k);
+        ReId ends_q = derive.mk_concat(kReAll, derive.mk_string(q));
+        parts.push_back(derive.mk_comp(ends_q));
+    }
+    return parts.size() == 1 ? parts[0] : derive.mk_inter(parts);
+}
+
+bool match_kmp_state_prefix(SymbolicDerive& derive,
+                            const UString& u,
+                            ReId re,
+                            UString& out_prefix) {
+    for (size_t k = 0; k < u.size(); ++k) {
+        UString p = u.substr(0, k);
+        ReId expected = build_kmp_state_re(derive, u, p);
+        auto eq = derive.check_equiv(re, expected, 256u);
+        if (eq == true) {
+            out_prefix = std::move(p);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool contains_u(const UString& haystack, const UString& needle) {
+    if (needle.empty() || needle.size() > haystack.size()) return false;
+    for (size_t i = 0; i + needle.size() <= haystack.size(); ++i) {
+        bool ok = true;
+        for (size_t j = 0; j < needle.size(); ++j) {
+            if (haystack[i + j] != needle[j]) { ok = false; break; }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
+bool extract_int_u64(Term* t, uint32_t& out) {
+    t = strip_annotations(t);
+    if (!t || !t->is_constant() || !t->as_const()->is_numeral()) return false;
+    if (t->as_const()->rational().is_negative()) return false;
+    const BigInt& bi = t->as_const()->as_bigint();
+    if (!bi.fits_i64()) return false;
+    int64_t v = bi.to_i64();
+    if (v < 0 || v > UINT32_MAX) return false;
+    out = static_cast<uint32_t>(v);
+    return true;
+}
+
+bool is_len_of(Term* t, Term* target) {
+    t = strip_annotations(t);
+    return t && t->is_application() && t->as_app()->function()->name() == smtlib::STR_LEN &&
+           t->as_app()->num_params() == 1 && strip_annotations(t->as_app()->param(0)) == target;
+}
+
+bool is_diff_len(Term* t, Term* a, Term* b) {
+    t = strip_annotations(t);
+    return t && t->is_application() && t->as_app()->function()->name() == smtlib::MINUS &&
+           t->as_app()->num_params() == 2 &&
+           is_len_of(t->as_app()->param(0), a) && is_len_of(t->as_app()->param(1), b);
+}
+
+bool is_prefixof_term(Term* t, Term* sub, Term* full) {
+    t = strip_annotations(t);
+    return t && t->is_application() && t->as_app()->function()->name() == smtlib::STR_PREFIXOF &&
+           t->as_app()->num_params() == 2 &&
+           strip_annotations(t->as_app()->param(0)) == sub &&
+           strip_annotations(t->as_app()->param(1)) == full;
+}
+
+bool is_replace_all_term(Term* t, Term* target, UString& out_u, UString& out_marker) {
+    t = strip_annotations(t);
+    if (!t || !t->is_application() || t->as_app()->function()->name() != smtlib::STR_REPLACE_ALL ||
+        t->as_app()->num_params() != 3) {
+        return false;
+    }
+    if (strip_annotations(t->as_app()->param(0)) != target) return false;
+    return extract_ustr(t->as_app()->param(1), out_u) &&
+           extract_ustr(t->as_app()->param(2), out_marker) &&
+           out_u.size() >= 2 && out_marker.size() == 1 &&
+           !contains_u(out_u, out_marker);
+}
+
+bool is_removed_len(Term* t, Term* var, UString& out_u, UString& out_marker) {
+    t = strip_annotations(t);
+    if (!t || !t->is_application() || t->as_app()->function()->name() != smtlib::MINUS ||
+        t->as_app()->num_params() != 2) {
+        return false;
+    }
+    if (!is_len_of(t->as_app()->param(0), var)) return false;
+    Term* rhs = strip_annotations(t->as_app()->param(1));
+    if (!rhs || !rhs->is_application() || rhs->as_app()->function()->name() != smtlib::STR_LEN ||
+        rhs->as_app()->num_params() != 1) {
+        return false;
+    }
+    return is_replace_all_term(rhs->as_app()->param(0), var, out_u, out_marker);
+}
+
+bool parse_suffix_branch(SymbolicDerive& derive,
+                         const std::vector<Term*>& conj,
+                         Term* x,
+                         Term* y,
+                         SuffixBranch& out) {
+    bool has_pref = false, has_min = false, has_mod = false, has_re = false;
+    SuffixBranch br;
+    br.mod_m = 1;
+    br.mod_r = 0;
+
+    for (Term* raw : conj) {
+        Term* c = strip_annotations(raw);
+        if (!c || !c->is_application()) return false;
+        std::string_view fn = c->as_app()->function()->name();
+        auto ps = c->as_app()->parameters();
+        if (fn == smtlib::STR_PREFIXOF && ps.size() == 2) {
+            if (is_prefixof_term(c, y, x)) {
+                if (has_pref && !br.x_ahead) return false;
+                br.x_ahead = true; has_pref = true; continue;
+            }
+            if (is_prefixof_term(c, x, y)) {
+                if (has_pref && br.x_ahead) return false;
+                br.x_ahead = false; has_pref = true; continue;
+            }
+            return false;
+        }
+        if (fn == smtlib::GEQ && ps.size() == 2) {
+            uint32_t mv = 0;
+            if (!extract_int_u64(ps[1], mv)) return false;
+            if (is_diff_len(ps[0], x, y)) {
+                if (has_pref && !br.x_ahead) return false;
+                br.x_ahead = true; br.min_len = mv; has_min = true; continue;
+            }
+            if (is_diff_len(ps[0], y, x)) {
+                if (has_pref && br.x_ahead) return false;
+                br.x_ahead = false; br.min_len = mv; has_min = true; continue;
+            }
+            return false;
+        }
+        if (fn == smtlib::EQUALS && ps.size() == 2) {
+            Term* lhs = strip_annotations(ps[0]);
+            uint32_t rv = 0, mv = 0;
+            if (!lhs || !lhs->is_application() || lhs->as_app()->function()->name() != smtlib::MOD ||
+                lhs->as_app()->num_params() != 2 || !extract_int_u64(lhs->as_app()->param(1), mv) ||
+                !extract_int_u64(ps[1], rv) || mv <= 1 || rv >= mv) {
+                return false;
+            }
+            if (is_diff_len(lhs->as_app()->param(0), x, y)) {
+                if (has_pref && !br.x_ahead) return false;
+                br.x_ahead = true; br.mod_m = mv; br.mod_r = rv; has_mod = true; continue;
+            }
+            if (is_diff_len(lhs->as_app()->param(0), y, x)) {
+                if (has_pref && br.x_ahead) return false;
+                br.x_ahead = false; br.mod_m = mv; br.mod_r = rv; has_mod = true; continue;
+            }
+            return false;
+        }
+        if ((fn == smtlib::STR_IN_RE || fn == smtlib::STR_IN_RE_LEGACY) && ps.size() == 2) {
+            Term* sarg = strip_annotations(ps[0]);
+            if (!sarg || !sarg->is_application() ||
+                sarg->as_app()->function()->name() != smtlib::STR_SUBSTR ||
+                sarg->as_app()->num_params() != 3) {
+                return false;
+            }
+            Term* full = strip_annotations(sarg->as_app()->param(0));
+            Term* off = strip_annotations(sarg->as_app()->param(1));
+            Term* len = strip_annotations(sarg->as_app()->param(2));
+            ReId re = derive.compile(ps[1]);
+            if (re == kInvalidRe) return false;
+            if (full == x && is_len_of(off, y) && is_diff_len(len, x, y)) {
+                if (has_pref && !br.x_ahead) return false;
+                br.x_ahead = true; br.suf_re = re; has_re = true; continue;
+            }
+            if (full == y && is_len_of(off, x) && is_diff_len(len, y, x)) {
+                if (has_pref && br.x_ahead) return false;
+                br.x_ahead = false; br.suf_re = re; has_re = true; continue;
+            }
+            return false;
+        }
+        return false;
+    }
+    if (!has_pref || !has_min || !has_re || br.min_len == 0) return false;
+    (void)has_mod;
+    out = br;
+    return true;
+}
+
+bool parse_kmp_state_conj(SymbolicDerive& derive,
+                          const std::vector<Term*>& conj,
+                          Term* x,
+                          Term* y,
+                          UString& out_u,
+                          UString& out_marker,
+                          bool& out_y_minus_x,
+                          KmpStateEntry& out_entry) {
+    bool has_diff = false, has_kx = false, has_ky = false;
+    UString u, marker;
+    bool y_minus_x = true;
+    int64_t min_diff = 0;
+    ReId rx = kInvalidRe, ry = kInvalidRe;
+
+    for (Term* raw : conj) {
+        Term* c = strip_annotations(raw);
+        if (!c || !c->is_application()) return false;
+        std::string_view fn = c->as_app()->function()->name();
+        auto ps = c->as_app()->parameters();
+        if (fn == smtlib::GEQ && ps.size() == 2) {
+            Term* lhs = strip_annotations(ps[0]);
+            uint32_t k = 0;
+            if (!extract_int_u64(ps[1], k) || k == 0) return false;
+            if (!lhs || !lhs->is_application() ||
+                lhs->as_app()->function()->name() != smtlib::MINUS ||
+                lhs->as_app()->num_params() != 2) {
+                return false;
+            }
+            UString u0, m0, u1, m1;
+            if (is_removed_len(lhs->as_app()->param(0), y, u0, m0) &&
+                is_removed_len(lhs->as_app()->param(1), x, u1, m1) &&
+                u0 == u1 && m0 == m1) {
+                y_minus_x = true;
+            } else if (is_removed_len(lhs->as_app()->param(0), x, u0, m0) &&
+                       is_removed_len(lhs->as_app()->param(1), y, u1, m1) &&
+                       u0 == u1 && m0 == m1) {
+                y_minus_x = false;
+            } else {
+                return false;
+            }
+            const uint32_t step = static_cast<uint32_t>(u0.size() - 1);
+            if (step == 0 || (k % step) != 0) return false;
+            u = std::move(u0);
+            marker = std::move(m0);
+            min_diff = static_cast<int64_t>(k / step);
+            has_diff = true;
+            continue;
+        }
+        if ((fn == smtlib::STR_IN_RE || fn == smtlib::STR_IN_RE_LEGACY) && ps.size() == 2) {
+            UString cu, cm;
+            ReId re = derive.compile(ps[1]);
+            if (re == kInvalidRe) return false;
+            if (is_replace_all_term(ps[0], x, cu, cm)) {
+                if (!u.empty() && (cu != u || cm != marker)) return false;
+                u = std::move(cu); marker = std::move(cm);
+                rx = re; has_kx = true; continue;
+            }
+            if (is_replace_all_term(ps[0], y, cu, cm)) {
+                if (!u.empty() && (cu != u || cm != marker)) return false;
+                u = std::move(cu); marker = std::move(cm);
+                ry = re; has_ky = true; continue;
+            }
+            return false;
+        }
+        return false;
+    }
+
+    if (!has_diff || !has_kx || !has_ky || min_diff < 1) return false;
+    UString kx, ky;
+    if (!match_kmp_state_prefix(derive, u, rx, kx) ||
+        !match_kmp_state_prefix(derive, u, ry, ky)) {
+        return false;
+    }
+    out_u = std::move(u);
+    out_marker = std::move(marker);
+    out_y_minus_x = y_minus_x;
+    out_entry = KmpStateEntry{std::move(kx), std::move(ky), min_diff};
+    return true;
+}
+
+// Parse a PCP invariant disjunct list into ParsedPcpInv over (x, y).
 bool parse_pcp_inv(SymbolicDerive& derive,
                    Term* body,
                    Term* x,
                    Term* y,
-                   bool& out_has_incomp,
-                   std::vector<BlockBranch>& out_branches) {
-    out_has_incomp = false;
-    out_branches.clear();
+                   ParsedPcpInv& out) {
+    out = ParsedPcpInv{};
     std::vector<Term*> disjs;
     flatten_disj(body, disjs);
     if (disjs.empty()) return false;
@@ -287,11 +637,65 @@ bool parse_pcp_inv(SymbolicDerive& derive,
         Term* ix = nullptr; Term* iy = nullptr;
         if (match_incomp(d, ix, iy) &&
             ((ix == x && iy == y) || (ix == y && iy == x))) {
-            out_has_incomp = true;
+            out.has_incomp = true;
             continue;
         }
         std::vector<Term*> conj;
         flatten_conj(d, conj);
+        if (conj.empty()) return false;
+
+        // 1. Try concrete pair `(= X "x") /\ (= Y "y")`
+        if (conj.size() == 2) {
+            TermVariable* v0 = nullptr; TermVariable* v1 = nullptr;
+            UString s0, s1;
+            if (match_var_const(conj[0], v0, s0) && match_var_const(conj[1], v1, s1)) {
+                if (v0 == x && v1 == y) {
+                    out.consts.push_back(PairConstBranch{std::move(s0), std::move(s1)});
+                    continue;
+                }
+                if (v0 == y && v1 == x) {
+                    out.consts.push_back(PairConstBranch{std::move(s1), std::move(s0)});
+                    continue;
+                }
+            }
+        }
+
+        // 2. Try SuffixBranch
+        {
+            SuffixBranch sbr;
+            if (parse_suffix_branch(derive, conj, x, y, sbr)) {
+                out.suffixes.push_back(sbr);
+                continue;
+            }
+        }
+
+        // 3. Try KmpCountBranch state entry
+        {
+            UString u, marker;
+            bool y_minus_x = true;
+            KmpStateEntry entry;
+            if (parse_kmp_state_conj(derive, conj, x, y, u, marker, y_minus_x, entry)) {
+                bool merged = false;
+                for (KmpCountBranch& kb : out.kmp_counts) {
+                    if (kb.u == u && kb.marker == marker && kb.y_minus_x == y_minus_x) {
+                        kb.states.push_back(std::move(entry));
+                        merged = true;
+                        break;
+                    }
+                }
+                if (!merged) {
+                    KmpCountBranch kb;
+                    kb.u = std::move(u);
+                    kb.marker = std::move(marker);
+                    kb.y_minus_x = y_minus_x;
+                    kb.states.push_back(std::move(entry));
+                    out.kmp_counts.push_back(std::move(kb));
+                }
+                continue;
+            }
+        }
+
+        // 4. Try Rule A BlockBranch
         bool has_cmp = false;
         BlockBranch br;
         br.rx = kReAll;
@@ -320,9 +724,45 @@ bool parse_pcp_inv(SymbolicDerive& derive,
             return false;
         }
         if (!has_cmp) return false;
-        out_branches.push_back(br);
+        out.blocks.push_back(br);
     }
-    return out_has_incomp || !out_branches.empty();
+    return out.has_incomp || !out.blocks.empty() || !out.consts.empty() ||
+           !out.suffixes.empty() || !out.kmp_counts.empty();
+}
+
+bool pair_satisfies_inv(SymbolicDerive& derive,
+                        const ParsedPcpInv& inv,
+                        const UString& x,
+                        const UString& y) {
+    if (inv.has_incomp && are_prefix_incomparable(x, y)) return true;
+    for (const PairConstBranch& pc : inv.consts) {
+        if (pc.x == x && pc.y == y) return true;
+    }
+    for (const BlockBranch& br : inv.blocks) {
+        const bool len_ok = br.x_gt_y ? (x.size() > y.size()) : (y.size() > x.size());
+        if (len_ok && derive.matches(x, br.rx) && derive.matches(y, br.ry)) return true;
+    }
+    for (const SuffixBranch& sb : inv.suffixes) {
+        const UString& full = sb.x_ahead ? x : y;
+        const UString& pref = sb.x_ahead ? y : x;
+        if (full.size() >= pref.size() && is_prefix_of(pref, full)) {
+            const size_t diff = full.size() - pref.size();
+            if (matches_len_filter(diff, sb.min_len, sb.mod_m, sb.mod_r) &&
+                derive.matches(full.substr(pref.size(), diff), sb.suf_re)) {
+                return true;
+            }
+        }
+    }
+    for (const KmpCountBranch& kb : inv.kmp_counts) {
+        if (contains_u(x, kb.marker) || contains_u(y, kb.marker)) continue;
+        auto [kx, cx] = kmp_scan_nonov(kb.u, UString{}, x);
+        auto [ky, cy] = kmp_scan_nonov(kb.u, UString{}, y);
+        const int64_t diff = kb.y_minus_x ? (cy - cx) : (cx - cy);
+        for (const KmpStateEntry& se : kb.states) {
+            if (se.kx == kx && se.ky == ky && diff >= se.min_diff) return true;
+        }
+    }
+    return false;
 }
 
 // Sound check: does the branch `br` imply either some `dst_br` or `Incomp` after appending `(g, h)`?
@@ -780,58 +1220,416 @@ std::optional<ChcPcpSolver::PcpProblem> ChcPcpSolver::extract_pcp_problem(const 
     return pcp;
 }
 
+bool ChcPcpSolver::check_suffix_closure(SymbolicDerive& derive,
+                                        ReId suf_re,
+                                        uint32_t min_len,
+                                        uint32_t mod_m,
+                                        uint32_t mod_r,
+                                        const UString& g,
+                                        const UString& h,
+                                        uint32_t max_states) {
+    if (suf_re == kInvalidRe) return false;
+    const ReId len_re = mk_len_filter_re(derive, min_len, mod_m, mod_r);
+    const ReId r_eff = derive.mk_inter(suf_re, len_re);
+    const ReId sg = derive.mk_concat(r_eff, derive.mk_string(g));
+
+    // Check that no word in R_eff . g is a strict prefix of h (which would flip sides or match empty).
+    if (!h.empty() && static_cast<size_t>(min_len) + g.size() < h.size()) {
+        std::vector<ReId> strict_prefs;
+        for (size_t k = 0; k < h.size(); ++k) {
+            strict_prefs.push_back(derive.mk_string(h.substr(0, k)));
+        }
+        ReId sp_union = derive.mk_union(strict_prefs);
+        auto empty = derive.is_empty(derive.mk_inter(sg, sp_union), max_states);
+        if (!empty.has_value() || !*empty) return false;
+    }
+
+    // Exact word derivative: { s' | h ++ s' in R_eff . g }.
+    const ReId after_h = derive.derive_word(sg, h);
+    auto inc = derive.check_inclusion(after_h, r_eff, max_states);
+    return inc == true;
+}
+
+namespace {
+
+uint32_t pick_fresh_marker(const std::vector<ChcPcpSolver::Tile>& tiles, const UString& u) {
+    const char* cands = "#$@X!%*_~";
+    for (const char* p = cands; *p; ++p) {
+        UString m = UString::from_ascii(std::string_view(p, 1));
+        if (contains_u(u, m)) continue;
+        bool used = false;
+        for (const auto& t : tiles) {
+            if (contains_u(t.g, m) || contains_u(t.h, m)) { used = true; break; }
+        }
+        if (!used) return static_cast<uint32_t>(static_cast<unsigned char>(*p));
+    }
+    return 0;
+}
+
+// Build candidate token-alphabet suffix regexes directly from tile runs (zero hardcoding).
+std::vector<ReId> build_suffix_candidates(SymbolicDerive& derive,
+                                          const std::vector<ChcPcpSolver::Tile>& tiles) {
+    std::unordered_map<uint32_t, uint32_t> char_run_gcd;
+    auto record_runs = [&](const UString& s) {
+        size_t i = 0;
+        while (i < s.size()) {
+            size_t j = i + 1;
+            while (j < s.size() && s[j] == s[i]) ++j;
+            const uint32_t rlen = static_cast<uint32_t>(j - i);
+            auto it = char_run_gcd.find(s[i]);
+            if (it == char_run_gcd.end()) char_run_gcd[s[i]] = rlen;
+            else it->second = std::gcd(it->second, rlen);
+            i = j;
+        }
+    };
+    for (const auto& t : tiles) {
+        record_runs(t.g);
+        record_runs(t.h);
+    }
+
+    std::vector<ReId> cands;
+    if (!char_run_gcd.empty() && char_run_gcd.size() <= 8) {
+        std::vector<ReId> toks;
+        for (const auto& [cp, d] : char_run_gcd) {
+            std::vector<uint32_t> v(d, cp);
+            toks.push_back(derive.mk_string(UString(std::move(v))));
+        }
+        cands.push_back(derive.mk_plus(toks.size() == 1 ? toks[0] : derive.mk_union(toks)));
+    }
+    cands.push_back(kReAll);
+    return cands;
+}
+
+bool try_find_suffix_branch(SymbolicDerive& derive,
+                            const std::vector<ChcPcpSolver::Tile>& tiles,
+                            const UString& x,
+                            const UString& y,
+                            SuffixBranch& out) {
+    if (are_prefix_incomparable(x, y) || x.size() == y.size()) return false;
+    const bool x_ahead = x.size() > y.size();
+    const UString& full = x_ahead ? x : y;
+    const UString& pref = x_ahead ? y : x;
+    const UString suf = full.substr(pref.size(), full.size() - pref.size());
+
+    // Compute modular step gcd of tile length differences.
+    uint32_t mod_m = 0;
+    for (const auto& t : tiles) {
+        const uint32_t d = static_cast<uint32_t>(
+            t.g.size() > t.h.size() ? t.g.size() - t.h.size() : t.h.size() - t.g.size());
+        mod_m = (mod_m == 0) ? d : std::gcd(mod_m, d);
+    }
+    if (mod_m <= 1) mod_m = 1;
+    const uint32_t mod_r = static_cast<uint32_t>(suf.size() % mod_m);
+    const uint32_t min_len = static_cast<uint32_t>(suf.size());
+
+    auto cands = build_suffix_candidates(derive, tiles);
+    for (ReId r : cands) {
+        if (!derive.matches(suf, r)) continue;
+        // Try both with and without modular filter (prefer simpler when mod_m == 1).
+        std::vector<uint32_t> mods;
+        if (mod_m > 1) mods.push_back(mod_m);
+        mods.push_back(1);
+        for (uint32_t mm : mods) {
+            const uint32_t mr = (mm > 1) ? mod_r : 0;
+            bool all_ok = true;
+            for (const auto& t : tiles) {
+                const UString& tg = x_ahead ? t.g : t.h;
+                const UString& th = x_ahead ? t.h : t.g;
+                if (!ChcPcpSolver::check_suffix_closure(derive, r, min_len, mm, mr, tg, th)) {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if (all_ok) {
+                out = SuffixBranch{x_ahead, min_len, mm, mr, r};
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Mine a sound non-overlapping KMP substring-count difference branch proving
+// c_u(Y) - c_u(X) >= 1 (or X - Y >= 1) forever starting from concrete pair (x0, y0).
+bool try_mine_kmp_count_branch(const std::vector<ChcPcpSolver::Tile>& tiles,
+                               const UString& x0,
+                               const UString& y0,
+                               KmpCountBranch& out,
+                               size_t max_states = 32) {
+    // Collect candidate substrings u from x0 and y0 (2 <= |u| <= 8), preferring shorter.
+    std::vector<UString> cands;
+    auto add_subs = [&](const UString& s) {
+        const size_t max_l = std::min<size_t>(s.size(), 8u);
+        for (size_t l = 2; l <= max_l; ++l) {
+            for (size_t i = 0; i + l <= s.size(); ++i) {
+                UString sub = s.substr(i, l);
+                if (std::find(cands.begin(), cands.end(), sub) == cands.end()) {
+                    cands.push_back(std::move(sub));
+                }
+            }
+        }
+    };
+    add_subs(y0);
+    add_subs(x0);
+    std::sort(cands.begin(), cands.end(), [](const UString& a, const UString& b) {
+        if (a.size() != b.size()) return a.size() < b.size();
+        return to_utf8(a) < to_utf8(b);
+    });
+
+    auto key_of = [](const UString& a, const UString& b) {
+        return to_utf8(a) + "\x01" + to_utf8(b);
+    };
+
+    for (const UString& u : cands) {
+        const uint32_t mcp = pick_fresh_marker(tiles, u);
+        if (mcp == 0) continue;
+        UString marker(std::span<const uint32_t>(&mcp, 1));
+
+        auto [kx0, cx0] = kmp_scan_nonov(u, UString{}, x0);
+        auto [ky0, cy0] = kmp_scan_nonov(u, UString{}, y0);
+        if (cy0 == cx0) continue;
+        const bool y_minus_x = (cy0 > cx0);
+        const int64_t diff0 = y_minus_x ? (cy0 - cx0) : (cx0 - cy0);
+        if (diff0 < 1) continue;
+
+        // SPFA over reachable KMP state pairs tracking minimum achievable margin.
+        std::unordered_map<std::string, size_t> idx_map;
+        std::vector<KmpStateEntry> entries;
+        std::deque<size_t> q;
+
+        const std::string k0 = key_of(kx0, ky0);
+        idx_map[k0] = 0;
+        entries.push_back(KmpStateEntry{kx0, ky0, diff0});
+        q.push_back(0);
+
+        bool ok = true;
+        size_t iters = 0;
+        const size_t max_iters = max_states * tiles.size() * 8 + 64;
+        while (!q.empty() && ok) {
+            if (++iters > max_iters) { ok = false; break; }
+            const size_t id = q.front();
+            q.pop_front();
+            const KmpStateEntry cur = entries[id];
+            for (const auto& t : tiles) {
+                auto [nkx, dx] = kmp_scan_nonov(u, cur.kx, t.g);
+                auto [nky, dy] = kmp_scan_nonov(u, cur.ky, t.h);
+                const int64_t delta = y_minus_x ? (dy - dx) : (dx - dy);
+                const int64_t nd = cur.min_diff + delta;
+                if (nd < 1) { ok = false; break; }
+                const std::string nk = key_of(nkx, nky);
+                auto it = idx_map.find(nk);
+                if (it == idx_map.end()) {
+                    if (entries.size() >= max_states) { ok = false; break; }
+                    size_t nid = entries.size();
+                    idx_map[nk] = nid;
+                    entries.push_back(KmpStateEntry{nkx, nky, nd});
+                    q.push_back(nid);
+                } else if (nd < entries[it->second].min_diff) {
+                    entries[it->second].min_diff = nd;
+                    q.push_back(it->second);
+                }
+            }
+        }
+        if (ok && !entries.empty()) {
+            out = KmpCountBranch{u, marker, y_minus_x, std::move(entries)};
+            return true;
+        }
+    }
+    return false;
+}
+
+Term* mk_pcp_suffix_term(Theory& th, SymbolicDerive& derive, Term* x, Term* y, const SuffixBranch& sb) {
+    Term* full = sb.x_ahead ? x : y;
+    Term* pref = sb.x_ahead ? y : x;
+    Term* lfull = mk_str_app1(th, smtlib::STR_LEN, full);
+    Term* lpref = mk_str_app1(th, smtlib::STR_LEN, pref);
+    Term* sub_ps[2] = {lfull, lpref};
+    Term* diff = th.term(smtlib::MINUS, sub_ps);
+    Term* pref_t = mk_str_app2(th, smtlib::STR_PREFIXOF, pref, full);
+    Term* ge_ps[2] = {diff, th.numeral(static_cast<int64_t>(sb.min_len), th.int_sort())};
+    Term* ge_t = th.term(smtlib::GEQ, ge_ps);
+    Term* sub3[3] = {full, lpref, diff};
+    Term* substr_t = th.term(smtlib::STR_SUBSTR, sub3);
+    Term* in_re_t = mk_str_app2(th, smtlib::STR_IN_RE, substr_t, derive.to_term(sb.suf_re, th));
+    if (sb.mod_m > 1) {
+        Term* mod_ps[2] = {diff, th.numeral(static_cast<int64_t>(sb.mod_m), th.int_sort())};
+        Term* mod_t = th.mk_eq(th.term(smtlib::MOD, mod_ps),
+                               th.numeral(static_cast<int64_t>(sb.mod_r), th.int_sort()));
+        Term* cs[4] = {pref_t, ge_t, mod_t, in_re_t};
+        return th.mk_and(cs);
+    }
+    Term* cs[3] = {pref_t, ge_t, in_re_t};
+    return th.mk_and(cs);
+}
+
+Term* mk_pcp_kmp_terms(Theory& th,
+                       SymbolicDerive& derive,
+                       Term* x,
+                       Term* y,
+                       const KmpCountBranch& kb,
+                       std::vector<Term*>& out_disjs) {
+    Term* u_t = th.string_lit(to_utf8(kb.u));
+    Term* m_t = th.string_lit(to_utf8(kb.marker));
+    Term* rx_args[3] = {x, u_t, m_t};
+    Term* ry_args[3] = {y, u_t, m_t};
+    Term* mx = th.term(smtlib::STR_REPLACE_ALL, rx_args);
+    Term* my = th.term(smtlib::STR_REPLACE_ALL, ry_args);
+    Term* rem_x_ps[2] = {mk_str_app1(th, smtlib::STR_LEN, x), mk_str_app1(th, smtlib::STR_LEN, mx)};
+    Term* rem_y_ps[2] = {mk_str_app1(th, smtlib::STR_LEN, y), mk_str_app1(th, smtlib::STR_LEN, my)};
+    Term* rem_x = th.term(smtlib::MINUS, rem_x_ps);
+    Term* rem_y = th.term(smtlib::MINUS, rem_y_ps);
+    Term* diff_ps[2] = {kb.y_minus_x ? rem_y : rem_x, kb.y_minus_x ? rem_x : rem_y};
+    Term* diff_t = th.term(smtlib::MINUS, diff_ps);
+    const int64_t step = static_cast<int64_t>(kb.u.size() - 1);
+
+    for (const KmpStateEntry& se : kb.states) {
+        Term* ge_ps[2] = {diff_t, th.numeral(step * se.min_diff, th.int_sort())};
+        Term* ge_t = th.term(smtlib::GEQ, ge_ps);
+        ReId r_kx = build_kmp_state_re(derive, kb.u, se.kx);
+        ReId r_ky = build_kmp_state_re(derive, kb.u, se.ky);
+        Term* in_x = mk_str_app2(th, smtlib::STR_IN_RE, mx, derive.to_term(r_kx, th));
+        Term* in_y = mk_str_app2(th, smtlib::STR_IN_RE, my, derive.to_term(r_ky, th));
+        Term* cs[3] = {ge_t, in_x, in_y};
+        out_disjs.push_back(th.mk_and(cs));
+    }
+    return nullptr;
+}
+
+} // namespace
+
 bool ChcPcpSolver::try_solve_pcp(const ChcProblem& prob, ChcSolution& out_sol) {
     auto opt = extract_pcp_problem(prob);
     if (!opt.has_value()) return false;
     const PcpProblem& pcp = *opt;
 
     SymbolicDerive derive;
-    std::vector<BlockBranch> branches;
-    for (const Tile& t : pcp.tiles) {
-        if (are_prefix_incomparable(t.g, t.h)) {
-            continue; // Already starts directly in Incomp(X, Y).
-        }
-        if (t.g.size() == t.h.size()) {
-            return false; // Equal-length compatible tile => g == h (trivial PCP solution!).
-        }
-        BlockBranch br;
-        br.x_gt_y = t.g.size() > t.h.size();
-        br.rx = derive.mk_plus(derive.mk_string(t.g));
-        br.ry = derive.mk_plus(derive.mk_string(t.h));
-        branches.push_back(br);
-    }
-
-    if (branches.empty()) {
-        // Pure Incomp(X, Y) suffices for all tiles!
-    } else {
-        for (const BlockBranch& br : branches) {
-            for (const Tile& t : pcp.tiles) {
-                if (!branch_preserved_or_incomp(derive, br, t.g, t.h, /*has_incomp=*/true, branches)) {
-                    return false;
-                }
-            }
-        }
-    }
-
     Theory& th = *prob.th;
     const RelSym& rel = prob.rels[pcp.rel_id];
     TermVariable* px = rel.canonical_params[0];
     TermVariable* py = rel.canonical_params[1];
 
-    std::vector<Term*> disjs;
-    disjs.push_back(mk_incomp_term(th, px, py));
-    for (const BlockBranch& br : branches) {
-        Term* cmp = br.x_gt_y ? mk_len_gt(th, px, py) : mk_len_gt(th, py, px);
-        Term* in_x = mk_str_app2(th, smtlib::STR_IN_RE, px, derive.to_term(br.rx, th));
-        Term* in_y = mk_str_app2(th, smtlib::STR_IN_RE, py, derive.to_term(br.ry, th));
-        Term* conj[3] = {cmp, in_x, in_y};
-        disjs.push_back(th.mk_and(conj));
+    // Rule A: Disjoint block-language prefix-incomparability.
+    {
+        std::vector<BlockBranch> branches;
+        bool equal_len_compat = false;
+        for (const Tile& t : pcp.tiles) {
+            if (are_prefix_incomparable(t.g, t.h)) continue;
+            if (t.g.size() == t.h.size()) { equal_len_compat = true; break; }
+            BlockBranch br;
+            br.x_gt_y = t.g.size() > t.h.size();
+            br.rx = derive.mk_plus(derive.mk_string(t.g));
+            br.ry = derive.mk_plus(derive.mk_string(t.h));
+            branches.push_back(br);
+        }
+        if (equal_len_compat) return false; // g == h => trivial PCP solution!
+        bool rule_a_ok = true;
+        for (const BlockBranch& br : branches) {
+            for (const Tile& t : pcp.tiles) {
+                if (!branch_preserved_or_incomp(derive, br, t.g, t.h, /*has_incomp=*/true, branches)) {
+                    rule_a_ok = false;
+                    break;
+                }
+            }
+            if (!rule_a_ok) break;
+        }
+        if (rule_a_ok) {
+            std::vector<Term*> disjs;
+            disjs.push_back(mk_incomp_term(th, px, py));
+            for (const BlockBranch& br : branches) {
+                Term* cmp = br.x_gt_y ? mk_len_gt(th, px, py) : mk_len_gt(th, py, px);
+                Term* in_x = mk_str_app2(th, smtlib::STR_IN_RE, px, derive.to_term(br.rx, th));
+                Term* in_y = mk_str_app2(th, smtlib::STR_IN_RE, py, derive.to_term(br.ry, th));
+                Term* conj[3] = {cmp, in_x, in_y};
+                disjs.push_back(th.mk_and(conj));
+            }
+            out_sol = ChcSolution{};
+            out_sol.set(rel.id, rel.fn, rel.canonical_params,
+                        disjs.size() == 1 ? disjs[0] : th.mk_or(disjs));
+            return true;
+        }
     }
 
-    out_sol = ChcSolution{};
-    out_sol.set(rel.id, rel.fn, rel.canonical_params,
-                disjs.size() == 1 ? disjs[0] : th.mk_or(disjs));
-    return true;
+    // Rule B: Prefix-unrolled regular suffix-closure + non-overlapping KMP substring-count automaton.
+    {
+        std::vector<PairConstBranch> consts;
+        std::vector<SuffixBranch> suffixes;
+        std::vector<KmpCountBranch> kmp_counts;
+
+        auto already_covered = [&](const UString& x, const UString& y) -> bool {
+            if (are_prefix_incomparable(x, y)) return true;
+            for (const SuffixBranch& sb : suffixes) {
+                const UString& full = sb.x_ahead ? x : y;
+                const UString& pref = sb.x_ahead ? y : x;
+                if (full.size() >= pref.size() && is_prefix_of(pref, full)) {
+                    const size_t diff = full.size() - pref.size();
+                    if (matches_len_filter(diff, sb.min_len, sb.mod_m, sb.mod_r) &&
+                        derive.matches(full.substr(pref.size(), diff), sb.suf_re)) {
+                        return true;
+                    }
+                }
+            }
+            for (const KmpCountBranch& kb : kmp_counts) {
+                auto [kx, cx] = kmp_scan_nonov(kb.u, UString{}, x);
+                auto [ky, cy] = kmp_scan_nonov(kb.u, UString{}, y);
+                const int64_t diff = kb.y_minus_x ? (cy - cx) : (cx - cy);
+                for (const KmpStateEntry& se : kb.states) {
+                    if (se.kx == kx && se.ky == ky && diff >= se.min_diff) return true;
+                }
+            }
+            return false;
+        };
+
+        std::function<bool(const UString&, const UString&, uint32_t)> cover =
+            [&](const UString& x, const UString& y, uint32_t depth) -> bool {
+            if (x == y) return false; // Concrete PCP solution!
+            if (already_covered(x, y)) return true;
+
+            SuffixBranch sbr;
+            if (try_find_suffix_branch(derive, pcp.tiles, x, y, sbr)) {
+                suffixes.push_back(sbr);
+                return true;
+            }
+            KmpCountBranch kbr;
+            if (try_mine_kmp_count_branch(pcp.tiles, x, y, kbr)) {
+                kmp_counts.push_back(std::move(kbr));
+                return true;
+            }
+            if (depth >= 2u || consts.size() >= 12u) return false;
+            consts.push_back(PairConstBranch{x, y});
+            for (const Tile& t : pcp.tiles) {
+                if (!cover(x.concat(t.g), y.concat(t.h), depth + 1)) return false;
+            }
+            return true;
+        };
+
+        bool ok = true;
+        for (const Tile& t : pcp.tiles) {
+            if (!cover(t.g, t.h, 0)) { ok = false; break; }
+        }
+        if (ok) {
+            std::vector<Term*> disjs;
+            disjs.push_back(mk_incomp_term(th, px, py));
+            for (const SuffixBranch& sb : suffixes) {
+                disjs.push_back(mk_pcp_suffix_term(th, derive, px, py, sb));
+            }
+            for (const PairConstBranch& pc : consts) {
+                Term* eqs[2] = {
+                    th.mk_eq(px, th.string_lit(to_utf8(pc.x))),
+                    th.mk_eq(py, th.string_lit(to_utf8(pc.y))),
+                };
+                disjs.push_back(th.mk_and(eqs));
+            }
+            for (const KmpCountBranch& kb : kmp_counts) {
+                mk_pcp_kmp_terms(th, derive, px, py, kb, disjs);
+            }
+            out_sol = ChcSolution{};
+            out_sol.set(rel.id, rel.fn, rel.canonical_params,
+                        disjs.size() == 1 ? disjs[0] : th.mk_or(disjs));
+            return true;
+        }
+    }
+
+    return false;
 }
 
 bool ChcPcpSolver::try_verify_pcp_clause(Theory&,
@@ -851,13 +1649,17 @@ bool ChcPcpSolver::try_verify_pcp_clause(Theory&,
     }
 
     SymbolicDerive derive;
-    bool has_incomp = false;
-    std::vector<BlockBranch> branches;
-    if (!parse_pcp_inv(derive, inv->body, inv->params[0], inv->params[1], has_incomp, branches)) {
+    ParsedPcpInv inv_p;
+    if (!parse_pcp_inv(derive, inv->body, inv->params[0], inv->params[1], inv_p)) {
         return false;
     }
 
-    // 1. Query clause with X = Y: Incomp(X, X) and (|X| > |X|) are both trivially false!
+    // 1. Query clause with X = Y:
+    //    - Incomp(X, X) is false
+    //    - BlockBranch (|X| > |X|) is false
+    //    - SuffixBranch (|X| - |X| >= min_len >= 1) is false
+    //    - KmpCountBranch (count(X) - count(X) = 0 >= min_diff >= 1) is false
+    //    - PairConstBranch (x != y) is false!
     if (c.is_query() && c.body.size() == 1 && c.body[0].rel_id == rel.id) {
         TermVariable* x = nullptr;
         TermVariable* y = nullptr;
@@ -871,6 +1673,17 @@ bool ChcPcpSolver::try_verify_pcp_clause(Theory&,
             if (match_var_eq(f, a, b)) ufs.unite(a, b);
         }
         if (ufs.find(x) == ufs.find(y)) {
+            for (const PairConstBranch& pc : inv_p.consts) {
+                if (pc.x == pc.y) return false;
+            }
+            for (const SuffixBranch& sb : inv_p.suffixes) {
+                if (sb.min_len == 0) return false;
+            }
+            for (const KmpCountBranch& kb : inv_p.kmp_counts) {
+                for (const KmpStateEntry& se : kb.states) {
+                    if (se.min_diff < 1) return false;
+                }
+            }
             if (out_reason) *out_reason = "pcp-query-eq-refuted";
             return true;
         }
@@ -898,18 +1711,7 @@ bool ChcPcpSolver::try_verify_pcp_clause(Theory&,
                 }
             }
             if (!gx.has_value() || !hy.has_value()) return false;
-            bool ok = has_incomp && are_prefix_incomparable(*gx, *hy);
-            if (!ok) {
-                for (const BlockBranch& br : branches) {
-                    const bool len_ok = br.x_gt_y ? (gx->size() > hy->size())
-                                                  : (hy->size() > gx->size());
-                    if (len_ok && derive.matches(*gx, br.rx) && derive.matches(*hy, br.ry)) {
-                        ok = true;
-                        break;
-                    }
-                }
-            }
-            if (!ok) return false;
+            if (!pair_satisfies_inv(derive, inv_p, *gx, *hy)) return false;
         }
         if (out_reason) *out_reason = "pcp-fact-verified";
         return true;
@@ -938,10 +1740,44 @@ bool ChcPcpSolver::try_verify_pcp_clause(Theory&,
             else return false;
         }
         if (!gx.has_value() || !gy.has_value()) return false;
-        // Incomp(X, Y) is unconditionally preserved under right-append (X ++ g, Y ++ h)!
-        for (const BlockBranch& br : branches) {
-            if (!branch_preserved_or_incomp(derive, br, *gx, *gy, has_incomp, branches)) {
+
+        // 3a. Incomp(X, Y) is unconditionally preserved under right-append.
+        // 3b. BlockBranches must map to another BlockBranch or Incomp.
+        for (const BlockBranch& br : inv_p.blocks) {
+            if (!branch_preserved_or_incomp(derive, br, *gx, *gy, inv_p.has_incomp, inv_p.blocks)) {
                 return false;
+            }
+        }
+        // 3c. PairConstBranches: concrete `(x ++ g, y ++ h)` must satisfy `inv_p`.
+        for (const PairConstBranch& pc : inv_p.consts) {
+            if (!pair_satisfies_inv(derive, inv_p, pc.x.concat(*gx), pc.y.concat(*gy))) {
+                return false;
+            }
+        }
+        // 3d. SuffixBranches: exact SymbolicDerive closure under (g, h).
+        for (const SuffixBranch& sb : inv_p.suffixes) {
+            const UString& tg = sb.x_ahead ? *gx : *gy;
+            const UString& th_s = sb.x_ahead ? *gy : *gx;
+            if (!ChcPcpSolver::check_suffix_closure(derive, sb.suf_re, sb.min_len, sb.mod_m, sb.mod_r, tg, th_s)) {
+                return false;
+            }
+        }
+        // 3e. KmpCountBranches: verify marker absence + closure over every (kx, ky, d) state!
+        for (const KmpCountBranch& kb : inv_p.kmp_counts) {
+            if (contains_u(*gx, kb.marker) || contains_u(*gy, kb.marker)) return false;
+            for (const KmpStateEntry& se : kb.states) {
+                auto [nkx, dx] = kmp_scan_nonov(kb.u, se.kx, *gx);
+                auto [nky, dy] = kmp_scan_nonov(kb.u, se.ky, *gy);
+                const int64_t delta = kb.y_minus_x ? (dy - dx) : (dx - dy);
+                const int64_t next_d = se.min_diff + delta;
+                bool matched = false;
+                for (const KmpStateEntry& dst : kb.states) {
+                    if (dst.kx == nkx && dst.ky == nky && next_d >= dst.min_diff) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) return false;
             }
         }
         if (out_reason) *out_reason = "pcp-transition-verified";

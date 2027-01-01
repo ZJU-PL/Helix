@@ -15,10 +15,13 @@ namespace helix::chc {
 //
 // 1. Binary-relation PCP CHCs (`Acc(X, Y)` with constant tile facts,
 //    right-append transitions `X' = X ++ g_i, Y' = Y ++ h_i`, and `X = Y` query):
-//    Synthesizes the disjoint block-language prefix-incomparability invariant
-//      Incomp(X, Y) \/ \/_j (len_cmp_j(X, Y) /\ X in g_j+ /\ Y in h_j+)
-//    where Incomp(X, Y) := not(prefixof(X, Y)) /\ not(prefixof(Y, X)),
-//    discharged by an exact regular prefix-compatibility check C(g, h).
+//    - Rule A: Disjoint block-language prefix-incomparability invariant
+//        Incomp(X, Y) \/ \/_j (len_cmp_j(X, Y) /\ X in g_j+ /\ Y in h_j+)
+//    - Rule B: Prefix-unrolled regular suffix-closure + non-overlapping KMP
+//      substring-count difference automaton
+//        Incomp(X, Y) \/ \/_c (X = x_c /\ Y = y_c) \/ \/_s Suffix(X, Y; R_s, m, r)
+//                     \/ \/_k (c_u(Y) - c_u(X) >= d(k_X(X), k_Y(Y)))
+//    where Incomp(X, Y) := not(prefixof(X, Y)) /\ not(prefixof(Y, X)).
 //
 // 2. Lyndon-word suffix-closure CHCs (`Acc(W)` with non-empty Lyndon facts,
 //    single-char prepend steps `c < W => Acc(c ++ W)`, and proper-suffix
@@ -54,6 +57,18 @@ public:
                                       const strings::UString& h,
                                       bool len_x_gt_y,
                                       uint32_t max_states = 128);
+
+    // Exact check: for all s in L(suf_re) with |s| >= min_len and
+    // (mod_m <= 1 || |s| % mod_m == mod_r), prove either Incomp(s ++ g, h)
+    // or s ++ g = h ++ s' with s' in L(suf_re), |s'| >= min_len, |s'| % mod_m == mod_r.
+    static bool check_suffix_closure(strings::SymbolicDerive& derive,
+                                     strings::ReId suf_re,
+                                     uint32_t min_len,
+                                     uint32_t mod_m,
+                                     uint32_t mod_r,
+                                     const strings::UString& g,
+                                     const strings::UString& h,
+                                     uint32_t max_states = 256);
 
     // Check whether a binary-string CHC problem is a pure right-append PCP instance.
     static std::optional<PcpProblem> extract_pcp_problem(const ChcProblem& prob);

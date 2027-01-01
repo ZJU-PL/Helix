@@ -512,6 +512,51 @@ static void test_pcp_and_lyndon_solvers() {
         CHECK(!ChcPcpSolver::try_solve_lyndon(bad_prob, bad_sol));
     }
 
+    // 5. Rule B: suffix-closure + non-overlapping KMP count automaton (pcp1 style)
+    {
+        SymbolicDerive d;
+        ReId tok = d.mk_plus(d.mk_union(d.mk_char('1'), d.mk_string(UString::from_ascii("00"))));
+        CHECK(ChcPcpSolver::check_suffix_closure(d, tok, 3, 3, 0,
+                                                 UString::from_ascii("1111"), UString::from_ascii("1")));
+        CHECK(ChcPcpSolver::check_suffix_closure(d, tok, 3, 3, 0,
+                                                 UString::from_ascii("1"), UString::from_ascii("1100")));
+        CHECK(ChcPcpSolver::check_suffix_closure(d, tok, 3, 3, 0,
+                                                 UString::from_ascii("00"), UString::from_ascii("11")));
+        // Negative check: dropping min_len to 1 allows s="1", where "1"++"1"="11" is a strict prefix of "1100"!
+        CHECK(!ChcPcpSolver::check_suffix_closure(d, tok, 1, 1, 0,
+                                                  UString::from_ascii("1"), UString::from_ascii("1100")));
+
+        Theory th;
+        th.set_logic(Logics::all_logic());
+        bool ok = false;
+        std::string err;
+        ChcProblem prob = helix_chc_test::parse_horn_script(th, R"(
+            (set-logic HORN)
+            (declare-fun Acc (String String) Bool)
+            (assert (forall ((X String) (Y String))
+                (=> (or (and (= X "00") (= Y "11"))
+                        (and (= X "1") (= Y "1100"))
+                        (and (= X "1111") (= Y "1")))
+                    (Acc X Y))))
+            (assert (forall ((X String) (Y String))
+                (=> (and (= X Y) (Acc X Y)) false)))
+            (assert (forall ((X1 String) (X String) (Y1 String) (Y String))
+                (=> (and (Acc X Y) (= X1 (str.++ X "1111")) (= Y1 (str.++ Y "1")))
+                    (Acc X1 Y1))))
+            (assert (forall ((X1 String) (X String) (Y1 String) (Y String))
+                (=> (and (Acc X Y) (= X1 (str.++ X "1")) (= Y1 (str.++ Y "1100")))
+                    (Acc X1 Y1))))
+            (assert (forall ((X1 String) (X String) (Y1 String) (Y String))
+                (=> (and (Acc X Y) (= X1 (str.++ X "00")) (= Y1 (str.++ Y "11")))
+                    (Acc X1 Y1))))
+        )", ok, err);
+        CHECK_MSG(ok, err);
+
+        ChcSolution sol;
+        CHECK(ChcPcpSolver::try_solve_pcp(prob, sol));
+        CHECK_MSG(ChcVerifier::verify_solution(prob, sol, err), err);
+    }
+
     std::cout << "[PASS] test_pcp_and_lyndon_solvers\n";
 }
 
