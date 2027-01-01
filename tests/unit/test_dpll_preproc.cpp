@@ -619,6 +619,157 @@ static void test_get_consequences_whitebox_and_fallback() {
             (get-consequences (a) (a))
         )");
         CHECK(q_out == "unknown\n()\n");
+
+        // Empty-assertions QF_IDL fast SAT path
+        std::string empty_idl = run_script(R"(
+            (set-logic QF_IDL)
+            (declare-const x Int)
+            (get-consequences () (x))
+        )");
+        CHECK(empty_idl == "sat\n()\n");
+    }
+
+    // 3. White-box DiffLogic CDCL(T) get-consequences: QF_IDL & QF_RDL
+    //    (FW axiom fixed, transitive cycle fixed, O(1) interval pruning, disjunctive fixed/unfixed,
+    //     minimal assumption antecedents, compound query/assumption, incremental cleanup).
+    {
+        auto verify_dl_script = [](const std::string& logic,
+                                   const std::string& setup,
+                                   const std::vector<std::string>& assump_exprs,
+                                   const std::vector<std::string>& var_exprs,
+                                   size_t expected_fixed,
+                                   const std::string& post_sat_check) {
+            HelixSolver solver;
+            std::ostringstream oss;
+            SMTLIB2Parser parser(solver, solver.options(), oss);
+            parser.parse_string("(set-logic " + logic + ")\n" + setup + "\n");
+
+            // Parse assumptions and variables via parser into solver's Theory using a helper command,
+            // or run directly through SMT-LIB2 `(get-consequences ...)` and verify entailment!
+            std::string cmd = "(get-consequences (";
+            for (size_t i = 0; i < assump_exprs.size(); ++i) {
+                if (i) cmd += " ";
+                cmd += assump_exprs[i];
+            }
+            cmd += ") (";
+            for (size_t i = 0; i < var_exprs.size(); ++i) {
+                if (i) cmd += " ";
+                cmd += var_exprs[i];
+            }
+            cmd += "))\n";
+            oss.str("");
+            oss.clear();
+            parser.parse_string(cmd);
+            std::string out = oss.str();
+            CHECK(out.find("sat\n(") == 0);
+
+            // Re-parse emitted consequence list by asserting `(not c)` for each top-level consequence
+            // inside push/pop and verifying UNSAT under the base assertions!
+            std::string body = out.substr(5); // after "sat\n("
+            while (!body.empty() && (body.back() == '\n' || body.back() == '\r' || body.back() == ' ')) {
+                body.pop_back();
+            }
+            CHECK(!body.empty() && body.back() == ')');
+            body.pop_back(); // strip closing ')'
+
+            // Split top-level s-expressions in `body`
+            std::vector<std::string> emitted;
+            int depth = 0;
+            size_t start = std::string::npos;
+            for (size_t i = 0; i < body.size(); ++i) {
+                char ch = body[i];
+                if (ch == '(') {
+                    if (depth == 0) start = i;
+                    ++depth;
+                } else if (ch == ')') {
+                    --depth;
+                    if (depth == 0 && start != std::string::npos) {
+                        emitted.push_back(body.substr(start, i - start + 1));
+                        start = std::string::npos;
+                    }
+                }
+            }
+            CHECK(emitted.size() == expected_fixed);
+
+            for (const std::string& c : emitted) {
+                oss.str("");
+                oss.clear();
+                parser.parse_string("(push 1) (assert (not " + c + ")) (check-sat) (pop 1)\n");
+                CHECK(oss.str() == "unsat\n");
+            }
+
+            // Verify post-get-consequences incremental health
+            oss.str("");
+            oss.clear();
+            parser.parse_string("(push 1) " + post_sat_check + " (check-sat) (pop 1)\n");
+            CHECK(oss.str() == "sat\n");
+        };
+
+        // QF_IDL white-box test:
+        // Fixed (9): x=15, y=13, z=10 (axiom cycle), w=-7 (a1), u=11 (a1), d=4 (disjunctive!),
+        //            (+ x 2)=17 (compound Int), (= (- x y) 2)=true (compound Bool), m=8 (compound assumption (= k 3)).
+        // Unfixed (5): p, e, b (bounded interval [0,10]), free_i, free_b.
+        verify_dl_script(
+            "QF_IDL",
+            R"(
+                (declare-const a1 Bool)
+                (declare-const a2 Bool)
+                (declare-const p Bool)
+                (declare-const free_b Bool)
+                (declare-const x Int)
+                (declare-const y Int)
+                (declare-const z Int)
+                (declare-const w Int)
+                (declare-const u Int)
+                (declare-const d Int)
+                (declare-const e Int)
+                (declare-const b Int)
+                (declare-const k Int)
+                (declare-const m Int)
+                (declare-const free_i Int)
+                (assert (<= (- x y) 2))
+                (assert (<= (- y z) 3))
+                (assert (<= (- z x) (- 5)))
+                (assert (= z 10))
+                (assert (=> a1 (= w (- 7))))
+                (assert (=> a1 (and (<= (- u z) 1) (<= (- z u) (- 1)))))
+                (assert (or (and (= d 4) p) (and (= d 4) (not p))))
+                (assert (or (= e 1) (= e 2)))
+                (assert (and (<= 0 b) (<= b 10)))
+                (assert (= (- m k) 5))
+            )",
+            {"a1", "a2", "(= k 3)"},
+            {"x", "y", "z", "w", "u", "d", "e", "b", "m", "p", "free_i", "free_b", "(+ x 2)", "(= (- x y) 2)"},
+            9,
+            "(assert (not a1)) (assert (not (= w (- 7)))) (assert (= b 5))");
+
+        // QF_RDL white-box test:
+        // Fixed (3): r1=3/2 (axiom), r3=5/2 (disjunctive under a1), r4=2 (chain under a1).
+        // Unfixed (4): r2 (strict open (0,1)), r5 (disjunctive 1 or 2), p, free_r.
+        verify_dl_script(
+            "QF_RDL",
+            R"(
+                (declare-const a1 Bool)
+                (declare-const a2 Bool)
+                (declare-const p Bool)
+                (declare-const r1 Real)
+                (declare-const r2 Real)
+                (declare-const r3 Real)
+                (declare-const r4 Real)
+                (declare-const r5 Real)
+                (declare-const free_r Real)
+                (assert (<= r1 (/ 3 2)))
+                (assert (>= r1 (/ 3 2)))
+                (assert (< 0.0 r2))
+                (assert (< r2 1.0))
+                (assert (=> a1 (or (and (= r3 2.5) p) (and (= r3 2.5) (not p)))))
+                (assert (=> a1 (and (<= (- r4 r1) 0.5) (<= (- r1 r4) (- 0.5)))))
+                (assert (or (= r5 1.0) (= r5 2.0)))
+            )",
+            {"a1", "a2"},
+            {"r1", "r2", "r3", "r4", "r5", "p", "free_r"},
+            3,
+            "(assert (not a1)) (assert (= r3 9.0)) (assert (= r2 0.25))");
     }
 
     std::cout << "[PASS] test_get_consequences_whitebox_and_fallback\n";

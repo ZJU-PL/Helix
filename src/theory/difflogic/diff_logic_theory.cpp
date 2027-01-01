@@ -329,6 +329,33 @@ public:
         return true;
     }
 
+    void trigger_scan_propagations() { scan_propagations(); }
+
+    // Check if vertex u is pinned to exact constant `val` (M[u,0] == val && M[0,u] == -val)
+    // and collect the positive trail literals along u -> 0 and 0 -> u justifying it.
+    bool explain_eq_const(uint32_t u, int64_t val, std::vector<Literal>& out_reasons) {
+        if (overflow_ || unsat_before_search_ || u == 0 || u >= dim_) return false;
+        if (val == std::numeric_limits<int64_t>::min()) return false;
+        const Cell& ub = mat_[cell_idx(u, 0)];
+        const Cell& lb = mat_[cell_idx(0, u)];
+        if (ub.id < 0 || lb.id < 0) return false;
+        if (ub.dist != val || lb.dist != -val) return false;
+        uint32_t stamp = next_seen_stamp();
+        collect_path_rec(u, 0, out_reasons, stamp, /*negate_lits=*/false);
+        collect_path_rec(0, u, out_reasons, stamp, /*negate_lits=*/false);
+        return true;
+    }
+
+    // In a consistent SAT FW closure, the exact Fourier-Motzkin projection onto x_u is
+    // [-M[0,u], M[u,0]], so x_u has a valid model value != val iff that interval != {val}.
+    bool can_differ_from_const(uint32_t u, int64_t val) const noexcept {
+        if (overflow_ || unsat_before_search_ || u == 0 || u >= dim_) return false;
+        if (val == std::numeric_limits<int64_t>::min()) return false;
+        const Cell& ub = mat_[cell_idx(u, 0)];
+        const Cell& lb = mat_[cell_idx(0, u)];
+        return !(ub.id >= 0 && lb.id >= 0 && ub.dist == val && lb.dist == -val);
+    }
+
 private:
     struct Cell {
         int32_t id = -1;
@@ -414,16 +441,17 @@ private:
         return seen_stamp_;
     }
 
-    void collect_path_rec(uint32_t x, uint32_t y, std::vector<Literal>& out, uint32_t stamp) const {
+    void collect_path_rec(uint32_t x, uint32_t y, std::vector<Literal>& out, uint32_t stamp,
+                          bool negate_lits = true) const {
         int32_t eid = mat_[cell_idx(x, y)].id;
         if (eid <= 0) return;
         const Edge& e = edges_[static_cast<size_t>(eid)];
-        collect_path_rec(x, e.src, out, stamp);
+        collect_path_rec(x, e.src, out, stamp, negate_lits);
         if (seen_edge_[static_cast<size_t>(eid)] != stamp) {
             seen_edge_[static_cast<size_t>(eid)] = stamp;
-            if (!e.lit.is_null()) out.push_back(e.lit.negate());
+            if (!e.lit.is_null()) out.push_back(negate_lits ? e.lit.negate() : e.lit);
         }
-        collect_path_rec(e.dst, y, out, stamp);
+        collect_path_rec(e.dst, y, out, stamp, negate_lits);
     }
 
     void collect_path(uint32_t x, uint32_t y, std::vector<Literal>& out) {
@@ -830,6 +858,34 @@ public:
         return true;
     }
 
+    void trigger_scan_propagations() { scan_propagations(); }
+
+    // Check if vertex u is pinned to exact constant `val` (M[u,0] == (val,0) && M[0,u] == (-val,0))
+    // and collect the positive trail literals along u -> 0 and 0 -> u justifying it.
+    bool explain_eq_const(uint32_t u, const Rational& val, std::vector<Literal>& out_reasons) {
+        if (overflow_ || unsat_before_search_ || u == 0 || u >= dim_) return false;
+        const Cell& ub = mat_[cell_idx(u, 0)];
+        const Cell& lb = mat_[cell_idx(0, u)];
+        if (ub.id < 0 || lb.id < 0) return false;
+        if (ub.dist.eps != 0 || lb.dist.eps != 0) return false;
+        if (ub.dist.r != val || lb.dist.r != val.negate()) return false;
+        uint32_t stamp = next_seen_stamp();
+        collect_path_rec(u, 0, out_reasons, stamp, /*negate_lits=*/false);
+        collect_path_rec(0, u, out_reasons, stamp, /*negate_lits=*/false);
+        return true;
+    }
+
+    // In a consistent SAT FW closure, the exact projection onto x_u is [-M[0,u], M[u,0]]
+    // (open/closed per eps), so x_u has a valid rational model value != val iff it != {val}.
+    bool can_differ_from_const(uint32_t u, const Rational& val) const {
+        if (overflow_ || unsat_before_search_ || u == 0 || u >= dim_) return false;
+        const Cell& ub = mat_[cell_idx(u, 0)];
+        const Cell& lb = mat_[cell_idx(0, u)];
+        return !(ub.id >= 0 && lb.id >= 0 &&
+                 ub.dist.eps == 0 && lb.dist.eps == 0 &&
+                 ub.dist.r == val && lb.dist.r == val.negate());
+    }
+
 private:
     struct Cell {
         int32_t id = -1;
@@ -933,16 +989,17 @@ private:
         return seen_stamp_;
     }
 
-    void collect_path_rec(uint32_t x, uint32_t y, std::vector<Literal>& out, uint32_t stamp) const {
+    void collect_path_rec(uint32_t x, uint32_t y, std::vector<Literal>& out, uint32_t stamp,
+                          bool negate_lits = true) const {
         int32_t eid = mat_[cell_idx(x, y)].id;
         if (eid <= 0) return;
         const Edge& e = edges_[static_cast<size_t>(eid)];
-        collect_path_rec(x, e.src, out, stamp);
+        collect_path_rec(x, e.src, out, stamp, negate_lits);
         if (seen_edge_[static_cast<size_t>(eid)] != stamp) {
             seen_edge_[static_cast<size_t>(eid)] = stamp;
-            if (!e.lit.is_null()) out.push_back(e.lit.negate());
+            if (!e.lit.is_null()) out.push_back(negate_lits ? e.lit.negate() : e.lit);
         }
-        collect_path_rec(e.dst, y, out, stamp);
+        collect_path_rec(e.dst, y, out, stamp, negate_lits);
     }
 
     void collect_path(uint32_t x, uint32_t y, std::vector<Literal>& out) {
@@ -1194,6 +1251,7 @@ struct DiffLogicSolver::Impl {
     std::vector<size_t> profile_atom_marks;
     std::vector<size_t> profile_eq_marks;
     std::unordered_map<Literal, Term*, LiteralHash> assump_lit_to_term;
+    std::vector<uint32_t> assump_orig_indices;
 
     Impl(Theory& t, LogProxy& l, TerminationRequest* tr, bool ii)
         : th(t), logger(l), term_req(tr), is_int(ii) {
@@ -1268,6 +1326,7 @@ struct DiffLogicSolver::Impl {
         size_t sm = synced_marks.back(); synced_marks.pop_back();
         synced_assertions.resize(sm);
         assump_lit_to_term.clear();
+        assump_orig_indices.clear();
     }
 
     void cache_lit(Term* t, Literal l) {
@@ -2025,6 +2084,7 @@ DlResult DiffLogicSolver::solve(std::span<Term* const> assertions,
     impl_->eng->backtrack_all();
     impl_->eng->clear_assumptions();
     impl_->assump_lit_to_term.clear();
+    impl_->assump_orig_indices.clear();
 
     auto normalize_term = [&](Term* raw) -> Term* {
         Term* t = strip_annotations(raw);
@@ -2123,6 +2183,7 @@ DlResult DiffLogicSolver::solve(std::span<Term* const> assertions,
             if (al == impl_->true_lit) continue; // tautology can never be part of unsat assumptions
             alits.push_back(al);
             impl_->assump_lit_to_term[al] = assumptions[i];
+            impl_->assump_orig_indices.push_back(static_cast<uint32_t>(i));
         }
         if (!alits.empty()) impl_->eng->set_assumptions(std::move(alits));
     }
@@ -2173,6 +2234,226 @@ DlResult DiffLogicSolver::solve(std::span<Term* const> assertions,
         }
     }
     return DlResult::SAT;
+}
+
+namespace {
+
+std::optional<Rational> dl_extract_ground_rational(Term* t, int depth = 0) {
+    if (!t || depth > 16) return std::nullopt;
+    t = strip_annotations(t);
+    if (t->is_constant()) {
+        auto* ct = t->as_const();
+        if (ct->is_numeral() || ct->is_decimal() ||
+            ct->const_kind() == ConstantKind::RationalVal) {
+            return ct->rational();
+        }
+        return std::nullopt;
+    }
+    if (!t->is_application()) return std::nullopt;
+    auto* app = t->as_app();
+    const std::string_view nm = app->function()->name();
+    if (nm == smtlib::MINUS && app->num_params() == 1) {
+        if (auto r = dl_extract_ground_rational(app->param(0), depth + 1)) {
+            return r->negate();
+        }
+        return std::nullopt;
+    }
+    if (nm == smtlib::DIVIDE && app->num_params() == 2) {
+        auto r0 = dl_extract_ground_rational(app->param(0), depth + 1);
+        auto r1 = dl_extract_ground_rational(app->param(1), depth + 1);
+        if (r0 && r1 && !r1->is_zero()) return r0->div(*r1);
+        return std::nullopt;
+    }
+    return std::nullopt;
+}
+
+} // namespace
+
+DlConsequenceStatus DiffLogicSolver::run_consequences(
+    std::span<Term* const> canon_vars,
+    std::span<Term* const> orig_vars,
+    std::span<Term* const> ref_vals,
+    std::vector<DlConsequence>& out_fixed,
+    uint32_t chunk_size) {
+
+    out_fixed.clear();
+    if (canon_vars.empty()) return DlConsequenceStatus::Done;
+    if (canon_vars.size() != orig_vars.size() || canon_vars.size() != ref_vals.size()) {
+        return DlConsequenceStatus::Unsupported;
+    }
+    if (!impl_ || impl_->overflowed() || impl_->unsat_before_search() ||
+        !impl_->eng || impl_->eng->is_unsat()) {
+        return DlConsequenceStatus::Unsupported;
+    }
+
+    const bool is_int = impl_->is_int;
+
+    // 1. Build candidate list while performing O(1) initial SAT model pruning:
+    //    - Absent variables have zero constraints -> guaranteed unfixed.
+    //    - Numeric variables whose FW interval [-M[0,u], M[u,0]] != {ref_val} in the
+    //      current complete SAT state have a concrete model witness != ref_val -> unfixed!
+    std::vector<DPLLEngine::ConsequenceCandidate> cands;
+    cands.reserve(canon_vars.size());
+    for (size_t i = 0; i < canon_vars.size(); ++i) {
+        Term* cv = strip_annotations(canon_vars[i]);
+        Term* rv_term = strip_annotations(ref_vals[i]);
+        if (!cv || !rv_term) continue;
+
+        const bool is_bool = cv->sort()->real_sort()->is_bool_sort();
+        if (is_bool) {
+            auto it = impl_->lit_cache.find(cv);
+            if (it == impl_->lit_cache.end()) continue; // unconstrained Bool -> unfixed
+            Literal bl = it->second;
+            if (bl.is_null() || impl_->eng->is_undecided(bl)) continue;
+            DPLLEngine::ConsequenceCandidate cc;
+            cc.canon_var = cv;
+            cc.orig_var = orig_vars[i];
+            cc.ref_val = rv_term;
+            cc.is_bool = true;
+            cc.bool_lit = bl;
+            cc.diseq_lit = (rv_term == th_.true_term()) ? bl.negate() : bl;
+            cands.push_back(std::move(cc));
+        } else {
+            auto vit = impl_->var_ids.find(cv);
+            if (vit == impl_->var_ids.end()) continue; // unconstrained numeric var -> unfixed
+            const uint32_t u = vit->second;
+            auto rv = dl_extract_ground_rational(rv_term);
+            if (!rv.has_value()) continue;
+            if (is_int) {
+                if (rv->is_small() && rv->is_integral() &&
+                    rv->small_num() != std::numeric_limits<int64_t>::min()) {
+                    if (impl_->idl_th->can_differ_from_const(u, rv->small_num())) {
+                        continue; // Proven unfixed in O(1) from initial SAT FW matrix!
+                    }
+                }
+            } else {
+                if (impl_->rdl_th->can_differ_from_const(u, *rv)) {
+                    continue; // Proven unfixed in O(1) from initial SAT FW matrix!
+                }
+            }
+            DPLLEngine::ConsequenceCandidate cc;
+            cc.canon_var = cv;
+            cc.orig_var = orig_vars[i];
+            cc.ref_val = rv_term;
+            cc.is_bool = false;
+            cands.push_back(std::move(cc));
+        }
+    }
+
+    if (cands.empty()) {
+        return DlConsequenceStatus::Done;
+    }
+
+    // 2. Wire white-box callbacks directly into the internal DPLLEngine + IdlFW/RdlFW matrix.
+    DPLLEngine::ConsequenceCallbacks cbs;
+
+    cbs.mk_diseq_lit = [&](Term* var, Term* val, bool& out_always_true) -> Literal {
+        out_always_true = false;
+        auto vit = impl_->var_ids.find(var);
+        if (vit == impl_->var_ids.end()) return Literal();
+        auto rv = dl_extract_ground_rational(val);
+        if (!rv.has_value()) return Literal();
+        if (is_int && (!rv->is_small() || !rv->is_integral() ||
+                       rv->small_num() == std::numeric_limits<int64_t>::min())) {
+            impl_->idl_th->set_overflow();
+            return Literal();
+        }
+        Term* eq_t = th_.mk_eq(var, val);
+        if (auto it = impl_->lit_cache.find(eq_t); it != impl_->lit_cache.end()) {
+            Literal el = it->second;
+            if (el == impl_->true_lit) {
+                out_always_true = true;
+                return Literal();
+            }
+            if (el == impl_->false_lit) return Literal();
+            return el.negate();
+        }
+        const uint32_t u = vit->second;
+        Literal l_le = impl_->mk_edge_lit(DlEdgeSpec{u, 0, *rv, 0});
+        Literal l_ge = impl_->mk_edge_lit(DlEdgeSpec{0, u, rv->negate(), 0});
+        Literal p = impl_->eng->create_bool_var(eq_t)->get_pos_lit();
+        impl_->cache_lit(eq_t, p);
+        impl_->eng->add_formula_clause({p.negate(), l_le});
+        impl_->eng->add_formula_clause({p.negate(), l_ge});
+        impl_->eng->add_formula_clause({p, l_le.negate(), l_ge.negate()});
+        if (is_int) impl_->idl_th->trigger_scan_propagations();
+        else impl_->rdl_th->trigger_scan_propagations();
+        return p.negate();
+    };
+
+    cbs.cc_check_and_explain_eq = [&](Term* var, Term* val, std::vector<Literal>& out_reasons) -> bool {
+        auto vit = impl_->var_ids.find(var);
+        if (vit == impl_->var_ids.end()) return false;
+        auto rv = dl_extract_ground_rational(val);
+        if (!rv.has_value()) return false;
+        if (is_int) {
+            if (!rv->is_small() || !rv->is_integral() ||
+                rv->small_num() == std::numeric_limits<int64_t>::min()) {
+                return false;
+            }
+            return impl_->idl_th->explain_eq_const(vit->second, rv->small_num(), out_reasons);
+        }
+        return impl_->rdl_th->explain_eq_const(vit->second, *rv, out_reasons);
+    };
+
+    cbs.cc_is_definitely_diseq = [&](Term* var, Term* val) -> bool {
+        auto vit = impl_->var_ids.find(var);
+        if (vit == impl_->var_ids.end()) return true;
+        auto rv = dl_extract_ground_rational(val);
+        if (!rv.has_value()) return false;
+        if (is_int) {
+            if (!rv->is_small() || !rv->is_integral() ||
+                rv->small_num() == std::numeric_limits<int64_t>::min()) {
+                return false;
+            }
+            return impl_->idl_th->can_differ_from_const(vit->second, rv->small_num());
+        }
+        return impl_->rdl_th->can_differ_from_const(vit->second, *rv);
+    };
+
+    cbs.values_equal = [](Term* a, Term* b) -> bool {
+        a = strip_annotations(a);
+        b = strip_annotations(b);
+        if (a == b) return true;
+        auto ra = dl_extract_ground_rational(a);
+        auto rb = dl_extract_ground_rational(b);
+        return ra.has_value() && rb.has_value() && *ra == *rb;
+    };
+
+    std::vector<DPLLEngine::FixedConsequence> raw_fixed;
+    auto status = impl_->eng->run_consequences(cands, cbs, raw_fixed, chunk_size);
+
+    if (impl_->overflowed()) {
+        reset();
+        return DlConsequenceStatus::Unsupported;
+    }
+
+    if (status == DPLLEngine::ConsequenceStatus::Done) {
+        out_fixed.reserve(raw_fixed.size());
+        for (auto& fc : raw_fixed) {
+            DlConsequence dc;
+            dc.orig_var = fc.orig_var;
+            dc.ref_val = fc.ref_val;
+            dc.is_bool = fc.is_bool;
+            dc.assump_indices.reserve(fc.assump_indices.size());
+            for (uint32_t idx : fc.assump_indices) {
+                if (idx < impl_->assump_orig_indices.size()) {
+                    dc.assump_indices.push_back(impl_->assump_orig_indices[idx]);
+                }
+            }
+            std::sort(dc.assump_indices.begin(), dc.assump_indices.end());
+            dc.assump_indices.erase(
+                std::unique(dc.assump_indices.begin(), dc.assump_indices.end()),
+                dc.assump_indices.end());
+            out_fixed.push_back(std::move(dc));
+        }
+        return DlConsequenceStatus::Done;
+    }
+
+    if (impl_->eng->is_termination_requested()) {
+        return DlConsequenceStatus::Aborted;
+    }
+    return DlConsequenceStatus::Unsupported;
 }
 
 } // namespace helix::dl

@@ -468,6 +468,7 @@ Term* substitute_term(Theory& theory, Term* root,
 }
 
 Term* strip_annotations(Term* term) {
+    if (!term) return nullptr;
     Theory& th = *term->theory();
     return transform_term(th, term, [](Term* t) -> Term* {
         if (t->is_annotated()) return t->as_annot()->subterm();

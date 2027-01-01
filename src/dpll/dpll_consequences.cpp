@@ -204,7 +204,8 @@ DPLLEngine::ConsequenceStatus DPLLEngine::run_consequences(
 
             // 3. Structural equality `(= var val)` or 0-ary DT recognizer `(is-C var)` on trail.
             if (!lit.is_negated() && num_active > 0) {
-                Term* f = strip_annotations(atom->get_smt_formula(smt_theory_));
+                Term* raw_f = atom->get_smt_formula(smt_theory_);
+                Term* f = raw_f ? strip_annotations(raw_f) : nullptr;
                 if (f && f->is_application()) {
                     auto* app = f->as_app();
                     std::string_view fn = app->function()->name();

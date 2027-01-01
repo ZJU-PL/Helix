@@ -22,6 +22,19 @@ enum class DlResult : uint8_t {
     UNSUPPORTED = 3, // fallback to LinArSolve
 };
 
+struct DlConsequence {
+    Term* orig_var = nullptr;
+    Term* ref_val = nullptr;
+    bool is_bool = false;
+    std::vector<uint32_t> assump_indices;
+};
+
+enum class DlConsequenceStatus : uint8_t {
+    Done = 0,
+    Aborted = 1,     // timeout / cancel / resource limit
+    Unsupported = 2, // fallback to black-box (e.g. overflow or uninitialized state)
+};
+
 // Incremental Floyd-Warshall Difference Logic solver for QF_IDL and QF_RDL.
 //
 // Features:
@@ -60,6 +73,16 @@ public:
                    std::span<Term* const> assumptions,
                    bool is_int);
     DlResult solve(std::span<Term* const> assertions, bool is_int);
+
+    // White-box Z3-style consequence finding directly on the internal DPLLEngine + FW matrix.
+    // Must be called immediately after solve() returned DlResult::SAT (before pop/reset).
+    DlConsequenceStatus run_consequences(
+        std::span<Term* const> canon_vars,
+        std::span<Term* const> orig_vars,
+        std::span<Term* const> ref_vals,
+        std::vector<DlConsequence>& out_fixed,
+        uint32_t chunk_size = 100);
+
     void reset();
 
     const std::vector<Term*>& unsat_assumptions() const noexcept { return unsat_assumptions_; }

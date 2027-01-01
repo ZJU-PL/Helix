@@ -428,7 +428,52 @@ LBool HelixSolver::get_consequences(std::span<Term* const> assumptions,
         // Otherwise fall through to chunked black-box fallback (e.g. theory returned incomplete).
     }
 
-    // 5b. Chunked black-box backbone fallback (for FastBv, DiffLogic, MCSAT, NiaBv, Opt, etc.).
+    // 5a-DL. White-box DiffLogic CDCL(T) path (internal DPLLEngine + incremental FW matrix).
+    if (backend_.is_model(ActiveModelBackend::DiffLogic) && dl_solver_ &&
+        !options_.proof_check_mode()) {
+        std::vector<Term*> dl_canon;
+        std::vector<Term*> dl_orig;
+        std::vector<Term*> dl_vals;
+        dl_canon.reserve(norm_vars.size());
+        dl_orig.reserve(norm_vars.size());
+        dl_vals.reserve(norm_vars.size());
+        for (size_t i = 0; i < norm_vars.size(); ++i) {
+            Term* val = init_vals[i].value;
+            if (!is_ground_value_term(theory_, val)) continue;
+            dl_canon.push_back(norm_vars[i]);
+            dl_orig.push_back(var_orig[i]);
+            dl_vals.push_back(val);
+        }
+        std::vector<dl::DlConsequence> dl_fixed;
+        auto dl_status = dl_solver_->run_consequences(
+            dl_canon, dl_orig, dl_vals, dl_fixed, /*chunk_size=*/100u);
+        if (dl_status == dl::DlConsequenceStatus::Done) {
+            out_consequences.reserve(dl_fixed.size());
+            for (const auto& fc : dl_fixed) {
+                out_consequences.push_back(build_consequence_formula(
+                    theory_, assump_orig, fc.assump_indices, fc.orig_var, fc.ref_val, fc.is_bool));
+            }
+            if (scope.active) {
+                scope.active = false;
+                pop(1);
+            }
+            last_result_ = LBool::SAT;
+            return record_check_sat_result(LBool::SAT);
+        }
+        if (dl_status == dl::DlConsequenceStatus::Aborted) {
+            if (scope.active) {
+                scope.active = false;
+                pop(1);
+            }
+            last_result_ = LBool::UNKNOWN;
+            reason_unknown_ = unknown_reason_from_timeout();
+            return record_check_sat_result(LBool::UNKNOWN);
+        }
+        // DlConsequenceStatus::Unsupported (e.g. FW overflow or empty-assertions fast SAT):
+        // fall through cleanly to 5b chunked black-box fallback.
+    }
+
+    // 5b. Chunked black-box backbone fallback (for FastBv, MCSAT, NiaBv, Opt, or fallback).
     const bool prev_ua_opt = options_.produce_unsat_assumptions();
     if (!prev_ua_opt) options_.set(":produce-unsat-assumptions", true);
     struct RestoreUaOpt {
