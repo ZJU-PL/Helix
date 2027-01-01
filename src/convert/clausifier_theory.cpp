@@ -10,6 +10,7 @@
 #include "proof/proof_tracker.hpp"
 #include "proof/resolute_rules.hpp"
 #include "theory/quant/quantifier_theory.hpp"
+#include "theory/specrels/special_relations_theory.hpp"
 #include "theory/strings/string_rewriter.hpp"
 #include "theory/strings/string_state.hpp"
 #include "theory/strings/string_theory.hpp"
@@ -789,6 +790,7 @@ CCTerm* Clausifier::create_cc_term(Term* t, const SourceAnnotation* source) {
         if (t->sort()->is_bool_sort() && !fn->is_uninterpreted() &&
             name != smtlib::IS && name != smtlib::SELECT &&
             !strings::StringState::is_string_predicate_name(name) &&
+            !fn->is_special_relation() &&
             !fn->is_constructor() && !fn->is_selector()) {
             CCTerm* c = cc_.create_base_term(t);
             Literal flit = get_literal(t, true, true, source);
@@ -880,6 +882,9 @@ CCTerm* Clausifier::create_cc_term(Term* t, const SourceAnnotation* source) {
             if (strings_ && eq_t && !fn->is_uninterpreted() &&
                 strings::StringState::is_string_predicate_name(name) && flat->is_application()) {
                 strings_->register_predicate(eq_t->get_pos_lit(), c, flat->as_app());
+            }
+            if (specrels_ && eq_t && fn->is_special_relation() && flat->is_application()) {
+                specrels_->register_predicate(eq_t->get_pos_lit(), c, flat->as_app());
             }
         }
         if (flat->sort()->is_array_sort()) arr_.register_array_term(c);
@@ -1270,11 +1275,14 @@ Literal Clausifier::encode_is_tester(Term* app_t, const SourceAnnotation* source
 Literal Clausifier::encode_predicate_app(Term* app_t, const SourceAnnotation* source) {
     CCTerm* c = create_cc_term(app_t, source);
     CCEquality* eq = cc_.create_equality(c, cc_.true_cc(), c->flat_term());
-    if (strings_ && eq && c->is_app() && c->flat_term() && c->flat_term()->is_application()) {
+    if (eq && c->is_app() && c->flat_term() && c->flat_term()->is_application()) {
         auto* fa = c->flat_term()->as_app();
-        if (!fa->function()->is_uninterpreted() &&
+        if (strings_ && !fa->function()->is_uninterpreted() &&
             strings::StringState::is_string_predicate_name(fa->function()->name())) {
             strings_->register_predicate(eq->get_pos_lit(), c->as_app(), fa);
+        }
+        if (specrels_ && fa->function()->is_special_relation()) {
+            specrels_->register_predicate(eq->get_pos_lit(), c->as_app(), fa);
         }
     }
     return eq ? eq->get_pos_lit() : true_lit_;

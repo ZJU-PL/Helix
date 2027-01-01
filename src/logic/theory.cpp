@@ -521,6 +521,8 @@ void Theory::reset() {
     let_cache_.clear();
     model_value_cache_.clear();
     sort_var_cache_.clear();
+    tc_base_rel_.clear();
+    tc_index_aliases_.clear();
     all_funs_.clear();
     all_sorts_.clear();
 
@@ -1090,6 +1092,85 @@ FunctionSymbol* Theory::get_is_int_fun() {
     return is_int_fun_;
 }
 
+Theory::SpecialRelationKind Theory::special_relation_kind(const FunctionSymbol* fn) noexcept {
+    if (!fn || !fn->is_special_relation()) return SpecialRelationKind::None;
+    std::string_view nm = fn->name();
+    if (nm == smtlib::PARTIAL_ORDER) return SpecialRelationKind::PartialOrder;
+    if (nm == smtlib::LINEAR_ORDER) return SpecialRelationKind::LinearOrder;
+    if (nm == smtlib::PIECEWISE_LINEAR_ORDER) return SpecialRelationKind::PiecewiseLinearOrder;
+    if (nm == smtlib::TREE_ORDER) return SpecialRelationKind::TreeOrder;
+    if (nm == smtlib::TRANSITIVE_CLOSURE) return SpecialRelationKind::TransitiveClosure;
+    return SpecialRelationKind::None;
+}
+
+bool Theory::is_special_relation_name(std::string_view name) noexcept {
+    return name == smtlib::PARTIAL_ORDER ||
+           name == smtlib::LINEAR_ORDER ||
+           name == smtlib::PIECEWISE_LINEAR_ORDER ||
+           name == smtlib::TREE_ORDER ||
+           name == smtlib::TRANSITIVE_CLOSURE;
+}
+
+FunctionSymbol* Theory::mk_special_relation(SpecialRelationKind kind, Sort* elem_sort, uint32_t index) {
+    if (!elem_sort) throw SMTLIBException("Null sort in special relation");
+    std::string_view nm;
+    switch (kind) {
+        case SpecialRelationKind::PartialOrder: nm = smtlib::PARTIAL_ORDER; break;
+        case SpecialRelationKind::LinearOrder: nm = smtlib::LINEAR_ORDER; break;
+        case SpecialRelationKind::PiecewiseLinearOrder: nm = smtlib::PIECEWISE_LINEAR_ORDER; break;
+        case SpecialRelationKind::TreeOrder: nm = smtlib::TREE_ORDER; break;
+        default: throw SMTLIBException("Invalid special relation kind");
+    }
+    Sort* s = elem_sort->real_sort();
+    Sort* p2[2] = {s, s};
+    std::string idx_str = std::to_string(index);
+    std::string_view idx_sv = intern_string(idx_str);
+    std::string_view idxs[1] = {idx_sv};
+    return make_fun_symbol(nm, idxs, p2, bool_sort_, {}, nullptr,
+                           FunctionSymbol::INTERNAL | FunctionSymbol::SPECIAL_RELATION);
+}
+
+std::string_view Theory::register_tc_index_alias(FunctionSymbol* base_rel) {
+    if (!base_rel) throw SMTLIBException("Null base relation in transitive-closure");
+    std::string key;
+    if (base_rel->indices().empty() && !base_rel->is_special_relation()) {
+        key = std::string(base_rel->name());
+    } else {
+        key = base_rel->indexed_name() + "#" + std::to_string(base_rel->id());
+    }
+    std::string_view sv = intern_string(key);
+    tc_index_aliases_[sv] = base_rel;
+    return sv;
+}
+
+FunctionSymbol* Theory::mk_transitive_closure(FunctionSymbol* base_rel) {
+    if (!base_rel) throw SMTLIBException("Null base relation in transitive-closure");
+    if (base_rel->num_params() != 2 ||
+        !base_rel->param_sorts()[0]->real_sort()->equals_sort(base_rel->param_sorts()[1]->real_sort()) ||
+        !base_rel->return_sort()->real_sort()->is_bool_sort()) {
+        throw SMTLIBException("transitive-closure requires a binary Boolean relation (S S) -> Bool");
+    }
+    Sort* s = base_rel->param_sorts()[0]->real_sort();
+    Sort* p2[2] = {s, s};
+    std::string_view idx_sv;
+    if (base_rel->indices().empty() && !base_rel->is_special_relation()) {
+        idx_sv = intern_string(base_rel->name());
+    } else {
+        idx_sv = register_tc_index_alias(base_rel);
+    }
+    std::string_view idxs[1] = {idx_sv};
+    FunctionSymbol* tc = make_fun_symbol(smtlib::TRANSITIVE_CLOSURE, idxs, p2, bool_sort_, {}, nullptr,
+                                         FunctionSymbol::INTERNAL | FunctionSymbol::SPECIAL_RELATION);
+    tc_base_rel_[tc] = base_rel;
+    return tc;
+}
+
+FunctionSymbol* Theory::get_tc_base_relation(const FunctionSymbol* tc_fn) const noexcept {
+    if (!tc_fn) return nullptr;
+    auto it = tc_base_rel_.find(tc_fn);
+    return (it != tc_base_rel_.end()) ? it->second : nullptr;
+}
+
 Term* Theory::promote_to_real(Term* t) {
     if (t->sort()->is_real_sort()) return t;
     if (t->is_constant() && t->sort()->is_int_sort()) {
@@ -1244,6 +1325,59 @@ FunctionSymbol* Theory::resolve_function(std::string_view name,
             Sort* p1[1] = {r};
             return make_fun_symbol(smtlib::RE_LOOP, indices, p1, r, {}, nullptr, FunctionSymbol::INTERNAL);
         }
+        // Special relations: (_ partial-order k), (_ linear-order k),
+        // (_ piecewise-linear-order k), (_ tree-order k), (_ transitive-closure R)
+        if (name == smtlib::PARTIAL_ORDER || name == smtlib::LINEAR_ORDER ||
+            name == smtlib::PIECEWISE_LINEAR_ORDER || name == smtlib::TREE_ORDER) {
+            if (indices.size() != 1) {
+                throw SMTLIBException("'" + std::string(name) + "' expects exactly one numeral index");
+            }
+            (void)parse_positive_u32_index(indices[0], name, 0);
+            if (param_sorts.size() != 2 || !param_sorts[0]->real_sort()->equals_sort(param_sorts[1]->real_sort())) {
+                throw SMTLIBException("Special relation '" + std::string(name) + "' expects two arguments of the same sort");
+            }
+            if (ret_sort && !ret_sort->real_sort()->is_bool_sort()) {
+                throw SMTLIBException("Special relation '" + std::string(name) + "' must have Bool return sort");
+            }
+            Sort* s = param_sorts[0]->real_sort();
+            Sort* p2[2] = {s, s};
+            return make_fun_symbol(name, indices, p2, bool_sort_, {}, nullptr,
+                                   FunctionSymbol::INTERNAL | FunctionSymbol::SPECIAL_RELATION);
+        }
+        if (name == smtlib::TRANSITIVE_CLOSURE) {
+            if (indices.size() != 1) {
+                throw SMTLIBException("'transitive-closure' expects exactly one relation index");
+            }
+            if (param_sorts.size() != 2 || !param_sorts[0]->real_sort()->equals_sort(param_sorts[1]->real_sort())) {
+                throw SMTLIBException("'transitive-closure' expects two arguments of the same sort");
+            }
+            if (ret_sort && !ret_sort->real_sort()->is_bool_sort()) {
+                throw SMTLIBException("'transitive-closure' must have Bool return sort");
+            }
+            FunctionSymbol* base_rel = nullptr;
+            if (auto it = tc_index_aliases_.find(indices[0]); it != tc_index_aliases_.end()) {
+                base_rel = it->second;
+            } else {
+                base_rel = lookup_declared_fun(indices[0]);
+                if (!base_rel) {
+                    try {
+                        base_rel = get_function_with_result(indices[0], {}, bool_sort_, param_sorts);
+                    } catch (const SMTLIBException&) {
+                        base_rel = nullptr;
+                    }
+                }
+            }
+            if (!base_rel) {
+                throw SMTLIBException("Unknown base relation '" + std::string(indices[0]) + "' in 'transitive-closure'");
+            }
+            if (base_rel->num_params() != 2 ||
+                !base_rel->param_sorts()[0]->real_sort()->equals_sort(param_sorts[0]->real_sort()) ||
+                !base_rel->param_sorts()[1]->real_sort()->equals_sort(param_sorts[1]->real_sort()) ||
+                !base_rel->return_sort()->real_sort()->is_bool_sort()) {
+                throw SMTLIBException("Base relation in 'transitive-closure' must be a binary Boolean relation matching argument sorts");
+            }
+            return mk_transitive_closure(base_rel);
+        }
         // Check parametric datatype constructor / selector
         if (ret_sort && ret_sort->is_datatype_sort()) {
             // handled below if needed
@@ -1265,6 +1399,17 @@ FunctionSymbol* Theory::resolve_function(std::string_view name,
         if (name == smtlib::OR && !param_sorts.empty() && all_bool()) return or_fun_;
         if (name == smtlib::IMPLIES && param_sorts.size() >= 2 && all_bool()) return implies_fun_;
         if (name == smtlib::XOR && param_sorts.size() >= 2 && all_bool()) return xor_fun_;
+        // Unindexed special relation shorthand (e.g. (partial-order a b))
+        if ((name == smtlib::PARTIAL_ORDER || name == smtlib::LINEAR_ORDER ||
+             name == smtlib::PIECEWISE_LINEAR_ORDER || name == smtlib::TREE_ORDER) &&
+            param_sorts.size() == 2 &&
+            param_sorts[0]->real_sort()->equals_sort(param_sorts[1]->real_sort()) &&
+            (!ret_sort || ret_sort->real_sort()->is_bool_sort())) {
+            Sort* s = param_sorts[0]->real_sort();
+            Sort* p2[2] = {s, s};
+            return make_fun_symbol(name, {}, p2, bool_sort_, {}, nullptr,
+                                   FunctionSymbol::INTERNAL | FunctionSymbol::SPECIAL_RELATION);
+        }
         if (name == smtlib::EQUALS && param_sorts.size() >= 2) {
             Sort* s = param_sorts[0]->real_sort();
             for (Sort* ps : param_sorts) {

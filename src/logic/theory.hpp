@@ -148,6 +148,23 @@ public:
     FunctionSymbol* get_to_int_fun();
     FunctionSymbol* get_is_int_fun();
 
+    // Special relations (Z3 extension: partial-order, linear-order, piecewise-linear-order,
+    // tree-order, transitive-closure)
+    enum class SpecialRelationKind : uint8_t {
+        None = 0,
+        PartialOrder,
+        LinearOrder,
+        PiecewiseLinearOrder,
+        TreeOrder,
+        TransitiveClosure,
+    };
+    static SpecialRelationKind special_relation_kind(const FunctionSymbol* fn) noexcept;
+    static bool is_special_relation_name(std::string_view name) noexcept;
+    FunctionSymbol* mk_special_relation(SpecialRelationKind kind, Sort* elem_sort, uint32_t index = 0);
+    FunctionSymbol* mk_transitive_closure(FunctionSymbol* base_rel);
+    FunctionSymbol* get_tc_base_relation(const FunctionSymbol* tc_fn) const noexcept;
+    std::string_view register_tc_index_alias(FunctionSymbol* base_rel);
+
     // Term constructors (hash-consed)
     Term* term(std::string_view name, std::span<Term* const> params = {});
     Term* term(std::string_view name, std::span<const std::string_view> indices,
@@ -333,6 +350,8 @@ private:
     std::unordered_map<uint32_t, std::vector<LetTerm*>> let_cache_;
     std::unordered_map<std::string_view, FunctionSymbol*> model_value_cache_;
     std::unordered_map<std::string_view, Sort*> sort_var_cache_;
+    std::unordered_map<const FunctionSymbol*, FunctionSymbol*> tc_base_rel_;
+    std::unordered_map<std::string_view, FunctionSymbol*, TransparentStringHash, std::equal_to<>> tc_index_aliases_;
     std::vector<FunctionSymbol*> all_funs_;
     std::vector<Sort*> all_sorts_;
 };

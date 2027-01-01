@@ -1493,6 +1493,170 @@ void test_prefer_lookahead_cube_and_on_binding() {
     std::cout << "[PASS] test_prefer_lookahead_cube_and_on_binding\n";
 }
 
+void test_special_relations_cpp_api() {
+    helix::context c;
+    helix::sort S = c.uninterpreted_sort("SR_S");
+    helix::expr a = c.constant("sr_a", S);
+    helix::expr b = c.constant("sr_b", S);
+    helix::expr d = c.constant("sr_d", S);
+    helix::expr e = c.constant("sr_e", S);
+
+    helix::func_decl po = helix::partial_order(S, 0);
+    helix::func_decl lo = helix::linear_order(S, 0);
+    helix::func_decl plo = helix::piecewise_linear_order(S, 0);
+    helix::func_decl to = helix::tree_order(S, 0);
+    helix::func_decl R = c.function("SR_R", S, S, c.bool_sort());
+    helix::func_decl tcR = helix::transitive_closure(R);
+    helix::func_decl tcR2 = R.transitive_closure();
+
+    check(po.decl_kind() == HELIX_OP_SPECIAL_RELATION_PO, "po decl_kind");
+    check(lo.decl_kind() == HELIX_OP_SPECIAL_RELATION_LO, "lo decl_kind");
+    check(plo.decl_kind() == HELIX_OP_SPECIAL_RELATION_PLO, "plo decl_kind");
+    check(to.decl_kind() == HELIX_OP_SPECIAL_RELATION_TO, "to decl_kind");
+    check(tcR.decl_kind() == HELIX_OP_SPECIAL_RELATION_TC, "tc decl_kind");
+    check(tcR == tcR2, "func_decl::transitive_closure matches free function");
+
+    // 1. Partial order: transitivity + antisymmetry + model eval
+    {
+        helix::solver s(c, "ALL");
+        s.add(po(a, b));
+        s.add(po(b, d));
+        s.push();
+        s.add(!po(a, d));
+        check(s.check() == helix::unsat, "api po transitivity unsat");
+        s.pop();
+
+        s.add(!po(b, a));
+        check(s.check() == helix::sat, "api po sat");
+        helix::model m = s.get_model();
+        check(m.eval(po(a, d), true).is_true(), "api po model eval a<=d");
+        check(m.eval(po(b, a), true).is_false(), "api po model eval !(b<=a)");
+        check(m.eval(po(a, a), true).is_true(), "api po model eval reflexive");
+
+        // Snapshot/translated model evaluation across contexts
+        helix::context c2;
+        helix::model m2 = helix::model(c2, Helix_model_translate(c, m, c2));
+        helix::expr po_ad_2 = helix::expr(c2, Helix_translate(c, po(a, d), c2));
+        helix::expr po_ba_2 = helix::expr(c2, Helix_translate(c, po(b, a), c2));
+        check(m2.eval(po_ad_2, true).is_true(), "translated po model eval true");
+        check(m2.eval(po_ba_2, true).is_false(), "translated po model eval false");
+    }
+
+    // 2. Linear order: totality + Bool 3-chain UNSAT
+    {
+        helix::solver s(c, "ALL");
+        s.add(!lo(a, b));
+        s.add(!lo(b, a));
+        check(s.check() == helix::unsat, "api lo totality unsat");
+
+        helix::solver sb(c, "ALL");
+        helix::func_decl lo_b = helix::linear_order(c.bool_sort(), 0);
+        helix::expr p = c.bool_const("sr_p"), q = c.bool_const("sr_q"), r = c.bool_const("sr_r");
+        sb.add(!lo_b(p, q));
+        sb.add(!lo_b(q, r));
+        check(sb.check() == helix::unsat, "api lo bool 3-chain unsat");
+    }
+
+    // 3. Piecewise linear order: disjoint chains SAT, linked UNSAT
+    {
+        helix::solver s(c, "ALL");
+        s.add(plo(a, b));
+        s.add(plo(d, e));
+        s.add(!plo(a, d));
+        s.add(!plo(d, a));
+        check(s.check() == helix::sat, "api plo disjoint sat");
+        helix::model m = s.get_model();
+        check(m.eval(plo(a, b), true).is_true(), "api plo eval a<=b");
+        check(m.eval(plo(a, d), true).is_false(), "api plo eval !(a<=d)");
+        s.push();
+        s.add(plo(b, e));
+        check(s.check() == helix::unsat, "api plo linked unsat");
+        s.pop();
+        check(s.check() == helix::sat, "api plo pop restores sat");
+    }
+
+    // 4. Tree order: branching SAT, inverted diamond UNSAT
+    {
+        helix::solver s(c, "ALL");
+        s.add(to(a, b));
+        s.add(to(a, d));
+        s.add(!to(b, d));
+        s.add(!to(d, b));
+        check(s.check() == helix::sat, "api to branching sat");
+        helix::model m = s.get_model();
+        check(m.eval(to(a, b), true).is_true(), "api to eval a<=b");
+        check(m.eval(to(b, d), true).is_false(), "api to eval !(b<=d)");
+        s.push();
+        s.add(to(b, e));
+        s.add(to(d, e));
+        check(s.check() == helix::unsat, "api to inverted diamond unsat");
+        s.pop();
+    }
+
+    // 5. Transitive closure: unfolding + irreflexive negative + model eval + snapshot eval
+    {
+        helix::solver s(c, "ALL");
+        s.add(tcR(a, b));
+        s.add(!R(a, b));
+        s.add(!tcR(b, a));
+        check(s.check() == helix::sat, "api tc unfold sat");
+        helix::model m = s.get_model();
+        check(m.eval(tcR(a, b), true).is_true(), "api tc model eval tcR(a,b)");
+        check(m.eval(R(a, b), true).is_false(), "api tc model eval !R(a,b)");
+        check(m.eval(tcR(b, a), true).is_false(), "api tc model eval !tcR(b,a)");
+        // Mutating model forces snapshot evaluator path!
+        helix::expr z = c.int_const("sr_dummy_z");
+        m.add_const_interp(z.decl(), c.int_val(7));
+        check(m.eval(tcR(a, b), true).is_true(), "api tc snapshot eval tcR(a,b)");
+        check(m.eval(tcR(b, a), true).is_false(), "api tc snapshot eval !tcR(b,a)");
+
+        // Adding R(b, d) & !tcR(a, d) -> UNSAT
+        s.add(R(b, d));
+        s.add(!tcR(a, d));
+        check(s.check() == helix::unsat, "api tc transitivity unsat");
+    }
+
+    std::cout << "[PASS] test_special_relations_cpp_api\n";
+}
+
+void test_model_extrapolate_cpp_api() {
+    helix::context c;
+    helix::expr x = c.int_const("ex_x");
+    helix::expr y = c.int_const("ex_y");
+    helix::expr p = c.bool_const("ex_p");
+    helix::expr q = c.bool_const("ex_q");
+
+    helix::expr fml = (p || (x >= 10 && y <= 5)) && helix::implies(q, x + y <= 20) && (x >= 0);
+    helix::solver s(c, "QF_LIA");
+    s.add(!p);
+    s.add(q);
+    s.add(fml);
+    check(s.check() == helix::sat, "extrapolate setup sat");
+    helix::model m = s.get_model();
+
+    helix::expr ext1 = m.extrapolate(fml);
+    helix::expr ext2 = helix::model_extrapolate(m, fml);
+    check(helix::eq(ext1, ext2), "model::extrapolate matches free model_extrapolate");
+    check(m.eval(ext1, true).is_true(), "extrapolated implicant holds in model");
+    // Soundness: ext1 => fml
+    {
+        helix::solver chk(c, "QF_LIA");
+        chk.add(ext1);
+        chk.add(!fml);
+        check(chk.check() == helix::unsat, "extrapolate implicant entails original formula");
+    }
+    // Implicant should be a literal cube (no top-level disjunction `or`)
+    check(ext1.to_string().find("(or ") == std::string::npos, "extrapolate eliminates disjunctions");
+
+    // Formula false under model must extrapolate to false
+    helix::expr false_fml = (x < 0) || p;
+    check(m.eval(false_fml, true).is_false(), "false_fml is false in model");
+    helix::expr ext_false = m.extrapolate(false_fml);
+    check(ext_false.is_false(), "extrapolate returns false when model falsifies formula");
+
+    std::cout << "[PASS] test_model_extrapolate_cpp_api\n";
+}
+
 } // namespace
 
 int run_api_parity_r7_tests() {
@@ -1507,6 +1671,8 @@ int run_api_parity_r7_tests() {
     test_optimize_cpp_api();
     test_pb_mus_and_on_clause_cpp_api();
     test_prefer_lookahead_cube_and_on_binding();
+    test_special_relations_cpp_api();
+    test_model_extrapolate_cpp_api();
     std::cout << "All API parity round 7 tests passed!\n";
     return 0;
 }

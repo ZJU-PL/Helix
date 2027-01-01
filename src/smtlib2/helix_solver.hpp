@@ -17,6 +17,7 @@
 #include "theory/linar/linar_solve.hpp"
 #include "theory/nl/nia_bv_approx.hpp"
 #include "theory/quant/quantifier_theory.hpp"
+#include "theory/specrels/special_relations_theory.hpp"
 #include "theory/strings/string_theory.hpp"
 #ifdef HELIX_HAS_LIBPOLY
 #include "mcsat/helix_mcsat_bridge.hpp"
@@ -194,6 +195,7 @@ public:
     std::vector<std::pair<Sort*, std::vector<Term*>>> get_model_sort_universes();
     std::vector<ModelBuilder::DivZeroEntry> get_model_div_zero_interps();
     std::vector<ModelBuilder::FpPartialEntry> get_model_fp_partial_interps();
+    std::vector<specrels::SpecialRelationsTheory::RelModelData> get_model_specrel_interps();
     std::vector<FunctionSymbol*> get_model_unmaterialized_string_funs();
     Term* congruence_root(Term* t) const;
     Term* congruence_next(Term* t) const;
@@ -232,6 +234,7 @@ public:
     bv::BvTheory* bv_theory() const noexcept { return bv_theory_.get(); }
     LinArSolve* linar() const noexcept { return linar_.get(); }
     strings::StringTheory* string_theory() const noexcept { return strings_.get(); }
+    specrels::SpecialRelationsTheory* special_relations_theory() const noexcept { return specrels_.get(); }
     const SolverBackendState& backend_state() const noexcept { return backend_; }
     bool has_simplex_model() const noexcept {
         return last_result_ == LBool::SAT && linar_ &&
@@ -403,6 +406,7 @@ private:
     std::unique_ptr<LinArSolve> linar_;
     std::unique_ptr<Clausifier> clausifier_;
     std::unique_ptr<strings::StringTheory> strings_;
+    std::unique_ptr<specrels::SpecialRelationsTheory> specrels_;
     std::unique_ptr<QuantifierTheory> quant_;
     std::unique_ptr<UserPropagatorTheory> user_prop_;
     std::unique_ptr<bv::BvTheory> bv_theory_;

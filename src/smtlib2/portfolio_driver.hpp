@@ -58,6 +58,7 @@ struct PortfolioFeatures {
     bool has_bitvectors = false;
     bool has_arrays = false;
     bool has_fp = false;
+    bool has_special_relations = false;
     bool has_patterns = false;
     bool large_input = false;
     bool produce_proofs = false;

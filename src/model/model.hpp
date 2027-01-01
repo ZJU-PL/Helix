@@ -7,6 +7,7 @@
 #include "logic/theory.hpp"
 #include "theory/cclosure/cclosure.hpp"
 #include "theory/linar/linar_solve.hpp"
+#include "theory/specrels/special_relations_theory.hpp"
 
 #include <string>
 #include <unordered_map>
@@ -31,6 +32,7 @@ public:
     void set_elim_defs(const std::vector<std::pair<Term*, Term*>>& defs) { elim_defs_ = defs; }
     void set_unc_model_steps(const std::vector<UnconstrainedModelStep>& steps) { unc_model_steps_ = steps; }
     void set_string_theory(strings::StringTheory* st) noexcept { strings_ = st; }
+    void set_special_relations_theory(specrels::SpecialRelationsTheory* sr) noexcept { specrels_ = sr; }
     void set_fun_default_overrides(const std::unordered_map<FunctionSymbol*, Term*>& overrides) {
         fun_default_overrides_ = overrides;
     }
@@ -112,6 +114,10 @@ public:
     };
     std::vector<FuncInterpData> get_func_interps();
     std::vector<std::pair<Sort*, std::vector<Term*>>> get_sort_universes();
+    std::vector<specrels::SpecialRelationsTheory::RelModelData> get_specrel_models() const {
+        return specrels_ ? specrels_->export_model_data()
+                         : std::vector<specrels::SpecialRelationsTheory::RelModelData>{};
+    }
     const std::vector<DivZeroEntry>& div_zero_table() const noexcept { return div_zero_table_; }
     const std::unordered_set<FunctionSymbol*>& unmaterialized_string_funs() const noexcept {
         return unmaterialized_string_funs_;
@@ -150,6 +156,7 @@ private:
     LinArSolve& linar_;
     Clausifier& clausifier_;
     strings::StringTheory* strings_ = nullptr;
+    specrels::SpecialRelationsTheory* specrels_ = nullptr;
     [[maybe_unused]] bool partial_;
 
     uint32_t fresh_val_ctr_ = 0;

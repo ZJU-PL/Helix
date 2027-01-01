@@ -4427,6 +4427,11 @@ class ModelRef(HelixPPObject):
         res = Helix_qe_model_project_with_witness(self.ctx.ref(), self.model, len(vs), _vs, fml.as_ast(), defs.map)
         return _to_expr_ref(res, self.ctx), defs
 
+    def extrapolate(self, fml):
+        """Extract a model-true implicant cube of `fml` under this model (Z3 `model_extrapolate`)."""
+        e = BoolSort(self.ctx).cast(fml)
+        return _to_expr_ref(Helix_model_extrapolate(self.ctx.ref(), self.model, e.as_ast()), self.ctx)
+
     def __copy__(self):
         return self.translate(self.ctx)
 
@@ -4442,6 +4447,12 @@ def Model(ctx=None, eval=None):
         for k, v in eval.items():
             mdl.update_value(k, v)
     return mdl
+
+
+def model_extrapolate(m, fml):
+    """Extract a model-true implicant cube of `fml` under model `m` (Z3 `Z3_model_extrapolate`)."""
+    _hx_assert(isinstance(m, ModelRef), "ModelRef expected")
+    return m.extrapolate(fml)
 
 
 def qe_lite(vars, body):
@@ -4889,6 +4900,15 @@ class Solver(HelixPPObject):
     def set_initial_value(self, var, value):
         value = var.sort().cast(value)
         Helix_solver_set_initial_value(self.ctx.ref(), self.solver, var.as_ast(), value.as_ast())
+
+    def prefer(self, formula):
+        """Add a soft Boolean polarity/decision preference hint for subsequent `check()` calls."""
+        e = BoolSort(self.ctx).cast(formula)
+        Helix_solver_prefer(self.ctx.ref(), self.solver, e.as_ast())
+
+    def reset_preferences(self):
+        """Clear all `prefer()` hints registered on this solver."""
+        Helix_solver_reset_preferences(self.ctx.ref(), self.solver)
 
     def statistics(self):
         return Statistics(Helix_solver_get_statistics(self.ctx.ref(), self.solver), self.ctx)
@@ -6322,6 +6342,7 @@ class UserPropagateBase:
         self._diseq_cb = None
         self._created_cb = None
         self._decide_cb = None
+        self._on_binding_cb = None
 
         def _push_tramp(_uctx, cb):
             self.cb = cb
@@ -6472,6 +6493,24 @@ class UserPropagateBase:
 
         self._decide_cb = USER_PROP_DECIDE_CB(_tramp)
         Helix_solver_propagate_decide(self.ctx.ref(), self.solver.solver, self._decide_cb)
+
+    def add_on_binding(self, on_binding_eh):
+        """Register `on_binding_eh(q, inst) -> bool` invoked before a quantifier instantiation is asserted."""
+        if self.solver is None:
+            return
+        if on_binding_eh is None:
+            self._on_binding_cb = None
+            Helix_solver_propagate_on_binding(self.ctx.ref(), self.solver.solver, None)
+            return
+
+        def _tramp(_uctx, cb, q_ptr, inst_ptr):
+            self.cb = cb
+            eq = _to_expr_ref(Ast(q_ptr), self.ctx)
+            ei = _to_expr_ref(Ast(inst_ptr), self.ctx)
+            return bool(on_binding_eh(eq, ei))
+
+        self._on_binding_cb = USER_PROP_ON_BINDING_CB(_tramp)
+        Helix_solver_propagate_on_binding(self.ctx.ref(), self.solver.solver, self._on_binding_cb)
 
     def add(self, e):
         """Register expression `e` to be watched by this propagator and return `e`."""
@@ -6841,3 +6880,38 @@ class SyGuS(HelixPPObject):
     def solution_string(self) -> str:
         """Return formatted `(define-fun ...)` solution string(s)."""
         return Helix_sygus_get_solution_string(self.ctx.ref(), self.sygus)
+
+
+# =========================================================================
+# Special Relations (Z3-compatible order & transitive-closure relations)
+# =========================================================================
+
+
+def PartialOrder(a, index=0):
+    """Create the binary partial-order special relation `(_ partial-order index)` on sort `a`."""
+    _hx_assert(isinstance(a, SortRef), "SortRef expected")
+    return FuncDeclRef(Helix_mk_partial_order(a.ctx.ref(), a.ast, int(index)), a.ctx)
+
+
+def LinearOrder(a, index=0):
+    """Create the binary linear-order special relation `(_ linear-order index)` on sort `a`."""
+    _hx_assert(isinstance(a, SortRef), "SortRef expected")
+    return FuncDeclRef(Helix_mk_linear_order(a.ctx.ref(), a.ast, int(index)), a.ctx)
+
+
+def PiecewiseLinearOrder(a, index=0):
+    """Create the binary piecewise-linear-order special relation on sort `a`."""
+    _hx_assert(isinstance(a, SortRef), "SortRef expected")
+    return FuncDeclRef(Helix_mk_piecewise_linear_order(a.ctx.ref(), a.ast, int(index)), a.ctx)
+
+
+def TreeOrder(a, index=0):
+    """Create the binary tree-order special relation `(_ tree-order index)` on sort `a`."""
+    _hx_assert(isinstance(a, SortRef), "SortRef expected")
+    return FuncDeclRef(Helix_mk_tree_order(a.ctx.ref(), a.ast, int(index)), a.ctx)
+
+
+def TransitiveClosure(f):
+    """Create the transitive-closure special relation `(_ transitive-closure f)` of binary relation `f`."""
+    _hx_assert(isinstance(f, FuncDeclRef), "FuncDeclRef expected")
+    return FuncDeclRef(Helix_mk_transitive_closure(f.ctx.ref(), f.ast), f.ctx)

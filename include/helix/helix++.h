@@ -618,6 +618,11 @@ public:
     bool is_const() const { return arity() == 0; }
     sort domain(unsigned i) const { sort r(ctx(), Helix_get_domain(ctx(), *this, i)); check_error(); return r; }
     sort range() const { sort r(ctx(), Helix_get_range(ctx(), *this)); check_error(); return r; }
+    func_decl transitive_closure() const {
+        func_decl r(ctx(), Helix_mk_transitive_closure(ctx(), *this));
+        check_error();
+        return r;
+    }
     func_decl_vector accessors() const;
     std::string to_string() const { return ast_ ? std::string(Helix_func_decl_to_string(ctx(), *this)) : std::string(); }
 
@@ -1325,6 +1330,12 @@ public:
             return expr(ctx());
         }
         return expr(ctx(), v);
+    }
+    expr extrapolate(const expr& fml) const {
+        check_context(*this, fml);
+        expr r(ctx(), Helix_model_extrapolate(ctx(), m_, fml));
+        check_error();
+        return r;
     }
     unsigned num_consts() const { return m_ ? Helix_model_get_num_consts(ctx(), m_) : 0; }
     unsigned num_funcs() const { return m_ ? Helix_model_get_num_funcs(ctx(), m_) : 0; }
@@ -4155,6 +4166,13 @@ inline expr qe_model_project(const model& m, const expr_vector& bounds, const ex
     return r;
 }
 
+inline expr model_extrapolate(const model& m, const expr& fml) {
+    check_context(m, fml);
+    expr r(m.ctx(), Helix_model_extrapolate(m.ctx(), m, fml));
+    m.check_error();
+    return r;
+}
+
 inline expr qe_lite(expr_vector& vars, const expr& body) {
     check_context(vars, body);
     expr r(vars.ctx(), Helix_qe_lite(vars.ctx(), vars, body));
@@ -4509,6 +4527,33 @@ inline expr fpa_to_sbv(const expr& rm, const expr& fp, unsigned sz) {
 }
 inline expr fpa_to_real(const expr& fp) {
     expr r(fp.ctx(), Helix_mk_fpa_to_real(fp.ctx(), fp)); fp.check_error(); return r;
+}
+
+// Special relations (Z3-compatible order & transitive-closure relations)
+inline func_decl linear_order(const sort& a, unsigned index) {
+    func_decl r(a.ctx(), Helix_mk_linear_order(a.ctx(), a, index));
+    a.check_error();
+    return r;
+}
+inline func_decl partial_order(const sort& a, unsigned index) {
+    func_decl r(a.ctx(), Helix_mk_partial_order(a.ctx(), a, index));
+    a.check_error();
+    return r;
+}
+inline func_decl piecewise_linear_order(const sort& a, unsigned index) {
+    func_decl r(a.ctx(), Helix_mk_piecewise_linear_order(a.ctx(), a, index));
+    a.check_error();
+    return r;
+}
+inline func_decl tree_order(const sort& a, unsigned index) {
+    func_decl r(a.ctx(), Helix_mk_tree_order(a.ctx(), a, index));
+    a.check_error();
+    return r;
+}
+inline func_decl transitive_closure(const func_decl& f) {
+    func_decl r(f.ctx(), Helix_mk_transitive_closure(f.ctx(), f));
+    f.check_error();
+    return r;
 }
 
 } // namespace helix

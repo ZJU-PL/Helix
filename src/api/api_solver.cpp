@@ -176,6 +176,19 @@ model_ref* snapshot_model(context* ctx, HelixSolver& hs, bool translate) {
         if (tv) dz_snaps.push_back({e.op, e.dividend, tv});
     }
     auto fp_partial_snaps = hs.get_model_fp_partial_interps();
+    auto raw_specrels = hs.get_model_specrel_interps();
+    std::unordered_map<FunctionSymbol*, specrels::SpecialRelationsTheory::RelModelData> sr_snaps;
+    sr_snaps.reserve(raw_specrels.size());
+    for (const auto& rm : raw_specrels) {
+        if (!rm.decl) continue;
+        specrels::SpecialRelationsTheory::RelModelData sm = rm;
+        sm.decl = translate ? tr.translate_fun(rm.decl) : rm.decl;
+        sm.tc_base = (rm.tc_base && translate) ? tr.translate_fun(rm.tc_base) : rm.tc_base;
+        if (translate) {
+            for (Term*& v : sm.values) v = tr.translate_term(v);
+        }
+        sr_snaps[sm.decl] = std::move(sm);
+    }
 
     auto* mr = new model_ref(*ctx);
     mr->model_string = std::move(model_str);
@@ -183,6 +196,7 @@ model_ref* snapshot_model(context* ctx, HelixSolver& hs, bool translate) {
     mr->const_interp_map = std::move(interp_map);
     mr->div_zero_interps = std::move(dz_snaps);
     mr->fp_partial_interps = std::move(fp_partial_snaps);
+    mr->specrel_models = std::move(sr_snaps);
     for (auto& sf : fi_snaps) {
         auto* fi = new func_interp_ref(*ctx);
         fi->owner_mutated = mr->mutated;
@@ -1923,6 +1937,20 @@ Term* eval_snapshot_impl(Theory& th, const model_ref& mr, Term* t, bool completi
         ok = false;
         return nullptr;
     }
+    if (fn->is_special_relation() && ps.size() == 2) {
+        Term* va = eval_snapshot(th, mr, ps[0], completion, ok);
+        if (!ok) return nullptr;
+        Term* vb = eval_snapshot(th, mr, ps[1], completion, ok);
+        if (!ok) return nullptr;
+        auto vals_eq = [](Term* a, Term* b) { return snapshot_values_equal(a, b); };
+        auto eval_base = [&](FunctionSymbol* base, Term* a, Term* b) -> Term* {
+            bool bok = true;
+            Term* r = eval_snapshot(th, mr, th.term(base, a, b), completion, bok);
+            return (bok && r) ? r : th.false_term();
+        };
+        return specrels::SpecialRelationsTheory::evaluate_model_data(
+            th, mr.specrel_models, fn, va, vb, vals_eq, eval_base);
+    }
     if (name == smtlib::TRUE_SYM) return th.true_term();
     if (name == smtlib::FALSE_SYM) return th.false_term();
     fp::RoundingMode rm_val;
@@ -2685,6 +2713,13 @@ Helix_model HELIX_API Helix_model_translate(Helix_context c, Helix_model m, Heli
             if (e.value) dst_mr->div_zero_interps.push_back({e.op, e.dividend, tr.translate_term(e.value)});
         }
         dst_mr->fp_partial_interps = src_mr->fp_partial_interps;
+        for (const auto& [sdecl, sm] : src_mr->specrel_models) {
+            specrels::SpecialRelationsTheory::RelModelData dm = sm;
+            dm.decl = tr.translate_fun(sdecl);
+            dm.tc_base = sm.tc_base ? tr.translate_fun(sm.tc_base) : nullptr;
+            for (Term*& v : dm.values) v = tr.translate_term(v);
+            dst_mr->specrel_models[dm.decl] = std::move(dm);
+        }
         return of_model(dst_mr);
     HELIX_API_CATCH(dst, nullptr)
 }
@@ -2942,6 +2977,53 @@ Helix_ast HELIX_API Helix_qe_model_project(Helix_context c, Helix_model m,
         Term* proj = mbp::generalize_model(ctx->theory(), eval_fn, formulas, elim,
                                            mbp::GenMode::PROJ_LOCAL);
         return of_ast_ref(ctx->wrap_term(proj));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_ast HELIX_API Helix_model_extrapolate(Helix_context c, Helix_model m, Helix_ast fml) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    if (!m || !fml) {
+        to_ctx(c)->set_error(HELIX_INVALID_ARG, "null model or formula in model_extrapolate");
+        return nullptr;
+    }
+    HELIX_API_TRY
+        auto* ctx = to_ctx(c);
+        auto* mr = to_model(m);
+        Term* fterm = get_term(c, fml);
+        if (!fterm) return nullptr;
+        if (!fterm->sort()->is_bool_sort()) {
+            ctx->set_error(HELIX_SORT_ERROR, "model_extrapolate formula must be Boolean");
+            return nullptr;
+        }
+        const bool live = !*mr->mutated && mr->src_solver && mr->epoch == mr->src_solver->model_epoch;
+        auto eval_fn = [&](Term* t) -> Term* {
+            bool ok = true;
+            Term* v = eval_snapshot(ctx->theory(), *mr, t, true, ok);
+            if (ok && v) return v;
+            if (live) {
+                Term* st = ctx_to_solver_term(ctx, mr->src_solver, t);
+                Term* query[1] = {st};
+                auto res = mr->src_solver->solver->get_value(query);
+                if (!res.empty() && res[0].value) {
+                    return solver_to_ctx_term(ctx, mr->src_solver, res[0].value);
+                }
+            }
+            return default_val_for_sort(ctx->theory(), t->sort());
+        };
+        Theory& th = ctx->theory();
+        Term* formulas[1] = {fterm};
+        std::vector<Term*> lits;
+        Term* res = nullptr;
+        if (!mbp::collect_implicant_cube(th, eval_fn, formulas, lits)) {
+            res = th.false_term();
+        } else if (lits.empty()) {
+            res = th.true_term();
+        } else if (lits.size() == 1) {
+            res = lits[0];
+        } else {
+            res = th.mk_and(lits);
+        }
+        return of_ast_ref(ctx->wrap_term(res));
     HELIX_API_CATCH(c, nullptr)
 }
 

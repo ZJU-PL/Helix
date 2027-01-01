@@ -132,6 +132,7 @@ PortfolioFeatures extract_portfolio_features(HelixSolver& solver,
     feat.has_bitvectors = (has_logic && !is_all_or_horn && lg.is_bit_vector()) || scanned.has_bv;
     feat.has_arrays = (has_logic && !is_all_or_horn && lg.is_array()) || scanned.has_arrays;
     feat.has_fp = (has_logic && !is_all_or_horn && lg.is_floating_point()) || scanned.has_fp;
+    feat.has_special_relations = scanned.has_special_relations;
     feat.has_patterns = scanned.has_patterns;
     feat.large_input = (assertions.size() >= 100) || (content.size() >= 25000);
     feat.total_timeout_ms = total_timeout_ms;
@@ -269,8 +270,8 @@ PortfolioStrategy PortfolioDriver::get_strategy(bool incremental,
                                                 std::string_view logic,
                                                 const PortfolioFeatures& f) {
     PortfolioStrategy s;
-    if (incremental || f.explicit_side_engine || f.has_objectives) {
-        // Incremental track, OMT objectives, or explicit user side-engine flag:
+    if (incremental || f.explicit_side_engine || f.has_objectives || f.has_special_relations) {
+        // Incremental track, OMT objectives, special relations, or explicit user side-engine flag:
         // single in-process configuration (never fork / never override user choice).
         s.add(0.0, incremental ? "incremental-default" : "default");
         return s;

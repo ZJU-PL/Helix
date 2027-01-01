@@ -26,6 +26,7 @@ public:
     static constexpr uint32_t SELECTOR              = 256u;
     static constexpr uint32_t TESTER                = 512u;
     static constexpr uint32_t NUMERALDECL           = 1024u;
+    static constexpr uint32_t SPECIAL_RELATION      = 2048u;
 
     FunctionSymbol(uint32_t id, std::string_view name,
                    std::span<const std::string_view> indices,
@@ -71,6 +72,7 @@ public:
     bool is_constructor() const noexcept { return (flags_ & CONSTRUCTOR) != 0; }
     bool is_selector() const noexcept { return (flags_ & SELECTOR) != 0; }
     bool is_tester() const noexcept { return (flags_ & TESTER) != 0; }
+    bool is_special_relation() const noexcept { return (flags_ & SPECIAL_RELATION) != 0; }
     bool is_defined() const noexcept { return definition_ != nullptr; }
 
     bool is_uninterpreted() const noexcept {

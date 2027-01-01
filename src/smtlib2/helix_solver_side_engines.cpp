@@ -424,6 +424,7 @@ bool HelixSolver::induct_supports_unsat_cores() noexcept {
 
 bool HelixSolver::can_use_chc() const {
     if (has_user_propagator()) return false;
+    if (current_formula_features().has_special_relations) return false;
     if (!theory_.has_logic() || theory_.logic().name() != "HORN") return false;
     if (options_.produce_interpolants() || options_.produce_unsat_cores() ||
         options_.produce_unsat_assumptions()) {

@@ -109,6 +109,10 @@ FormulaFeatures scan_formula_features(std::span<Term* const> assertions,
             const FunctionSymbol* fn = app->function();
             const std::string_view nm = fn->name();
 
+            if (fn->is_special_relation()) {
+                feat.has_special_relations = true;
+                feat.has_uf = true;
+            }
             if (fn->is_constructor() || fn->is_selector() || fn->is_tester()) {
                 feat.has_dt = true;
             }

@@ -144,6 +144,17 @@ Helix_decl_kind classify_decl(FunctionSymbol* f) {
     if (n == smtlib::FF_NEG) return HELIX_OP_FF_NEG;
     if (n == smtlib::FF_MUL) return HELIX_OP_FF_MUL;
     if (n == smtlib::FF_BITSUM) return HELIX_OP_FF_BITSUM;
+    // Special relations
+    if (f->is_special_relation()) {
+        switch (Theory::special_relation_kind(f)) {
+            case Theory::SpecialRelationKind::LinearOrder: return HELIX_OP_SPECIAL_RELATION_LO;
+            case Theory::SpecialRelationKind::PartialOrder: return HELIX_OP_SPECIAL_RELATION_PO;
+            case Theory::SpecialRelationKind::PiecewiseLinearOrder: return HELIX_OP_SPECIAL_RELATION_PLO;
+            case Theory::SpecialRelationKind::TreeOrder: return HELIX_OP_SPECIAL_RELATION_TO;
+            case Theory::SpecialRelationKind::TransitiveClosure: return HELIX_OP_SPECIAL_RELATION_TC;
+            default: break;
+        }
+    }
     return HELIX_OP_INTERNAL;
 }
 

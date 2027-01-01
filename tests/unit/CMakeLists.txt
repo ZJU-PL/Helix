@@ -7,6 +7,7 @@ add_executable(helix_unit_tests
     test_bv_rewrites.cpp
     test_fp.cpp
     test_strings.cpp
+    test_specrels.cpp
     test_dpll_preproc.cpp
     test_arith_dl.cpp
     test_arrays_quant.cpp
@@ -52,6 +53,7 @@ foreach(suite IN ITEMS
     bv
     fp
     strings
+    specrels
     dpll_preproc
     arith_dl
     arrays_quant

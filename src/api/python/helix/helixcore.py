@@ -948,6 +948,8 @@ def _bind_signatures(library):
     library.Helix_model_get_sort_universe.argtypes = [ContextObj, ModelObj, Sort]
     library.Helix_qe_model_project.restype = Ast
     library.Helix_qe_model_project.argtypes = [ContextObj, ModelObj, ctypes.c_uint, ctypes.POINTER(Ast), Ast]
+    library.Helix_model_extrapolate.restype = Ast
+    library.Helix_model_extrapolate.argtypes = [ContextObj, ModelObj, Ast]
     library.Helix_model_to_string.restype = ctypes.c_char_p
     library.Helix_model_to_string.argtypes = [ContextObj, ModelObj]
     library.Helix_func_interp_inc_ref.restype = None
@@ -1078,6 +1080,10 @@ def _bind_signatures(library):
     library.Helix_solver_to_dimacs_string.argtypes = [ContextObj, SolverObj, ctypes.c_bool]
     library.Helix_solver_set_initial_value.restype = None
     library.Helix_solver_set_initial_value.argtypes = [ContextObj, SolverObj, Ast, Ast]
+    library.Helix_solver_prefer.restype = None
+    library.Helix_solver_prefer.argtypes = [ContextObj, SolverObj, Ast]
+    library.Helix_solver_reset_preferences.restype = None
+    library.Helix_solver_reset_preferences.argtypes = [ContextObj, SolverObj]
     library.Helix_solver_solve_for.restype = None
     library.Helix_solver_solve_for.argtypes = [ContextObj, SolverObj, AstVectorObj, AstVectorObj, AstVectorObj]
     library.Helix_solver_import_model_converter.restype = None
@@ -1098,6 +1104,8 @@ def _bind_signatures(library):
     library.Helix_solver_propagate_created.argtypes = [ContextObj, SolverObj, ctypes.c_void_p]
     library.Helix_solver_propagate_decide.restype = None
     library.Helix_solver_propagate_decide.argtypes = [ContextObj, SolverObj, ctypes.c_void_p]
+    library.Helix_solver_propagate_on_binding.restype = None
+    library.Helix_solver_propagate_on_binding.argtypes = [ContextObj, SolverObj, ctypes.c_void_p]
     library.Helix_solver_propagate_register.restype = None
     library.Helix_solver_propagate_register.argtypes = [ContextObj, SolverObj, Ast]
     library.Helix_solver_propagate_register_cb.restype = None
@@ -1452,6 +1460,16 @@ def _bind_signatures(library):
     library.Helix_solver_get_abduct.argtypes = [ContextObj, SolverObj, ctypes.c_char_p, Ast, SygusGrammarObj, ctypes.POINTER(Ast)]
     library.Helix_solver_get_abduct_next.restype = ctypes.c_int
     library.Helix_solver_get_abduct_next.argtypes = [ContextObj, SolverObj, ctypes.POINTER(Ast)]
+    library.Helix_mk_linear_order.restype = FuncDecl
+    library.Helix_mk_linear_order.argtypes = [ContextObj, Sort, ctypes.c_uint]
+    library.Helix_mk_partial_order.restype = FuncDecl
+    library.Helix_mk_partial_order.argtypes = [ContextObj, Sort, ctypes.c_uint]
+    library.Helix_mk_piecewise_linear_order.restype = FuncDecl
+    library.Helix_mk_piecewise_linear_order.argtypes = [ContextObj, Sort, ctypes.c_uint]
+    library.Helix_mk_tree_order.restype = FuncDecl
+    library.Helix_mk_tree_order.argtypes = [ContextObj, Sort, ctypes.c_uint]
+    library.Helix_mk_transitive_closure.restype = FuncDecl
+    library.Helix_mk_transitive_closure.argtypes = [ContextObj, FuncDecl]
 
 _load_library()
 
@@ -3276,6 +3294,11 @@ def Helix_qe_model_project(a0, a1, a2, a3, a4):
     _check_error(a0)
     return r
 
+def Helix_model_extrapolate(a0, a1, a2):
+    r = _lib.Helix_model_extrapolate(a0, a1, a2)
+    _check_error(a0)
+    return r
+
 def Helix_model_to_string(a0, a1):
     r = _lib.Helix_model_to_string(a0, a1)
     _check_error(a0)
@@ -3576,6 +3599,14 @@ def Helix_solver_set_initial_value(a0, a1, a2, a3):
     _lib.Helix_solver_set_initial_value(a0, a1, a2, a3)
     _check_error(a0)
 
+def Helix_solver_prefer(a0, a1, a2):
+    _lib.Helix_solver_prefer(a0, a1, a2)
+    _check_error(a0)
+
+def Helix_solver_reset_preferences(a0, a1):
+    _lib.Helix_solver_reset_preferences(a0, a1)
+    _check_error(a0)
+
 def Helix_solver_solve_for(a0, a1, a2, a3, a4):
     _lib.Helix_solver_solve_for(a0, a1, a2, a3, a4)
     _check_error(a0)
@@ -3599,6 +3630,7 @@ USER_PROP_FINAL_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)
 USER_PROP_EQ_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
 USER_PROP_CREATED_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
 USER_PROP_DECIDE_CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint, ctypes.c_bool)
+USER_PROP_ON_BINDING_CB = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
 
 def Helix_solver_propagate_init(a0, a1, a2, push_cb, pop_cb, fresh_cb):
     p0 = ctypes.cast(push_cb, ctypes.c_void_p) if push_cb is not None else None
@@ -3635,6 +3667,11 @@ def Helix_solver_propagate_created(a0, a1, cb):
 def Helix_solver_propagate_decide(a0, a1, cb):
     p = ctypes.cast(cb, ctypes.c_void_p) if cb is not None else None
     _lib.Helix_solver_propagate_decide(a0, a1, p)
+    _check_error(a0)
+
+def Helix_solver_propagate_on_binding(a0, a1, cb):
+    p = ctypes.cast(cb, ctypes.c_void_p) if cb is not None else None
+    _lib.Helix_solver_propagate_on_binding(a0, a1, p)
     _check_error(a0)
 
 def Helix_solver_propagate_register(a0, a1, a2):
@@ -4462,3 +4499,33 @@ def Helix_solver_get_abduct_next(a0, a1, a2):
     r = _lib.Helix_solver_get_abduct_next(a0, a1, a2)
     _check_error(a0)
     return int(r)
+
+
+def Helix_mk_linear_order(a0, a1, a2):
+    r = _lib.Helix_mk_linear_order(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+
+def Helix_mk_partial_order(a0, a1, a2):
+    r = _lib.Helix_mk_partial_order(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+
+def Helix_mk_piecewise_linear_order(a0, a1, a2):
+    r = _lib.Helix_mk_piecewise_linear_order(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+
+def Helix_mk_tree_order(a0, a1, a2):
+    r = _lib.Helix_mk_tree_order(a0, a1, a2)
+    _check_error(a0)
+    return r
+
+
+def Helix_mk_transitive_closure(a0, a1):
+    r = _lib.Helix_mk_transitive_closure(a0, a1)
+    _check_error(a0)
+    return r

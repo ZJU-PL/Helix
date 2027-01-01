@@ -265,6 +265,7 @@ struct model_ref final : public object {
     std::unordered_map<Sort*, std::vector<Term*>> sort_universe_map;
     std::vector<ModelBuilder::DivZeroEntry> div_zero_interps;
     std::vector<ModelBuilder::FpPartialEntry> fp_partial_interps;
+    std::unordered_map<FunctionSymbol*, specrels::SpecialRelationsTheory::RelModelData> specrel_models;
 
     explicit model_ref(context& c) : object(c) {}
     ~model_ref() override;

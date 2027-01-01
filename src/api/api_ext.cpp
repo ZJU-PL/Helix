@@ -655,6 +655,7 @@ model_ref* copy_model(context* ctx, const model_ref& src) {
     m->sort_universe_map = src.sort_universe_map;
     m->div_zero_interps = src.div_zero_interps;
     m->fp_partial_interps = src.fp_partial_interps;
+    m->specrel_models = src.specrel_models;
     return m;
 }
 
@@ -1882,6 +1883,76 @@ void HELIX_API Helix_solver_import_model_converter(Helix_context c, Helix_solver
     model_converter_defs mc = s->imported_mc;
     mc.insert(mc.end(), s->pp_mc.begin(), s->pp_mc.end());
     d->imported_mc = std::move(mc);
+}
+
+// =========================================================================
+// Special Relations (Z3-compatible order & transitive-closure relations)
+// =========================================================================
+
+Helix_func_decl HELIX_API Helix_mk_linear_order(Helix_context c, Helix_sort a, unsigned id) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        auto* ctx = to_ctx(c);
+        Sort* s = get_sort(c, a);
+        if (!s) return nullptr;
+        FunctionSymbol* f = ctx->theory().mk_special_relation(
+            Theory::SpecialRelationKind::LinearOrder, s, id);
+        return of_fun_ref(ctx->wrap_fun(f));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_func_decl HELIX_API Helix_mk_partial_order(Helix_context c, Helix_sort a, unsigned id) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        auto* ctx = to_ctx(c);
+        Sort* s = get_sort(c, a);
+        if (!s) return nullptr;
+        FunctionSymbol* f = ctx->theory().mk_special_relation(
+            Theory::SpecialRelationKind::PartialOrder, s, id);
+        return of_fun_ref(ctx->wrap_fun(f));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_func_decl HELIX_API Helix_mk_piecewise_linear_order(Helix_context c, Helix_sort a, unsigned id) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        auto* ctx = to_ctx(c);
+        Sort* s = get_sort(c, a);
+        if (!s) return nullptr;
+        FunctionSymbol* f = ctx->theory().mk_special_relation(
+            Theory::SpecialRelationKind::PiecewiseLinearOrder, s, id);
+        return of_fun_ref(ctx->wrap_fun(f));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_func_decl HELIX_API Helix_mk_tree_order(Helix_context c, Helix_sort a, unsigned id) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        auto* ctx = to_ctx(c);
+        Sort* s = get_sort(c, a);
+        if (!s) return nullptr;
+        FunctionSymbol* f = ctx->theory().mk_special_relation(
+            Theory::SpecialRelationKind::TreeOrder, s, id);
+        return of_fun_ref(ctx->wrap_fun(f));
+    HELIX_API_CATCH(c, nullptr)
+}
+
+Helix_func_decl HELIX_API Helix_mk_transitive_closure(Helix_context c, Helix_func_decl f) {
+    HELIX_RESET_ERR_RET(c, nullptr);
+    HELIX_API_TRY
+        auto* ctx = to_ctx(c);
+        FunctionSymbol* base = get_fun(c, f);
+        if (!base) return nullptr;
+        if (base->num_params() != 2 ||
+            !base->param_sorts()[0]->real_sort()->equals_sort(base->param_sorts()[1]->real_sort()) ||
+            !base->return_sort()->real_sort()->is_bool_sort()) {
+            ctx->set_error(HELIX_SORT_ERROR,
+                           "transitive_closure expects a binary Boolean relation (S, S) -> Bool");
+            return nullptr;
+        }
+        FunctionSymbol* tc = ctx->theory().mk_transitive_closure(base);
+        return of_fun_ref(ctx->wrap_fun(tc));
+    HELIX_API_CATCH(c, nullptr)
 }
 
 } // extern "C"

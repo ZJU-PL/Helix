@@ -131,6 +131,8 @@ void HelixSolver::init_engine() {
         strings_->set_config(scfg);
     }
     clausifier_->set_string_theory(strings_.get());
+    specrels_ = std::make_unique<specrels::SpecialRelationsTheory>(*engine_, *cc_, *clausifier_);
+    clausifier_->set_special_relations_theory(specrels_.get());
     quant_ = std::make_unique<QuantifierTheory>(*engine_, *cc_, *linar_, *clausifier_);
     user_prop_ = std::make_unique<UserPropagatorTheory>(*engine_, *cc_, *linar_, *clausifier_);
     cc_->set_offset_equalities(options_.offset_equalities());
@@ -160,12 +162,13 @@ void HelixSolver::init_engine() {
     clausifier_->set_pattern_map(&pattern_map_);
     clausifier_->set_ite_flattening(options_.ite_flattening());
 
-    // Theory order matters: CC, LinAr, Array, DataType, String, Quantifier, UserPropagator
+    // Theory order matters: CC, LinAr, Array, DataType, String, SpecialRelations, Quantifier, UserPropagator
     engine_->add_theory(cc_.get());
     engine_->add_theory(linar_.get());
     engine_->add_theory(arr_.get());
     engine_->add_theory(dt_.get());
     engine_->add_theory(strings_.get());
+    engine_->add_theory(specrels_.get());
     engine_->add_theory(quant_.get());
     engine_->add_theory(user_prop_.get());
     model_.reset();
@@ -307,6 +310,7 @@ void HelixSolver::set_on_clause_callback(OnClauseCallback cb) {
 
 bool HelixSolver::can_use_fast_bv() const {
     if (has_user_propagator()) return false;
+    if (current_formula_features().has_special_relations) return false;
     if (!theory_.has_logic()) return false;
     const Logics& l = theory_.logic();
     if (l.name() == "HORN") return false;
@@ -363,6 +367,7 @@ bool HelixSolver::assertions_contain_strings(bool has_assumptions,
 
 bool HelixSolver::can_use_core_preproc() const {
     if (has_user_propagator()) return false;
+    if (current_formula_features().has_special_relations) return false;
     if (!options_.core_preproc()) return false;
     if (theory_.has_logic() && theory_.logic().name() == "HORN") return false;
     // Skip core_preproc variable substitution for String logics to avoid exponential
@@ -389,7 +394,8 @@ void HelixSolver::flush_core_deferred(bool apply_preproc) {
     core_unc_model_steps_.clear();
     core_preproc_applied_ = false;
     SharedTermMap shared_map;
-    if (apply_preproc && can_use_core_preproc() && !work.empty() && !assertions_contain_strings()) {
+    if (apply_preproc && can_use_core_preproc() && !work.empty() &&
+        !assertions_contain_strings() && !current_formula_features().has_special_relations) {
         auto st = stats_.scope_state(sid_.st_core_preproc);
         auto tm = stats_.scope_timer(sid_.time_core_preproc);
         const bool need_models = options_.produce_models() || options_.model_check_mode();
@@ -988,6 +994,12 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
     const bool sygus_inst_only = (sygus_inst_setting == SygusInstSetting::ONLY);
     const FormulaFeatures scanned_features =
         current_formula_features(has_assumptions, assumptions);
+    const bool formula_has_specrels = scanned_features.has_special_relations;
+    if (formula_has_specrels && (options_.produce_proofs() || options_.produce_interpolants() ||
+                                 options_.proof_check_mode() ||
+                                 options_.effective_proof_mode() != ProofMode::NONE)) {
+        throw SMTLIBException("Proof/interpolant generation is not supported for Special Relations theory");
+    }
     const bool formula_has_quant = scanned_features.has_quant;
     const bool formula_has_nia = scanned_features.has_nonlinear_int;
     const bool formula_has_fp_term = scanned_features.has_fp;
@@ -1010,17 +1022,19 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
 
     // SyGuS Inference pre-pass, black-box Induction, Finite Model Builder, and FO Superposition
     std::vector<Term*> sygus_inf_assertions;
-    if (try_check_sat_sygus_inf_pre(has_assumptions, assumptions, formula_has_quant, sygus_inf_assertions)) {
-        return LBool::SAT;
-    }
-    if (auto r = try_check_sat_induct(has_assumptions, assumptions, formula_has_quant)) return *r;
-    if (auto r = try_check_sat_fmb(has_assumptions, assumptions, formula_has_quant)) return *r;
-    if (auto r = try_check_sat_fo(has_assumptions, assumptions, formula_has_quant)) return *r;
+    if (!formula_has_specrels) {
+        if (try_check_sat_sygus_inf_pre(has_assumptions, assumptions, formula_has_quant, sygus_inf_assertions)) {
+            return LBool::SAT;
+        }
+        if (auto r = try_check_sat_induct(has_assumptions, assumptions, formula_has_quant)) return *r;
+        if (auto r = try_check_sat_fmb(has_assumptions, assumptions, formula_has_quant)) return *r;
+        if (auto r = try_check_sat_fo(has_assumptions, assumptions, formula_has_quant)) return *r;
 
-    // Standalone bit-blasting BV / Quantified-BV / FP fast path
-    if (auto r = try_check_sat_fast_bv(has_assumptions, assumptions, bypass_quant_pre_engines,
-                                       sygus_inst_setting, activate_sygus_inst)) {
-        return *r;
+        // Standalone bit-blasting BV / Quantified-BV / FP fast path
+        if (auto r = try_check_sat_fast_bv(has_assumptions, assumptions, bypass_quant_pre_engines,
+                                           sygus_inst_setting, activate_sygus_inst)) {
+            return *r;
+        }
     }
 
     // Soundness guard: if a formula contains FloatingPoint / RoundingMode terms that could not
@@ -1044,29 +1058,31 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
         replay_bv_deferred_to_clausifier();
     }
 
-    // Fast path: incremental Floyd-Warshall for pure QF_IDL / QF_RDL
-    if (auto r = try_check_sat_diff_logic(has_assumptions, assumptions)) return *r;
-
-    // Tier 2 / 2B: Exists-Forall CEGAR and QSAT solvers, plus exact LRA quantifier elimination
-    if (auto r = try_check_sat_ef(has_assumptions, assumptions, bypass_quant_pre_engines,
-                                  sygus_inst_setting, activate_sygus_inst)) {
-        return *r;
-    }
-    if (auto r = try_check_sat_qsat(has_assumptions, assumptions, bypass_quant_pre_engines)) return *r;
-    if (auto r = try_check_sat_lra_qe(has_assumptions, assumptions, bypass_quant_pre_engines)) return *r;
-
     bool nia_bv_attempted = false;
-#ifdef HELIX_HAS_LIBPOLY
-    // SAT-only fast pre-pass for small bounded QF_NIA formulas in auto mode before invoking MCSAT.
-    if (options_.mcsat_mode() == "auto" && options_.resource_limit() == 0) {
-        if (auto r = try_check_sat_nia_bv(has_assumptions, assumptions, 80, 10,
-                                          /*require_no_callbacks=*/true, nia_bv_attempted)) {
+    if (!formula_has_specrels) {
+        // Fast path: incremental Floyd-Warshall for pure QF_IDL / QF_RDL
+        if (auto r = try_check_sat_diff_logic(has_assumptions, assumptions)) return *r;
+
+        // Tier 2 / 2B: Exists-Forall CEGAR and QSAT solvers, plus exact LRA quantifier elimination
+        if (auto r = try_check_sat_ef(has_assumptions, assumptions, bypass_quant_pre_engines,
+                                      sygus_inst_setting, activate_sygus_inst)) {
             return *r;
         }
-    }
-    // Independent MCSAT engine for QF_NRA, QF_NIA, QF_NIRA (and pure Bool/Int/Real ALL).
-    if (auto r = try_check_sat_mcsat(has_assumptions, assumptions)) return *r;
+        if (auto r = try_check_sat_qsat(has_assumptions, assumptions, bypass_quant_pre_engines)) return *r;
+        if (auto r = try_check_sat_lra_qe(has_assumptions, assumptions, bypass_quant_pre_engines)) return *r;
+
+#ifdef HELIX_HAS_LIBPOLY
+        // SAT-only fast pre-pass for small bounded QF_NIA formulas in auto mode before invoking MCSAT.
+        if (options_.mcsat_mode() == "auto" && options_.resource_limit() == 0) {
+            if (auto r = try_check_sat_nia_bv(has_assumptions, assumptions, 80, 10,
+                                              /*require_no_callbacks=*/true, nia_bv_attempted)) {
+                return *r;
+            }
+        }
+        // Independent MCSAT engine for QF_NRA, QF_NIA, QF_NIRA (and pure Bool/Int/Real ALL).
+        if (auto r = try_check_sat_mcsat(has_assumptions, assumptions)) return *r;
 #endif
+    }
 
     // Finite fields require the MCSAT FF plugin; return unknown instead of falling through
     // to DPLLEngine (which would treat ff.* as uninterpreted functions).
@@ -1079,7 +1095,7 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
     }
 
     // SAT-only fast path: bounded QF_NIA -> QF_BV under-approximation with exact BigInt verification.
-    if (!nia_bv_attempted) {
+    if (!formula_has_specrels && !nia_bv_attempted) {
         if (auto r = try_check_sat_nia_bv(has_assumptions, assumptions, 250, 4,
                                           /*require_no_callbacks=*/false, nia_bv_attempted)) {
             return *r;
@@ -1088,8 +1104,8 @@ LBool HelixSolver::check_sat_internal(bool has_assumptions, std::span<Term* cons
 
     const bool has_prefs = !preferred_formulas_.empty() || !initial_values_.empty();
     if (core_deferred_) {
-        flush_core_deferred((!has_assumptions || assumptions.empty()) && !has_prefs);
-    } else if (core_preproc_applied_ && ((has_assumptions && !assumptions.empty()) || has_prefs)) {
+        flush_core_deferred((!has_assumptions || assumptions.empty()) && !has_prefs && !formula_has_specrels);
+    } else if (core_preproc_applied_ && ((has_assumptions && !assumptions.empty()) || has_prefs || formula_has_specrels)) {
         resync_assertions_to_engine(assertions_.size());
     }
 

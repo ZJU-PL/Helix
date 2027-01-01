@@ -8,6 +8,7 @@ int run_proof_interp_tests();
 int run_bv_tests();
 int run_fp_tests();
 int run_strings_tests();
+int run_specrels_tests();
 int run_dpll_preproc_tests();
 int run_arith_dl_tests();
 int run_arrays_quant_tests();
@@ -46,6 +47,7 @@ constexpr TestSuite kSuites[] = {
     {"bv",            run_bv_tests},
     {"fp",            run_fp_tests},
     {"strings",       run_strings_tests},
+    {"specrels",      run_specrels_tests},
     {"dpll_preproc",  run_dpll_preproc_tests},
     {"arith_dl",      run_arith_dl_tests},
     {"arrays_quant",  run_arrays_quant_tests},

@@ -23,6 +23,7 @@ struct FormulaFeatures {
     bool has_dt = false;
     bool has_strings = false;
     bool has_ff = false;
+    bool has_special_relations = false;
     bool has_int = false;
     bool has_real = false;
     bool has_nonlinear_int = false;
@@ -37,6 +38,7 @@ struct FormulaFeatures {
     bool has_bv_or_fp() const noexcept { return has_bv || has_fp; }
     bool has_non_bv_fp_theory() const noexcept {
         return has_uf || has_arrays || has_dt || has_strings || has_ff ||
+               has_special_relations ||
                has_int || has_real || has_uninterp_sort || has_match;
     }
 
@@ -52,6 +54,7 @@ struct FormulaFeatures {
         has_dt |= o.has_dt;
         has_strings |= o.has_strings;
         has_ff |= o.has_ff;
+        has_special_relations |= o.has_special_relations;
         has_int |= o.has_int;
         has_real |= o.has_real;
         has_nonlinear_int |= o.has_nonlinear_int;

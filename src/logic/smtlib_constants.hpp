@@ -257,6 +257,13 @@ inline constexpr const char* VERBOSITY = ":verbosity";
 inline constexpr const char* STDOUT = "stdout";
 inline constexpr const char* STDERR = "stderr";
 
+// Special relations (Z3 extension)
+inline constexpr const char* PARTIAL_ORDER = "partial-order";
+inline constexpr const char* LINEAR_ORDER = "linear-order";
+inline constexpr const char* PIECEWISE_LINEAR_ORDER = "piecewise-linear-order";
+inline constexpr const char* TREE_ORDER = "tree-order";
+inline constexpr const char* TRANSITIVE_CLOSURE = "transitive-closure";
+
 // Solver-specific options
 inline constexpr const char* PRINT_TERMS_CSE = ":print-terms-cse";
 inline constexpr const char* CONTINUE_ON_ERROR = ":continue-on-error";

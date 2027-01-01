@@ -1999,7 +1999,10 @@ void ModelBuilder::build() {
                 fun_defaults_[fn] = get_default_value(fn->return_sort());
             }
         } else {
-            if (auto oit = fun_default_overrides_.find(fn);
+            if (specrels_ && specrels_->is_tc_base_relation(fn)) {
+                // Force finite-table false default for transitive-closure base relations (Z3 mk_tc_table semantics)
+                fun_defaults_[fn] = th_.false_term();
+            } else if (auto oit = fun_default_overrides_.find(fn);
                 oit != fun_default_overrides_.end() && oit->second) {
                 fun_defaults_[fn] = oit->second;
             } else {
@@ -2082,6 +2085,22 @@ void ModelBuilder::build() {
             fun_defaults_[var->as_app()->function()] = evaluate(rhs);
             eval_memo_.clear();
         }
+    }
+
+    // 7. Build special-relation models (PO / LO / PLO / TO / TC) from finalized CC values & UF tables.
+    if (specrels_ && specrels_->has_relations()) {
+        std::unordered_map<FunctionSymbol*, std::vector<specrels::SpecialRelationsTheory::ModelFunEntry>> sr_tables;
+        sr_tables.reserve(fun_tables_.size());
+        for (const auto& [fn, entries] : fun_tables_) {
+            auto& dst = sr_tables[fn];
+            dst.reserve(entries.size());
+            for (const auto& e : entries) {
+                dst.push_back({e.args, e.ret});
+            }
+        }
+        specrels_->build_model(class_vals_, sr_tables,
+                               [this](Term* a, Term* b) { return model_values_equal(a, b); });
+        eval_memo_.clear();
     }
 }
 
@@ -2255,6 +2274,20 @@ Term* ModelBuilder::eval_app(ApplicationTerm* app) {
         av.reserve(ps.size());
         for (Term* p : ps) av.push_back(evaluate(p));
         return eval_uf(fn, av);
+    }
+
+    if (fn->is_special_relation() && ps.size() == 2) {
+        Term* va = evaluate(ps[0]);
+        Term* vb = evaluate(ps[1]);
+        auto vals_eq = [this](Term* x, Term* y) { return model_values_equal(x, y); };
+        auto eval_base = [this](FunctionSymbol* base, Term* x, Term* y) -> Term* {
+            return evaluate(th_.term(base, x, y));
+        };
+        if (specrels_) {
+            return specrels_->evaluate_model(fn, va, vb, vals_eq, eval_base);
+        }
+        static const std::unordered_map<FunctionSymbol*, specrels::SpecialRelationsTheory::RelModelData> kEmpty;
+        return specrels::SpecialRelationsTheory::evaluate_model_data(th_, kEmpty, fn, va, vb, vals_eq, eval_base);
     }
 
     if (name == smtlib::TRUE_SYM) return th_.true_term();

@@ -2239,6 +2239,30 @@ void SMTLIB2Parser::parse_identifier_to_stack(Lexer& lex, std::string_view& name
         }
         name = th.intern_string(expect_symbol_view(lex, "indexed symbol name"));
         while (lex.peek().kind != TokKind::RParen) {
+            // Support Z3 qualified relation syntax inside (_ transitive-closure ((_ tree-order 0) (S S) Bool))
+            // or (_ transitive-closure (R (S S) Bool))
+            if (name == smtlib::TRANSITIVE_CLOSURE && lex.peek().kind == TokKind::LParen) {
+                lex.next(); // '('
+                size_t nested_ipos = term_indices_stack_.size();
+                std::string_view inner_name;
+                parse_identifier_to_stack(lex, inner_name, nested_ipos);
+                std::vector<std::string_view> inner_idxs;
+                for (size_t k = nested_ipos; k < term_indices_stack_.size(); ++k) {
+                    inner_idxs.push_back(term_indices_stack_[k]);
+                }
+                term_indices_stack_.resize(nested_ipos);
+                expect(lex, TokKind::LParen, "'('");
+                std::vector<Sort*> dom;
+                while (lex.peek().kind != TokKind::RParen) {
+                    dom.push_back(parse_sort(lex, {}));
+                }
+                expect(lex, TokKind::RParen, "')'");
+                Sort* ret = parse_sort(lex, {});
+                expect(lex, TokKind::RParen, "')'");
+                FunctionSymbol* base_fn = th.get_function_with_result(inner_name, inner_idxs, ret, dom);
+                term_indices_stack_.emplace_back(th.register_tc_index_alias(base_fn));
+                continue;
+            }
             const Token& idx = lex.next();
             if (idx.kind != TokKind::Numeral && idx.kind != TokKind::Symbol && idx.kind != TokKind::Hex) {
                 throw SMTLIBException("Expected index numeral, symbol, or hexadecimal at line " + std::to_string(idx.line));

@@ -284,6 +284,13 @@ typedef enum {
     HELIX_OP_FF_MUL,
     HELIX_OP_FF_BITSUM,
 
+    /* Special Relations */
+    HELIX_OP_SPECIAL_RELATION_LO = 0x800,
+    HELIX_OP_SPECIAL_RELATION_PO,
+    HELIX_OP_SPECIAL_RELATION_PLO,
+    HELIX_OP_SPECIAL_RELATION_TO,
+    HELIX_OP_SPECIAL_RELATION_TC,
+
     /* Other */
     HELIX_OP_UNINTERPRETED = 0x1000,
     HELIX_OP_INTERNAL
@@ -919,6 +926,7 @@ HELIX_API Helix_ast_vector Helix_model_get_sort_universe(Helix_context c, Helix_
 HELIX_API Helix_ast Helix_qe_model_project(Helix_context c, Helix_model m,
                                            unsigned num_bounds, Helix_app const bounds[],
                                            Helix_ast body);
+HELIX_API Helix_ast Helix_model_extrapolate(Helix_context c, Helix_model m, Helix_ast fml);
 HELIX_API Helix_string Helix_model_to_string(Helix_context c, Helix_model m);
 
 /* =========================================================================
@@ -1326,6 +1334,16 @@ HELIX_API Helix_lbool Helix_solver_get_abduct(Helix_context c, Helix_solver s,
                                               Helix_ast* out_abduct);
 HELIX_API Helix_lbool Helix_solver_get_abduct_next(Helix_context c, Helix_solver s,
                                                    Helix_ast* out_abduct);
+
+/* =========================================================================
+ * Special Relations (Z3-compatible order & transitive-closure relations)
+ * ========================================================================= */
+
+HELIX_API Helix_func_decl Helix_mk_linear_order(Helix_context c, Helix_sort a, unsigned id);
+HELIX_API Helix_func_decl Helix_mk_partial_order(Helix_context c, Helix_sort a, unsigned id);
+HELIX_API Helix_func_decl Helix_mk_piecewise_linear_order(Helix_context c, Helix_sort a, unsigned id);
+HELIX_API Helix_func_decl Helix_mk_tree_order(Helix_context c, Helix_sort a, unsigned id);
+HELIX_API Helix_func_decl Helix_mk_transitive_closure(Helix_context c, Helix_func_decl f);
 
 #ifdef __cplusplus
 }

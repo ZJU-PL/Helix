@@ -18,6 +18,9 @@ void HelixSolver::ensure_model_built() {
     if (strings_) {
         model_->set_string_theory(strings_.get());
     }
+    if (specrels_) {
+        model_->set_special_relations_theory(specrels_.get());
+    }
     if (!core_unc_model_steps_.empty()) {
         model_->set_unc_model_steps(core_unc_model_steps_);
     }
@@ -719,6 +722,16 @@ std::vector<ModelBuilder::FpPartialEntry> HelixSolver::get_model_fp_partial_inte
         default:
             return {};
     }
+}
+
+std::vector<specrels::SpecialRelationsTheory::RelModelData> HelixSolver::get_model_specrel_interps() {
+    if (!options_.produce_models() && !options_.model_check_mode()) return {};
+    if (last_result_ != LBool::SAT && last_result_ != LBool::UNKNOWN) return {};
+    if (backend_.model != ActiveModelBackend::None && backend_.model != ActiveModelBackend::Core) {
+        return {};
+    }
+    ensure_model_built();
+    return model_->get_specrel_models();
 }
 
 std::vector<FunctionSymbol*> HelixSolver::get_model_unmaterialized_string_funs() {

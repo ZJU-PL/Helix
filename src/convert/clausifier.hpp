@@ -16,6 +16,7 @@ namespace helix {
 
 class QuantifierTheory;
 namespace strings { class StringTheory; }
+namespace specrels { class SpecialRelationsTheory; }
 enum class ResoluteRule : uint8_t;
 
 // Converts arbitrary SMT-LIB 2 formulas into CNF clauses + theory atoms,
@@ -28,6 +29,8 @@ public:
     void set_quantifier_theory(QuantifierTheory* qt) noexcept { quant_ = qt; }
     void set_string_theory(strings::StringTheory* st) noexcept { strings_ = st; }
     strings::StringTheory* string_theory() const noexcept { return strings_; }
+    void set_special_relations_theory(specrels::SpecialRelationsTheory* sr) noexcept { specrels_ = sr; }
+    specrels::SpecialRelationsTheory* special_relations_theory() const noexcept { return specrels_; }
     void set_skip_string_rewrite(bool skip) noexcept { skip_string_rewrite_ = skip; }
     bool skip_string_rewrite() const noexcept { return skip_string_rewrite_; }
     void set_pattern_map(const std::unordered_map<Term*, std::vector<std::vector<Term*>>>* pm) noexcept {
@@ -174,6 +177,7 @@ private:
     LinArSolve& linar_;
     QuantifierTheory* quant_ = nullptr;
     strings::StringTheory* strings_ = nullptr;
+    specrels::SpecialRelationsTheory* specrels_ = nullptr;
     BvToIntUtils bv2int_;
     std::vector<Term*> lambda_axioms_;
     const std::unordered_map<Term*, std::vector<std::vector<Term*>>>* pattern_map_ = nullptr;

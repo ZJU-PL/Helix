@@ -241,6 +241,14 @@ FunctionSymbol* TermTranslator::translate_fun(FunctionSymbol* f) {
         } else {
             res = dst_.get_function_with_result(f->name(), f->indices(), ret, ps);
         }
+    } else if (f->is_special_relation()) {
+        if (Theory::special_relation_kind(f) == Theory::SpecialRelationKind::TransitiveClosure) {
+            FunctionSymbol* src_base = src_.get_tc_base_relation(f);
+            FunctionSymbol* dst_base = translate_fun(src_base);
+            res = dst_.mk_transitive_closure(dst_base);
+        } else {
+            res = dst_.get_function_with_result(f->name(), f->indices(), ret, ps);
+        }
     } else if (f->is_constructor() || f->is_selector() || f->is_tester()) {
         res = dst_.get_function_with_result(f->name(), f->indices(), ret, ps);
     } else if (!f->is_intern()) {

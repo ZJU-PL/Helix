@@ -1317,6 +1317,150 @@ class TestModelDiagnostics(unittest.TestCase):
         s2.add(hx.ForAll([y], hx.Implies(hx.And(y >= 0, y <= 2), y * y < 5)))
         self.assertEqual(s2.check(), hx.sat)
 
+    def test_model_extrapolate(self):
+        c = hx.Context()
+        x, y = hx.Ints("pyex_x pyex_y", ctx=c)
+        p, q = hx.Bools("pyex_p pyex_q", ctx=c)
+        fml = hx.And(hx.Or(p, hx.And(x >= 10, y <= 5)), hx.Implies(q, x + y <= 20), x >= 0)
+        s = hx.SolverFor("QF_LIA", ctx=c)
+        s.add(hx.Not(p), q, fml)
+        self.assertEqual(s.check(), hx.sat)
+        m = s.model()
+        ext = m.extrapolate(fml)
+        ext2 = hx.model_extrapolate(m, fml)
+        self.assertTrue(ext.eq(ext2))
+        self.assertTrue(hx.is_true(m.eval(ext, model_completion=True)))
+        self.assertNotIn("(or ", ext.sexpr())
+        # Soundness: ext => fml
+        chk = hx.SolverFor("QF_LIA", ctx=c)
+        chk.add(ext, hx.Not(fml))
+        self.assertEqual(chk.check(), hx.unsat)
+        # False formula extrapolates to false
+        self.assertTrue(hx.is_false(m.extrapolate(hx.Or(p, x < 0))))
+
+    def test_solver_prefer_and_reset_preferences(self):
+        c = hx.Context()
+        p, q = hx.Bools("pypref_p pypref_q", ctx=c)
+        x = hx.Int("pypref_x", ctx=c)
+        s = hx.SolverFor("QF_LIA", ctx=c)
+        s.add(hx.Or(p, q))
+        s.add(x >= 0, x <= 10)
+        s.prefer(p)
+        s.prefer(hx.Not(q))
+        s.prefer(x == 7)
+        self.assertEqual(s.check(), hx.sat)
+        m = s.model()
+        self.assertTrue(hx.is_true(m.eval(p, model_completion=True)))
+        self.assertTrue(hx.is_false(m.eval(q, model_completion=True)))
+        self.assertEqual(m.eval(x, model_completion=True).as_long(), 7)
+
+        s.reset_preferences()
+        s.prefer(hx.Not(p))
+        s.prefer(q)
+        s.prefer(x == 3)
+        self.assertEqual(s.check(), hx.sat)
+        m2 = s.model()
+        self.assertTrue(hx.is_false(m2.eval(p, model_completion=True)))
+        self.assertTrue(hx.is_true(m2.eval(q, model_completion=True)))
+        self.assertEqual(m2.eval(x, model_completion=True).as_long(), 3)
+
+    def test_user_propagator_on_binding(self):
+        c = hx.Context()
+        I = hx.IntSort(ctx=c)
+        B = hx.BoolSort(ctx=c)
+        P = hx.Function("PYOB_P", I, B)
+        Q = hx.Function("PYOB_Q", I, B)
+        a, b, xv = hx.Ints("pyob_a pyob_b pyob_x", ctx=c)
+        ax = hx.ForAll([xv], hx.Implies(P(xv), Q(xv)))
+
+        class FilterProp(hx.UserPropagateBase):
+            def __init__(self, s, block_substr=""):
+                super().__init__(s)
+                self.block_substr = block_substr
+                self.calls = 0
+                self.blocked = 0
+                self.add_on_binding(self._on_binding)
+
+            def _on_binding(self, q, inst):
+                self.calls += 1
+                if self.block_substr and self.block_substr in inst.sexpr():
+                    self.blocked += 1
+                    return False
+                return True
+
+        # Allow all -> UNSAT
+        s1 = hx.SolverFor("UFLIA", ctx=c)
+        p1 = FilterProp(s1, "")
+        s1.add(ax, P(a), hx.Not(Q(a)))
+        self.assertEqual(s1.check(), hx.unsat)
+        self.assertGreater(p1.calls, 0)
+        self.assertEqual(p1.blocked, 0)
+
+        # Block `pyob_a` -> cannot refute via `pyob_a`
+        s2 = hx.SolverFor("UFLIA", ctx=c)
+        p2 = FilterProp(s2, "pyob_a")
+        s2.add(ax, P(a), hx.Not(Q(a)))
+        self.assertNotEqual(s2.check(), hx.unsat)
+        self.assertGreater(p2.blocked, 0)
+
+        # Selective block `pyob_a`, allow `pyob_b` -> UNSAT via `pyob_b`
+        s3 = hx.SolverFor("UFLIA", ctx=c)
+        p3 = FilterProp(s3, "pyob_a")
+        s3.add(ax, P(a), P(b), hx.Not(Q(b)))
+        self.assertEqual(s3.check(), hx.unsat)
+        self.assertGreater(p3.calls, 0)
+
+    def test_special_relations_python_api(self):
+        c = hx.Context()
+        S = hx.DeclareSort("PYSR_S", ctx=c)
+        a, b, d, e = hx.Consts("pysr_a pysr_b pysr_d pysr_e", S)
+        po = hx.PartialOrder(S, 0)
+        lo = hx.LinearOrder(S, 0)
+        plo = hx.PiecewiseLinearOrder(S, 0)
+        to = hx.TreeOrder(S, 0)
+        R = hx.Function("PYSR_R", S, S, hx.BoolSort(ctx=c))
+        tcR = hx.TransitiveClosure(R)
+
+        self.assertEqual(po.kind(), hx.HELIX_OP_SPECIAL_RELATION_PO)
+        self.assertEqual(lo.kind(), hx.HELIX_OP_SPECIAL_RELATION_LO)
+        self.assertEqual(plo.kind(), hx.HELIX_OP_SPECIAL_RELATION_PLO)
+        self.assertEqual(to.kind(), hx.HELIX_OP_SPECIAL_RELATION_TO)
+        self.assertEqual(tcR.kind(), hx.HELIX_OP_SPECIAL_RELATION_TC)
+
+        # Partial order
+        s = hx.Solver(ctx=c)
+        s.add(po(a, b), po(b, d), hx.Not(po(a, d)))
+        self.assertEqual(s.check(), hx.unsat)
+
+        # Linear order totality
+        s2 = hx.Solver(ctx=c)
+        s2.add(hx.Not(lo(a, b)), hx.Not(lo(b, a)))
+        self.assertEqual(s2.check(), hx.unsat)
+
+        # Piecewise linear order + push/pop
+        s3 = hx.Solver(ctx=c)
+        s3.add(plo(a, b), plo(d, e), hx.Not(plo(a, d)), hx.Not(plo(d, a)))
+        self.assertEqual(s3.check(), hx.sat)
+        s3.push()
+        s3.add(plo(b, e))
+        self.assertEqual(s3.check(), hx.unsat)
+        s3.pop()
+        self.assertEqual(s3.check(), hx.sat)
+
+        # Tree order
+        s4 = hx.Solver(ctx=c)
+        s4.add(to(a, d), to(b, d), hx.Not(to(a, b)), hx.Not(to(b, a)))
+        self.assertEqual(s4.check(), hx.unsat)
+
+        # Transitive closure + model eval
+        s5 = hx.Solver(ctx=c)
+        s5.add(tcR(a, b), hx.Not(R(a, b)), hx.Not(tcR(b, a)))
+        self.assertEqual(s5.check(), hx.sat)
+        m = s5.model()
+        self.assertTrue(hx.is_true(m.eval(tcR(a, b), model_completion=True)))
+        self.assertTrue(hx.is_false(m.eval(R(a, b), model_completion=True)))
+        self.assertTrue(hx.is_false(m.eval(tcR(b, a), model_completion=True)))
+
 
 if __name__ == "__main__":
     unittest.main()
