@@ -1541,7 +1541,6 @@ Helix_lbool HELIX_API Helix_solver_get_consequences(Helix_context c, Helix_solve
             ctx->set_error(HELIX_INVALID_USAGE, "consequences are not supported by tactic solvers");
             return HELIX_L_UNDEF;
         }
-        Theory& th = ctx->theory();
         HelixSolver& hs = *sr->solver;
         std::vector<Term*> ctx_as;
         for (ast_ref* ar : to_ast_vec(assumptions)->items) {
@@ -1559,56 +1558,31 @@ Helix_lbool HELIX_API Helix_solver_get_consequences(Helix_context c, Helix_solve
             }
             vars.push_back(ar->term);
         }
-        hs.set_option(":produce-unsat-assumptions", true);
         std::vector<Term*> as;
+        as.reserve(ctx_as.size());
         for (Term* a : ctx_as) {
             ensure_rec_axioms(ctx, sr, a);
             as.push_back(ctx_to_solver_term(ctx, sr, a));
         }
-        for (Term* v : vars) ensure_rec_axioms(ctx, sr, v);
-        ++sr->model_epoch;
-        LBool r = hs.check_sat_assuming(as);
-        if (r != LBool::SAT) return of_lbool(r);
         std::vector<Term*> svars;
-        for (Term* v : vars) svars.push_back(ctx_to_solver_term(ctx, sr, v));
-        auto vals = hs.get_value(svars);
-        std::vector<Term*> lits;
-        for (size_t i = 0; i < vars.size(); ++i) {
-            Term* val = solver_to_ctx_term(ctx, sr, vals[i].value);
-            Term* v = vars[i];
-            Term* lit = nullptr;
-            if (v->sort()->is_bool_sort()) lit = (val == th.true_term()) ? v : th.mk_not(v);
-            else lit = th.mk_eq(v, val);
-            lits.push_back(lit);
-        }
-        bool any_unknown = false;
-        std::vector<Term*> out;
-        for (Term* lit : lits) {
-            hs.push(1);
-            try {
-                hs.assert_term(ctx_to_solver_term(ctx, sr, th.mk_not(lit)));
-                LBool r2 = hs.check_sat_assuming(as);
-                if (r2 == LBool::UNSAT) {
-                    std::vector<Term*> core;
-                    for (Term* ct : hs.get_unsat_assumptions()) core.push_back(solver_to_ctx_term(ctx, sr, ct));
-                    out.push_back(th.mk_implies(mk_and_n(th, core), lit));
-                } else if (r2 == LBool::UNKNOWN) {
-                    any_unknown = true;
-                }
-            } catch (...) {
-                hs.pop(1);
-                throw;
-            }
-            hs.pop(1);
+        svars.reserve(vars.size());
+        for (Term* v : vars) {
+            ensure_rec_axioms(ctx, sr, v);
+            svars.push_back(ctx_to_solver_term(ctx, sr, v));
         }
         ++sr->model_epoch;
+        std::vector<Term*> solver_conseq;
+        LBool r = hs.get_consequences(as, svars, solver_conseq);
+        ++sr->model_epoch;
+        if (r != LBool::SAT) return of_lbool(r);
         auto* cv = to_ast_vec(consequences);
-        for (Term* t : out) {
-            ast_ref* ar = ctx->wrap_term(t);
+        for (Term* t : solver_conseq) {
+            Term* ct = solver_to_ctx_term(ctx, sr, t);
+            ast_ref* ar = ctx->wrap_term(ct);
             if (ctx->user_ref_count()) ar->inc_ref();
             cv->items.push_back(ar);
         }
-        return any_unknown ? HELIX_L_UNDEF : HELIX_L_TRUE;
+        return HELIX_L_TRUE;
     HELIX_API_CATCH(c, HELIX_L_UNDEF)
 }
 

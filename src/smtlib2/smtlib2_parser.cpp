@@ -1796,6 +1796,26 @@ void SMTLIB2Parser::run_lexer(Lexer& lex, const std::string& filename) {
                     out_stream() << ")\n";
                     out_stream().flush();
                 }
+            } else if (c == "get-consequences") {
+                expect(lex, TokKind::LParen, "'('");
+                std::vector<Term*> asms, vars;
+                while (lex.peek().kind != TokKind::RParen) asms.push_back(parse_term(lex));
+                expect(lex, TokKind::RParen, "')'");
+                expect(lex, TokKind::LParen, "'('");
+                while (lex.peek().kind != TokKind::RParen) vars.push_back(parse_term(lex));
+                expect(lex, TokKind::RParen, "')'");
+                expect(lex, TokKind::RParen, "')'");
+                if (!ignore_check_) {
+                    std::vector<Term*> conseq;
+                    LBool res = script_.get_consequences(asms, vars, conseq);
+                    out_stream() << lbool_to_string(res) << "\n(";
+                    for (size_t i = 0; i < conseq.size(); ++i) {
+                        if (i > 0) out_stream() << "\n ";
+                        out_stream() << print_term::format_term(conseq[i], options_.print_terms_cse());
+                    }
+                    out_stream() << ")\n";
+                    out_stream().flush();
+                }
             } else if (c == "assert-soft") {
                 Term* f = parse_term(lex);
                 Rational weight = Rational::one();

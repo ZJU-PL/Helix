@@ -414,6 +414,11 @@ public:
                                                           std::span<Term* const> y) override {
         return inner_.find_implied_equality(x, y);
     }
+    LBool get_consequences(std::span<Term* const> assumptions,
+                           std::span<Term* const> variables,
+                           std::vector<Term*>& out_consequences) override {
+        return inner_.get_consequences(assumptions, variables, out_consequences);
+    }
     std::string echo(const std::string& msg) override { return inner_.echo(msg); }
     void reset() override {
         inner_.reset();

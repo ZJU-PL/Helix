@@ -119,6 +119,50 @@ public:
     void stop() noexcept { stop_requested_ = true; }
     bool is_termination_requested() const;
 
+    // Z3-style white-box consequence finding (src/dpll/dpll_consequences.cpp)
+    struct ConsequenceCandidate {
+        Term* canon_var = nullptr;
+        Term* orig_var = nullptr;
+        Term* ref_val = nullptr;
+        bool is_bool = false;
+        Literal bool_lit;
+        Literal diseq_lit; // asserts (var != ref_val); lazily materialized for non-Bool
+    };
+
+    struct FixedConsequence {
+        Term* orig_var = nullptr;
+        Term* ref_val = nullptr;
+        bool is_bool = false;
+        std::vector<uint32_t> assump_indices; // minimal subset of assumption indices
+    };
+
+    struct ConsequenceCallbacks {
+        // Lazily internalize (= var val) and return its negation (var != val).
+        // Sets out_always_true=true if (= var val) simplified to syntactic true.
+        std::function<Literal(Term* var, Term* val, bool& out_always_true)> mk_diseq_lit;
+        // Returns true iff var and val are congruent in CC, populating true reason literals.
+        std::function<bool(Term* var, Term* val, std::vector<Literal>& out_reasons)> cc_check_and_explain_eq;
+        // Fast check iff var is already provably distinct from val in CC.
+        std::function<bool(Term* var, Term* val)> cc_is_definitely_diseq;
+        // Optional batch model check on current SAT trail: fills out_changed[i]=true
+        // for every non-Bool candidate whose value in the new SAT model differs from ref_val.
+        std::function<void(std::span<const std::pair<Term*, Term*>> pairs,
+                           std::vector<uint8_t>& out_changed)> prune_unfixed_via_model;
+        // Optional semantic value equality (e.g. ConstantTerm(-10) vs (- 10)).
+        std::function<bool(Term* a, Term* b)> values_equal;
+    };
+
+    enum class ConsequenceStatus : uint8_t {
+        Done = 0,
+        Unknown = 1,
+    };
+
+    // Must be called immediately after a SAT `solve()` with `assumptions_` still set.
+    ConsequenceStatus run_consequences(std::vector<ConsequenceCandidate>& candidates,
+                                       const ConsequenceCallbacks& callbacks,
+                                       std::vector<FixedConsequence>& out_fixed,
+                                       uint32_t chunk_size = 100);
+
     // State queries
     bool is_unsat() const noexcept { return unsat_; }
     Clause* get_proof() const noexcept { return unsat_clause_; }

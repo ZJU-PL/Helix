@@ -205,6 +205,9 @@ public:
     std::vector<std::vector<Term*>> check_all_sat(std::span<Term* const> predicates) override;
     std::vector<std::vector<Term*>> find_implied_equality(std::span<Term* const> x,
                                                           std::span<Term* const> y) override;
+    LBool get_consequences(std::span<Term* const> assumptions,
+                           std::span<Term* const> variables,
+                           std::vector<Term*>& out_consequences) override;
     void reset() override;
     void reset_assertions() override;
     void register_named_term(std::string_view name, Term* term) override;

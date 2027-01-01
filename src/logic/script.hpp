@@ -184,6 +184,14 @@ public:
     virtual std::vector<std::vector<Term*>> check_all_sat(std::span<Term* const> predicates) = 0;
     virtual std::vector<std::vector<Term*>> find_implied_equality(std::span<Term* const> x,
                                                                   std::span<Term* const> y) = 0;
+    virtual LBool get_consequences(std::span<Term* const> assumptions,
+                                   std::span<Term* const> variables,
+                                   std::vector<Term*>& out_consequences) {
+        (void)assumptions;
+        (void)variables;
+        out_consequences.clear();
+        throw UnsupportedOperationException("get-consequences is not supported");
+    }
     virtual std::string echo(const std::string& msg) { return msg; }
     virtual void reset() = 0;
     virtual void reset_assertions() = 0;

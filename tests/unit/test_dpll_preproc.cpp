@@ -3,10 +3,14 @@
 #include "convert/core_preproc.hpp"
 #include "dpll/bool_gate.hpp"
 #include "dpll/dpll_engine.hpp"
+#include "logic/print_term.hpp"
 #include "logic/smtlib_constants.hpp"
+#include "smtlib2/helix_solver.hpp"
+#include "smtlib2/smtlib2_parser.hpp"
 #include "theory/nl/nia_bv_approx.hpp"
 
 #include <iostream>
+#include <sstream>
 #include <string>
 
 using namespace helix;
@@ -467,6 +471,160 @@ static void test_dpll_timeout_during_final_check() {
     ++g_passed;
 }
 
+static void test_get_consequences_whitebox_and_fallback() {
+    // 1. White-box Core CDCL(T): Bool, LIA (incl. negative ints & coupled disjunctions),
+    //    CC congruence (f u), compound vars (+ x0 x1), compound assumptions (not c),
+    //    minimal assumption tracking, and independent soundness verification.
+    {
+        HelixSolver s;
+        s.set_logic("QF_UFLIA");
+        Theory& th = s.theory();
+        Sort* bs = th.bool_sort();
+        Sort* is = th.int_sort();
+        auto mk_bool = [&](const char* nm) { return th.term(th.declare_fun(nm, {}, bs)); };
+        auto mk_int = [&](const char* nm) { return th.term(th.declare_fun(nm, {}, is)); };
+        Sort* i1[1] = {is};
+        FunctionSymbol* f = th.declare_fun("f", i1, is);
+        Sort* i2[2] = {is, is};
+        FunctionSymbol* plus = th.get_function(smtlib::PLUS, i2);
+        FunctionSymbol* geq = th.get_function(smtlib::GEQ, i2);
+        FunctionSymbol* leq = th.get_function(smtlib::LEQ, i2);
+
+        Term* a1 = mk_bool("a1");
+        Term* a2 = mk_bool("a2");
+        Term* b1 = mk_bool("b1");
+        Term* b2 = mk_bool("b2");
+        Term* b3 = mk_bool("b3");
+        Term* x = mk_int("x");
+        Term* y = mk_int("y");
+        Term* z = mk_int("z");
+        Term* u = mk_int("u");
+        Term* v = mk_int("v");
+        Term* w1 = mk_int("w1");
+        Term* w2 = mk_int("w2");
+        Term* m10 = th.constant(Rational::value_of(-10), is);
+        Term* seven = th.numeral(7, is);
+        Term* ninety9 = th.numeral(99, is);
+        Term* zero = th.numeral(0, is);
+
+        s.assert_term(th.mk_implies(a1, th.mk_and(b1, th.mk_eq(x, m10))));
+        s.assert_term(th.mk_implies(b1, th.mk_or(b2, th.mk_eq(y, seven))));
+        s.assert_term(th.mk_and(th.term(geq, z, seven), th.term(leq, z, seven))); // level-0 fixed!
+        s.assert_term(th.mk_implies(a2, th.mk_eq(u, v)));
+        s.assert_term(th.mk_eq(th.term(f, v), ninety9));
+        s.assert_term(th.mk_or(th.mk_eq(w1, zero), th.mk_eq(w2, zero))); // coupled unfixed!
+
+        Term* fu = th.term(f, u);
+        Term* x_plus_z = th.term(plus, x, z);
+        Term* not_b2 = th.mk_not(b2);
+        std::vector<Term*> asms = {a1, a2, not_b2};
+        std::vector<Term*> vars = {b1, b2, b3, x, y, z, w1, w2, fu, x_plus_z};
+        std::vector<Term*> conseq;
+        LBool res = s.get_consequences(asms, vars, conseq);
+        CHECK(res == LBool::SAT);
+        // Fixed: b1, b2 (false), x (-10), y (7), z (7), (f u) (99), (+ x z) (-3) => 7 consequences.
+        // Unfixed: b3, w1, w2.
+        CHECK(conseq.size() == 7);
+
+        // Independently verify EVERY emitted consequence is entailed by base assertions alone!
+        for (Term* c : conseq) {
+            s.push(1);
+            s.assert_term(th.mk_not(c));
+            CHECK(s.check_sat() == LBool::UNSAT);
+            s.pop(1);
+        }
+
+        // Verify clean scope restoration: solver still accepts assertions contradicting temporary assumptions.
+        s.push(1);
+        s.assert_term(th.mk_not(a1));
+        s.assert_term(th.mk_not(th.mk_eq(x, m10)));
+        CHECK(s.check_sat() == LBool::SAT);
+        s.pop(1);
+    }
+
+    // 2. SMT-LIB2 parser end-to-end: DT recognizer, uninterpreted sort skipping, BV fallback,
+    //    Strings (QF_SLIA), UNSAT assumptions, and Quantifier UNKNOWN.
+    {
+        auto run_script = [](const std::string& input) -> std::string {
+            HelixSolver solver;
+            std::ostringstream oss;
+            SMTLIB2Parser parser(solver, solver.options(), oss);
+            parser.parse_string(input);
+            return oss.str();
+        };
+
+        // DT enum recognizer + uninterpreted sort skipped
+        std::string dt_out = run_script(R"(
+            (declare-datatype Color ((Red) (Blue)))
+            (declare-sort U 0)
+            (declare-const u1 U)
+            (declare-const u2 U)
+            (declare-const a Bool)
+            (declare-const col Color)
+            (assert (=> a (is-Red col)))
+            (assert (= u1 u2))
+            (get-consequences (a) (col u1 u2))
+        )");
+        CHECK(dt_out.find("sat\n") == 0);
+        CHECK(dt_out.find("(=> a (= col Red))") != std::string::npos);
+        CHECK(dt_out.find("u1") == std::string::npos);
+        CHECK(dt_out.find("u2") == std::string::npos);
+
+        // QF_BV chunked black-box fallback
+        std::string bv_out = run_script(R"(
+            (set-logic QF_BV)
+            (declare-const a Bool)
+            (declare-const x (_ BitVec 8))
+            (declare-const y (_ BitVec 8))
+            (declare-const z (_ BitVec 8))
+            (assert (=> a (= x #x2a)))
+            (assert (= (bvadd x y) #x2c))
+            (get-consequences (a) (x y z))
+        )");
+        CHECK(bv_out.find("sat\n") == 0);
+        CHECK(bv_out.find("(=> a (= x ") != std::string::npos);
+        CHECK(bv_out.find("(=> a (= y ") != std::string::npos);
+        CHECK(bv_out.find("(= z ") == std::string::npos);
+
+        // QF_SLIA Strings
+        std::string str_out = run_script(R"(
+            (set-logic QF_SLIA)
+            (declare-const a Bool)
+            (declare-const s String)
+            (declare-const t String)
+            (declare-const w String)
+            (assert (=> a (= s "hi")))
+            (assert (= t (str.++ s "!")))
+            (get-consequences (a) (s t w))
+        )");
+        CHECK(str_out.find("sat\n") == 0);
+        CHECK(str_out.find("(=> a (= s \"hi\"))") != std::string::npos);
+        CHECK(str_out.find("(=> a (= t \"hi!\"))") != std::string::npos);
+        CHECK(str_out.find("(= w ") == std::string::npos);
+
+        // UNSAT under assumptions
+        std::string unsat_out = run_script(R"(
+            (declare-const a Bool)
+            (declare-const x Int)
+            (assert (not a))
+            (get-consequences (a) (x))
+        )");
+        CHECK(unsat_out == "unsat\n()\n");
+
+        // Quantified formula returns unknown (matching Z3)
+        std::string q_out = run_script(R"(
+            (declare-fun P (Int) Bool)
+            (assert (forall ((x Int)) (P x)))
+            (declare-const a Bool)
+            (get-consequences (a) (a))
+        )");
+        CHECK(q_out == "unknown\n()\n");
+    }
+
+    std::cout << "[PASS] test_get_consequences_whitebox_and_fallback\n";
+    ++g_passed;
+}
+
 int run_dpll_preproc_tests() {
     test_truth_table3();
     test_dpll_binary_watches_and_pop();
@@ -476,6 +634,7 @@ int run_dpll_preproc_tests() {
     test_deep_implication_clause_minimization();
     test_tidy_quantifiers();
     test_dpll_timeout_during_final_check();
+    test_get_consequences_whitebox_and_fallback();
     std::cout << "All " << g_passed << " dpll/preproc tests passed!\n";
     return 0;
 }
