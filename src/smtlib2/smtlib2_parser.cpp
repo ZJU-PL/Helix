@@ -2684,6 +2684,11 @@ Term* SMTLIB2Parser::parse_term(Lexer& lex) {
                 return th.term("bvor", {}, nullptr, op);
             }
         }
+        // Allow unary (str.++ s) -> s for compatibility with HornStr/Ostrich CHC benchmarks.
+        if (fname == smtlib::STR_CONCAT && idx_sv.empty() && !as_sort && args.size() == 1 &&
+            args[0] && args[0]->sort()->real_sort()->is_string_sort()) {
+            return args[0];
+        }
         return th.term(fname, idx_sv, as_sort, args);
     };
 

@@ -40,6 +40,10 @@ target_sources(helix_chc PRIVATE
     ice/chc_ice.cpp
     ice/chc_ice_data.cpp
     ice/chc_ice_quals.cpp
+    ice/chc_ice_str_teacher.cpp
+    ice/chc_ice_sfa.cpp
+    ice/chc_ice_weq_diseq.cpp
+    ice/chc_ice_pcp.cpp
 
     # Bounded forward symbolic execution / BMC
     symex/chc_symex.cpp

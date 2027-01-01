@@ -324,6 +324,11 @@ private:
                    const IceSample& sample,
                    const std::function<bool(Term*)>& emit);
 
+    bool synth_strings(uint32_t rel_id,
+                       const IceData& data,
+                       const IceCData& cdata,
+                       const std::function<bool(Term*)>& emit);
+
     void project_to_arith(uint32_t rel_id,
                           const IceSample& sample,
                           Sort* target_sort,
@@ -333,6 +338,8 @@ private:
     Theory& th_;
     const IceConfig& cfg_;
     bool has_size_fun_ = false;
+    bool has_strings_ = false;
+    std::vector<std::string> str_vocab_utf8_;
 };
 
 } // namespace helix::chc::ice_detail

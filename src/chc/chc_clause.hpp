@@ -31,6 +31,7 @@ bool sort_has_array_rec(const Sort* s) noexcept;
 bool sort_has_dt_rec(const Sort* s) noexcept;
 bool sort_has_real_rec(const Sort* s) noexcept;
 bool sort_has_int_rec(const Sort* s) noexcept;
+bool sort_has_string_rec(const Sort* s) noexcept;
 
 void flatten_conjunction(Term* t, std::vector<Term*>& out);
 void flatten_disjunction(Term* t, std::vector<Term*>& out);
@@ -158,6 +159,7 @@ enum class WorkerMode : uint8_t {
     Standard = 0,
     ProofInterp = 1,
     NativeBv = 2,
+    Strings = 3,
 };
 
 class ChcWorkerSolver {
@@ -182,6 +184,7 @@ public:
     Term* assert_named(Term* parent_term, const std::string& label);
 
     LBool check_sat();
+    LBool check_sat_with_fmf(int64_t fmf_timeout_ms = 0);
     LBool check_sat_assuming(std::span<Term* const> parent_assumps);
     LBool check_sat_assuming_worker(std::span<Term* const> worker_assumps);
 
@@ -287,6 +290,7 @@ struct ChcProblem {
     bool has_datatypes() const;
     bool has_reals() const;
     bool has_ints() const;
+    bool has_strings() const;
     bool has_quantifiers_in_constraints() const;
     bool is_linear() const;
     bool has_queries() const;

@@ -132,6 +132,12 @@ void OptionMap::init_defaults() {
     chc_tpa_ = true;
     chc_kind_ = true;
     chc_ice_ = true;
+    chc_ice_sfa_ = true;
+    chc_ice_sfa_joint_ = true;
+    chc_str_exact_teacher_ = true;
+    chc_ice_sfa_max_states_per_rel_ = 6;
+    chc_ice_sfa_max_total_states_ = 12;
+    chc_ice_sfa_max_minterms_ = 16;
     chc_symabs_ = false;
     chc_symabs_domain_ = "auto";
     chc_symabs_lbe_ = true;
@@ -566,6 +572,27 @@ void OptionMap::set(std::string_view key, const OptionValue& val) {
     if (key == ":chc.tpa") { chc_tpa_ = as_bool(); return; }
     if (key == ":chc.kind") { chc_kind_ = as_bool(); return; }
     if (key == ":chc.ice") { chc_ice_ = as_bool(); return; }
+    if (key == ":chc.ice-sfa") { chc_ice_sfa_ = as_bool(); return; }
+    if (key == ":chc.ice-sfa-joint") { chc_ice_sfa_joint_ = as_bool(); return; }
+    if (key == ":chc.str-exact-teacher") { chc_str_exact_teacher_ = as_bool(); return; }
+    if (key == ":chc.ice-sfa-max-states-per-rel") {
+        const int64_t v = as_i64();
+        if (v < 1) throw SMTLIBException("Invalid chc.ice-sfa-max-states-per-rel: must be >= 1");
+        chc_ice_sfa_max_states_per_rel_ = v;
+        return;
+    }
+    if (key == ":chc.ice-sfa-max-total-states") {
+        const int64_t v = as_i64();
+        if (v < 1) throw SMTLIBException("Invalid chc.ice-sfa-max-total-states: must be >= 1");
+        chc_ice_sfa_max_total_states_ = v;
+        return;
+    }
+    if (key == ":chc.ice-sfa-max-minterms") {
+        const int64_t v = as_i64();
+        if (v < 2) throw SMTLIBException("Invalid chc.ice-sfa-max-minterms: must be >= 2");
+        chc_ice_sfa_max_minterms_ = v;
+        return;
+    }
     if (key == ":chc.symabs") { chc_symabs_ = as_bool(); return; }
     if (key == ":chc.symabs-domain") {
         std::string l = to_lower_copy(as_str());
@@ -865,6 +892,12 @@ OptionValue OptionMap::get(std::string_view key) const {
     if (key == ":chc.tpa") return chc_tpa_;
     if (key == ":chc.kind") return chc_kind_;
     if (key == ":chc.ice") return chc_ice_;
+    if (key == ":chc.ice-sfa") return chc_ice_sfa_;
+    if (key == ":chc.ice-sfa-joint") return chc_ice_sfa_joint_;
+    if (key == ":chc.str-exact-teacher") return chc_str_exact_teacher_;
+    if (key == ":chc.ice-sfa-max-states-per-rel") return chc_ice_sfa_max_states_per_rel_;
+    if (key == ":chc.ice-sfa-max-total-states") return chc_ice_sfa_max_total_states_;
+    if (key == ":chc.ice-sfa-max-minterms") return chc_ice_sfa_max_minterms_;
     if (key == ":chc.symabs") return chc_symabs_;
     if (key == ":chc.symabs-domain") return chc_symabs_domain_;
     if (key == ":chc.symabs-lbe") return chc_symabs_lbe_;

@@ -157,6 +157,7 @@ constexpr std::array<ChcEngineContract, static_cast<size_t>(ChcEngineId::Count)>
         .name = "ice",
         .supports_lia = true,
         .supports_lra = true,
+        .supports_strings = true,
         .supports_bv_native = false,
         .supports_bv_via_int = true,
         .supports_arrays = false,
@@ -180,6 +181,7 @@ constexpr std::array<ChcEngineContract, static_cast<size_t>(ChcEngineId::Count)>
         .name = "symex",
         .supports_lia = true,
         .supports_lra = true,
+        .supports_strings = true,
         .supports_bv_native = true,
         .supports_bv_via_int = false,
         .supports_arrays = true,
@@ -271,6 +273,7 @@ ChcProblemFeatures analyze_problem_features(const ChcProblem& prob) {
     pf.has_datatypes = prob.has_datatypes();
     pf.has_reals = prob.has_reals();
     pf.has_ints = prob.has_ints();
+    pf.has_strings = prob.has_strings();
     pf.has_bg_funs = !prob.bg_funs.empty();
     for (FunctionSymbol* bf : prob.bg_funs) {
         if (bf && !bf->is_defined() && bf->name() != "_size") {
@@ -289,6 +292,7 @@ ChcProblemFeatures analyze_problem_features(const ChcProblem& prob) {
             Sort* rs = s ? s->real_sort() : nullptr;
             if (!rs) continue;
             if (!rs->is_bool_sort() && !rs->is_int_sort() && !rs->is_real_sort() &&
+                !rs->is_string_sort() && !rs->is_reglan_sort() &&
                 !rs->is_bitvec_sort() && !rs->is_array_sort() && !rs->symbol()->is_datatype()) {
                 pf.has_uninterp_sort = true;
             }
@@ -382,7 +386,7 @@ ChcProblemFeatures analyze_problem_features(const ChcProblem& prob) {
     }
 
     const bool pure_theory_clean =
-        !pf.has_bv && !pf.has_arrays && !pf.has_datatypes &&
+        !pf.has_bv && !pf.has_arrays && !pf.has_datatypes && !pf.has_strings &&
         !pf.has_bg_funs && !pf.has_uninterp_sort && !pf.has_any_quantifiers();
     pf.pure_bool = pure_theory_clean && !pf.has_ints && !pf.has_reals;
     pf.pure_lia_lin = pure_theory_clean && pf.is_linear && pf.has_ints &&
@@ -488,6 +492,12 @@ ChcApplicability check_engine_contract(ChcEngineId id,
     if (pf.has_datatypes && !c.supports_datatypes) {
         return {false, "datatypes-not-supported"};
     }
+    if (pf.has_strings && !c.supports_strings) {
+        return {false, "strings-not-supported"};
+    }
+    if (pf.has_strings && (pf.has_bv || pf.has_arrays || pf.has_datatypes)) {
+        return {false, "strings-mixed-theory-not-supported"};
+    }
     if (pf.has_ints && !c.supports_lia) {
         return {false, "lia-not-supported"};
     }
@@ -520,7 +530,7 @@ ChcApplicability check_engine_contract(ChcEngineId id,
 bool can_share_hints(ChcEngineId producer,
                      ChcEngineId consumer,
                      const ChcProblemFeatures& pf) noexcept {
-    if (pf.has_any_quantifiers()) return false;
+    if (pf.has_any_quantifiers() || pf.has_strings) return false;
     const ChcEngineContract& p = engine_contract(producer);
     const ChcEngineContract& c = engine_contract(consumer);
     if (p.produces_hints == ChcHintCaps::None || c.consumes_hints == ChcHintCaps::None) {
@@ -552,7 +562,7 @@ bool can_share_hints(ChcEngineId producer,
 }
 
 bool can_run_preprocessor(const ChcProblemFeatures& pf) noexcept {
-    return !pf.has_any_quantifiers();
+    return !pf.has_any_quantifiers() && !pf.has_strings;
 }
 
 } // namespace helix::chc

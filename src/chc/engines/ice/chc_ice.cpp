@@ -1,9 +1,14 @@
 #include "chc/engines/ice/chc_ice.hpp"
 #include "chc/engines/ice/chc_ice_internal.hpp"
+#include "chc/engines/ice/chc_ice_pcp.hpp"
+#include "chc/engines/ice/chc_ice_sfa.hpp"
+#include "chc/engines/ice/chc_ice_str_teacher.hpp"
+#include "chc/engines/ice/chc_ice_weq_diseq.hpp"
 
 #include "chc/chc_verifier.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
+#include "theory/strings/unicode_string.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -24,7 +29,9 @@ bool is_timed_out(const TimeoutHandler* t) noexcept {
 bool is_ice_supported_sort(const Sort* s, std::unordered_set<const SortSymbol*>& vis) {
     if (!s) return false;
     const Sort* rs = s->real_sort();
-    if (rs->is_bool_sort() || rs->is_int_sort() || rs->is_real_sort()) return true;
+    if (rs->is_bool_sort() || rs->is_int_sort() || rs->is_real_sort() || rs->is_string_sort()) {
+        return true;
+    }
     if (rs->is_datatype_sort()) {
         const SortSymbol* sym = rs->symbol();
         if (!vis.insert(sym).second) return true;
@@ -129,8 +136,13 @@ public:
           cfg_(cfg),
           timeout_(timeout),
           has_size_(prob_mentions_dt_size(prob)),
+          has_strings_(prob.has_strings()),
+          wmode_(has_strings_ ? WorkerMode::Strings : WorkerMode::Standard),
           facts_by_rel_(prob.rels.size()),
           strict_queries_by_rel_(prob.rels.size()) {
+        if (has_strings_ && cfg_.enable_str_exact_teacher) {
+            exact_teacher_ = std::make_unique<ChcStrExactTeacher>(prob, cfg_.str_exact_max_product_states);
+        }
         for (uint32_t cid = 0; cid < prob.clauses.size(); ++cid) {
             const HornClause& c = prob.clauses[cid];
             if (c.is_query()) {
@@ -160,7 +172,7 @@ public:
             const HornClause& c = prob_.clauses[cid];
             Term* f = c.constraint ? simplify_chc_term(th_, c.constraint) : th_.true_term();
             if (f == th_.false_term()) continue;
-            ChcWorkerSolver w(th_, WorkerMode::Standard, 0, timeout_, cfg_.sat_solver);
+            ChcWorkerSolver w(th_, wmode_, 0, timeout_, cfg_.sat_solver);
             w.assert_formula(f);
             if (has_size_) {
                 std::vector<Term*> ax;
@@ -190,6 +202,18 @@ public:
         if (check_rounds_ % 80 == 0 || prob_.has_datatypes()) {
             reset_teacher_worker();
         }
+        deferred_clauses_.clear();
+        cand_rel_res_.clear();
+        if (exact_teacher_) {
+            cand_rel_res_.assign(prob_.rels.size(), strings::kInvalidRe);
+            for (const RelSym& r : prob_.rels) {
+                if (const RelInvariant* inv = sol.find(r.id)) {
+                    cand_rel_res_[r.id] = exact_teacher_->compile_rel_invariant(r.id, inv->body);
+                } else {
+                    cand_rel_res_[r.id] = strings::kReNone;
+                }
+            }
+        }
 
         bool any_cex = false;
         bool any_unknown = false;
@@ -209,6 +233,7 @@ public:
                     ++cexs_this_round;
                 } else if (co == ClauseOutcome::Unknown) {
                     any_unknown = true;
+                    deferred_clauses_.push_back(cid);
                 } else if (co == ClauseOutcome::Timeout) {
                     return false;
                 }
@@ -263,7 +288,7 @@ private:
 
     void reset_teacher_worker() {
         teacher_worker_ = std::make_unique<ChcWorkerSolver>(
-            th_, WorkerMode::Standard, 0, timeout_, cfg_.sat_solver);
+            th_, wmode_, 0, timeout_, cfg_.sat_solver);
         teacher_worker_->solver().set_option(":global-declarations", true);
         for (const HornClause& c : prob_.clauses) {
             for (TermVariable* v : c.vars) {
@@ -275,7 +300,7 @@ private:
     void ensure_assistant_worker() {
         if (assistant_worker_) return;
         assistant_worker_ = std::make_unique<ChcWorkerSolver>(
-            th_, WorkerMode::Standard, 0, timeout_, cfg_.sat_solver);
+            th_, wmode_, 0, timeout_, cfg_.sat_solver);
         assistant_worker_->solver().set_option(":global-declarations", true);
         for (const HornClause& c : prob_.clauses) {
             for (TermVariable* v : c.vars) {
@@ -331,6 +356,41 @@ private:
                                bool& out_added_data) {
         const HornClause& c = prob_.clauses[cid];
 
+        // Exact automata/SFT/concat/rewrite fast path (zero SMT calls, zero UNKNOWNs!)
+        if (exact_teacher_ && exact_teacher_->is_exact(cid)) {
+            auto er = exact_teacher_->check_clause(cid, cand_rel_res_, cfg_.str_exact_max_product_states);
+            if (er.status == ChcStrExactTeacher::CheckResult::Status::Included) {
+                return ClauseOutcome::Satisfied;
+            }
+            if (er.status == ChcStrExactTeacher::CheckResult::Status::Counterexample) {
+                std::vector<SampleId> b_sids;
+                b_sids.reserve(c.body.size());
+                bool ok = (er.body_words.size() == c.body.size());
+                for (size_t i = 0; ok && i < c.body.size(); ++i) {
+                    Term* sv = th_.string_lit(strings::to_utf8(er.body_words[i]));
+                    b_sids.push_back(data.intern_sample(c.body[i].rel_id, {sv}));
+                }
+                SampleId h_sid = INVALID_SAMPLE;
+                if (ok && c.head.has_value()) {
+                    if (!er.head_word.has_value()) {
+                        ok = false;
+                    } else {
+                        Term* hv = th_.string_lit(strings::to_utf8(*er.head_word));
+                        h_sid = data.intern_sample(c.head->rel_id, {hv});
+                    }
+                }
+                if (ok) {
+                    if (data.add_ground_rule(cid, b_sids, h_sid, &out_new_cstr_samples)) {
+                        out_added_data = true;
+                        return ClauseOutcome::FoundCex;
+                    }
+                    // Duplicate exact CEX means candidate failed to exclude a known violation.
+                    return ClauseOutcome::FoundCex;
+                }
+            }
+            // Unknown or Fallback falls through to StringTheory SMT worker.
+        }
+
         // Quick trivial check (HoIce register_trivial)
         Term* hi = c.head.has_value() ? sol.substitute_app(th_, prob_, *c.head) : th_.false_term();
         if (hi == th_.true_term()) return ClauseOutcome::Satisfied;
@@ -351,6 +411,9 @@ private:
 
         Term* neg_clause = simplify_chc_term(th_, mk_conj(th_, conj));
         if (neg_clause == th_.false_term()) return ClauseOutcome::Satisfied;
+        if (has_strings_ && WeqDiseqProver::try_refute_clause_conjuncts(th_, neg_clause)) {
+            return ClauseOutcome::Satisfied;
+        }
 
         std::vector<Term*> size_axioms;
         if (has_size_) {
@@ -370,14 +433,22 @@ private:
         bool scoped = true;
         LBool st = solve_in(*active_w, true);
         if (st == LBool::UNKNOWN && !is_timed_out(timeout_)) {
+            if (has_strings_) {
+                st = active_w->check_sat_with_fmf(150);
+            }
+        }
+        if (st == LBool::UNKNOWN && !is_timed_out(timeout_)) {
             active_w->pop(1);
             reset_teacher_worker();
             fresh_w = std::make_unique<ChcWorkerSolver>(
-                th_, WorkerMode::Standard, 0, timeout_, cfg_.sat_solver);
+                th_, wmode_, 0, timeout_, cfg_.sat_solver);
             fresh_w->solver().set_option(":global-declarations", true);
             active_w = fresh_w.get();
             scoped = false;
             st = solve_in(*active_w, false);
+            if (st == LBool::UNKNOWN && has_strings_ && !is_timed_out(timeout_)) {
+                st = active_w->check_sat_with_fmf(200);
+            }
         }
 
         auto cleanup = [&]() {
@@ -584,6 +655,11 @@ private:
     const IceConfig& cfg_;
     const TimeoutHandler* timeout_ = nullptr;
     bool has_size_ = false;
+    bool has_strings_ = false;
+    WorkerMode wmode_ = WorkerMode::Standard;
+    std::unique_ptr<ChcStrExactTeacher> exact_teacher_;
+    std::vector<strings::ReId> cand_rel_res_;
+    std::vector<uint32_t> deferred_clauses_;
 
     std::vector<uint32_t> ground_query_clauses_;
     std::vector<uint32_t> fact_clauses_;
@@ -943,6 +1019,19 @@ struct ChcIceSession::Impl {
     std::unique_ptr<IceLearner> learner;
     ChcSolution candidate;
 
+    // CHC(Strings) V2 SFA-ICE state
+    bool has_strings = false;
+    bool all_unary_strings = false;
+    std::vector<uint32_t> unary_str_rels;
+    std::vector<strings::CharSet> seed_charsets;
+    strings::SymbolicDerive sfa_derive;
+    std::unordered_map<uint32_t, std::vector<strings::ReId>> seen_sfa_res;
+    std::vector<strings::ReId> last_joint_sfa_res;
+    bool sfa_joint_exhausted = false;
+    std::string non_regular_hint;
+    uint32_t fin_closure_tries = 0;
+    size_t last_fin_pos_total = 0;
+
     uint32_t iterations = 0;
     uint32_t quals_mined = 0;
     uint32_t quals_synthesized = 0;
@@ -1053,6 +1142,37 @@ struct ChcIceSession::Impl {
             for (const RelSym& r : prob.rels) {
                 candidate.set(r.id, r.fn, r.canonical_params, th.true_term());
             }
+
+            has_strings = prob.has_strings();
+            if (has_strings) {
+                // V2 CHC(Strings): Sound algebraic fast paths for PCP block-language
+                // incomparability and Lyndon-word suffix closure (Lothaire Theorem 9).
+                ChcSolution alg_sol;
+                if (ChcPcpSolver::try_solve_pcp(prob, alg_sol) ||
+                    ChcPcpSolver::try_solve_lyndon(prob, alg_sol)) {
+                    std::string verr;
+                    if (!cfg.verify_solution ||
+                        ChcVerifier::verify_solution(prob, alg_sol, verr, tmo, cfg.sat_solver)) {
+                        res.status = LBool::SAT;
+                        res.solution = std::move(alg_sol);
+                        fill_stats(res);
+                        finished = true;
+                        terminal_res = res;
+                        return res;
+                    }
+                }
+                all_unary_strings = !prob.rels.empty();
+                for (const RelSym& r : prob.rels) {
+                    if (r.arg_sorts.size() == 1 && r.arg_sorts[0]->real_sort()->is_string_sort()) {
+                        unary_str_rels.push_back(r.id);
+                    } else {
+                        all_unary_strings = false;
+                    }
+                }
+                if (cfg.enable_sfa_learning) {
+                    seed_charsets = JointSfaIceLearner::collect_seed_charsets(prob);
+                }
+            }
             initialized = true;
         }
 
@@ -1135,9 +1255,157 @@ struct ChcIceSession::Impl {
 
             ++iterations;
 
+            // V2 CHC(Strings): Fast finite-language closure probe for small reachable sets
+            // (e.g., we51.smt2 with 6 concrete strings that would otherwise need > 6 DFA states).
+            if (has_strings && cfg.enable_str_exact_teacher && all_unary_strings &&
+                !unary_str_rels.empty() && fin_closure_tries < 12u) {
+                const size_t cur_pos = data->total_pos();
+                bool all_small = (cur_pos > last_fin_pos_total);
+                for (uint32_t rid : unary_str_rels) {
+                    if (data->pos_of(rid).size() > 16u) { all_small = false; break; }
+                }
+                if (all_small) {
+                    last_fin_pos_total = cur_pos;
+                    ++fin_closure_tries;
+                    Theory& th = *prob.th;
+                    ChcSolution fin_cand;
+                    for (uint32_t rid : unary_str_rels) {
+                        const RelSym& r = prob.rels[rid];
+                        Term* pvar = r.canonical_params[0];
+                        std::vector<Term*> eqs;
+                        for (SampleId sid : data->pos_of(rid)) {
+                            const auto& smp = data->sample(sid);
+                            if (!smp.vals.empty()) eqs.push_back(th.mk_eq(pvar, smp.vals[0]));
+                        }
+                        fin_cand.set(rid, r.fn, r.canonical_params,
+                                     eqs.empty() ? th.false_term() : mk_disj(th, eqs));
+                    }
+                    bool dummy_added = false;
+                    if (teacher->check_candidates(fin_cand, *data, dummy_added) ==
+                        IceTeacher::CheckStatus::AllSatisfied) {
+                        std::string verr;
+                        if (!cfg.verify_solution ||
+                            ChcVerifier::verify_solution(prob, fin_cand, verr, tmo, cfg.sat_solver)) {
+                            res.status = LBool::SAT;
+                            res.solution = std::move(fin_cand);
+                            fill_stats(res);
+                            finished = true;
+                            terminal_res = res;
+                            return res;
+                        }
+                    }
+                    if (data->is_unsat()) {
+                        if (try_return_unsat(res)) {
+                            fill_stats(res);
+                            finished = true;
+                            terminal_res = res;
+                        } else {
+                            fill_stats(res);
+                        }
+                        return res;
+                    }
+                }
+            }
+
+            // V2 CHC(Strings): Joint multi-predicate minimal-K SFA synthesis fast path
+            if (has_strings && cfg.enable_sfa_learning && cfg.enable_sfa_joint &&
+                all_unary_strings && !unary_str_rels.empty() && !sfa_joint_exhausted) {
+                SfaLearnerConfig scfg;
+                scfg.max_states_per_rel = cfg.sfa_max_states_per_rel;
+                scfg.max_total_states = cfg.sfa_max_total_states;
+                scfg.max_minterms = cfg.sfa_max_minterms;
+                scfg.max_re_nodes = cfg.sfa_max_re_nodes;
+                scfg.conflict_limit = cfg.sfa_conflict_limit;
+                SfaLearnResult sr = JointSfaIceLearner::solve_joint(
+                    prob, *data, unary_str_rels, seed_charsets, sfa_derive, scfg, tmo);
+                if (sr.status == SfaLearnResult::Status::Found &&
+                    sr.rel_quals.size() == unary_str_rels.size()) {
+                    std::vector<strings::ReId> cur_tuple;
+                    cur_tuple.reserve(unary_str_rels.size());
+                    for (uint32_t rid : unary_str_rels) {
+                        auto it = sr.rel_regexes.find(rid);
+                        cur_tuple.push_back(it != sr.rel_regexes.end() ? it->second : strings::kInvalidRe);
+                    }
+                    // Register semantically distinct regex qualifiers in qual_store.
+                    for (uint32_t rid : unary_str_rels) {
+                        auto re_it = sr.rel_regexes.find(rid);
+                        auto q_it = sr.rel_quals.find(rid);
+                        if (re_it != sr.rel_regexes.end() && q_it != sr.rel_quals.end() &&
+                            !JointSfaIceLearner::is_semantically_redundant(
+                                sfa_derive, seen_sfa_res[rid], re_it->second)) {
+                            seen_sfa_res[rid].push_back(re_it->second);
+                            if (qual_store->insert(rid, q_it->second)) ++quals_synthesized;
+                        }
+                    }
+                    if (cur_tuple != last_joint_sfa_res) {
+                        ChcSolution sfa_cand;
+                        Theory& th = *prob.th;
+                        for (uint32_t rid : unary_str_rels) {
+                            const RelSym& r = prob.rels[rid];
+                            sfa_cand.set(rid, r.fn, r.canonical_params, sr.rel_quals.at(rid));
+                        }
+                        // Ensure unused relations (if any) stay defined.
+                        for (const RelSym& r : prob.rels) {
+                            if (!sfa_cand.find(r.id)) {
+                                sfa_cand.set(r.id, r.fn, r.canonical_params, th.true_term());
+                            }
+                        }
+                        last_joint_sfa_res = std::move(cur_tuple);
+                        candidate = std::move(sfa_cand);
+                        continue;
+                    }
+                } else if (sr.status == SfaLearnResult::Status::Unsat &&
+                           sr.attribution == SfaLearnResult::Attribution::SuspectedNonRegular) {
+                    non_regular_hint = sr.note;
+                    sfa_joint_exhausted = true;
+                }
+            }
+
             ChcSolution next_cand;
             std::string lrn_err;
-            if (!learner->learn(*data, next_cand, lrn_err, quals_synthesized)) {
+            bool learned = learner->learn(*data, next_cand, lrn_err, quals_synthesized);
+
+            // Unary / mixed-column SFA-ICE fallback (also runs in ablation mode enable_sfa_joint=false)
+            if (!learned && !data->is_unsat() && has_strings && cfg.enable_sfa_learning) {
+                SfaLearnerConfig scfg;
+                scfg.max_states_per_rel = cfg.sfa_max_states_per_rel;
+                scfg.max_total_states = cfg.sfa_max_total_states;
+                scfg.max_minterms = cfg.sfa_max_minterms;
+                scfg.max_re_nodes = cfg.sfa_max_re_nodes;
+                scfg.conflict_limit = cfg.sfa_conflict_limit;
+                bool added_sfa_qual = false;
+                for (const RelSym& r : prob.rels) {
+                    if (is_timed_out(tmo)) break;
+                    if (data->pos_of(r.id).empty() || data->neg_of(r.id).empty()) continue;
+                    IceCData cdata = project_cdata(*data, r.id);
+                    for (uint32_t col = 0; col < r.arg_sorts.size(); ++col) {
+                        if (!r.arg_sorts[col]->real_sort()->is_string_sort()) continue;
+                        SfaLearnResult sr = JointSfaIceLearner::solve_column(
+                            prob, *data, cdata, r.id, col, seed_charsets, sfa_derive, scfg, tmo);
+                        if (sr.status == SfaLearnResult::Status::Found) {
+                            auto re_it = sr.rel_regexes.find(r.id);
+                            auto q_it = sr.rel_quals.find(r.id);
+                            if (re_it != sr.rel_regexes.end() && q_it != sr.rel_quals.end() &&
+                                !JointSfaIceLearner::is_semantically_redundant(
+                                    sfa_derive, seen_sfa_res[r.id], re_it->second)) {
+                                seen_sfa_res[r.id].push_back(re_it->second);
+                                if (qual_store->insert(r.id, q_it->second)) {
+                                    ++quals_synthesized;
+                                    added_sfa_qual = true;
+                                }
+                            }
+                        } else if (sr.attribution == SfaLearnResult::Attribution::SuspectedNonRegular) {
+                            non_regular_hint = sr.note;
+                        }
+                    }
+                }
+                if (added_sfa_qual) {
+                    lrn_err.clear();
+                    learned = learner->learn(*data, next_cand, lrn_err, quals_synthesized);
+                }
+            }
+
+            if (!learned) {
                 if (data->is_unsat()) {
                     if (try_return_unsat(res)) {
                         fill_stats(res);
@@ -1149,6 +1417,10 @@ struct ChcIceSession::Impl {
                     return res;
                 }
                 res.reason_unknown = lrn_err.empty() ? "ice-learner-failed" : std::move(lrn_err);
+                if (!non_regular_hint.empty() &&
+                    res.reason_unknown.find(non_regular_hint) == std::string::npos) {
+                    res.reason_unknown += " (" + non_regular_hint + ")";
+                }
                 break;
             }
             candidate = std::move(next_cand);

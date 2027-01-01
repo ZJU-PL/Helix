@@ -34,6 +34,12 @@ struct ChcParams {
     bool enable_tpa = true;
     bool enable_kind = true;
     bool enable_ice = true;
+    bool enable_ice_sfa = true;
+    bool enable_ice_sfa_joint = true;
+    bool enable_str_exact_teacher = true;
+    uint32_t ice_sfa_max_states_per_rel = 6;
+    uint32_t ice_sfa_max_total_states = 12;
+    uint32_t ice_sfa_max_minterms = 16;
     bool enable_symabs = false;       // Opt-in in portfolio (default false)
     std::string symabs_domain = "auto";
     bool symabs_lbe = true;

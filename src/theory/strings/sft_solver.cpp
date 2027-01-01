@@ -1,6 +1,7 @@
 #include "theory/strings/sft_solver.hpp"
 
 #include "logic/smtlib_constants.hpp"
+#include "theory/strings/automata_elim.hpp"
 #include "theory/strings/regexp_solver.hpp"
 #include "theory/strings/string_rewriter.hpp"
 
@@ -298,111 +299,19 @@ KmpSft::PreimageResult KmpSft::preimage(SymbolicDerive& derive,
         return result;
     }
 
-    // Trim to co-reachable states (backward BFS from accepting states).
-    const uint32_t n = static_cast<uint32_t>(pstates.size());
-    std::vector<std::vector<uint32_t>> rev_adj(n);
-    for (const auto& e : edges) {
-        rev_adj[e.dst].push_back(e.src);
+    // Convert product NFA to SymNfa and reuse shared Arden state elimination.
+    SymNfa nfa;
+    nfa.num_states = static_cast<uint32_t>(pstates.size());
+    nfa.start_state = 0u;
+    nfa.accepting = std::move(accepting);
+    nfa.edges.reserve(edges.size());
+    for (auto& e : edges) {
+        nfa.edges.push_back(SymNfaEdge{e.src, e.dst, std::move(e.chars)});
     }
-    std::vector<uint8_t> co_reach(n, 0);
-    std::deque<uint32_t> bq;
-    for (uint32_t i = 0; i < n; ++i) {
-        if (accepting[i]) {
-            co_reach[i] = 1;
-            bq.push_back(i);
-        }
+    ReId extracted = sym_nfa_to_regex(nfa, derive, max_extract_states, max_re_nodes);
+    if (extracted != kInvalidRe) {
+        result.regex = extracted;
     }
-    while (!bq.empty()) {
-        uint32_t u = bq.front();
-        bq.pop_front();
-        for (uint32_t prev : rev_adj[u]) {
-            if (!co_reach[prev]) {
-                co_reach[prev] = 1;
-                bq.push_back(prev);
-            }
-        }
-    }
-
-    if (!co_reach[0]) {
-        // Should not happen since found_accepting is true and states came from BFS at 0.
-        result.status = PreimageResult::Status::Empty;
-        result.regex = kReNone;
-        return result;
-    }
-
-    std::vector<int32_t> remap(n, -1);
-    uint32_t tn = 0;
-    for (uint32_t i = 0; i < n; ++i) {
-        if (co_reach[i]) remap[i] = static_cast<int32_t>(tn++);
-    }
-    if (tn > max_extract_states) {
-        return result;
-    }
-
-    // State elimination (Arden's lemma) with virtual start S=tn, virtual end E=tn+1.
-    const size_t dim = static_cast<size_t>(tn) + 2u;
-    const size_t S = tn;
-    const size_t E = tn + 1u;
-    std::vector<std::vector<ReId>> mat(dim, std::vector<ReId>(dim, kReNone));
-
-    for (const auto& e : edges) {
-        const int32_t u = remap[e.src];
-        const int32_t v = remap[e.dst];
-        if (u < 0 || v < 0) continue;
-        const ReId lbl = derive.mk_char_class(e.chars);
-        mat[u][v] = derive.mk_union(mat[u][v], lbl);
-    }
-    mat[S][remap[0]] = kReEps;
-    for (uint32_t i = 0; i < n; ++i) {
-        if (co_reach[i] && accepting[i]) {
-            mat[remap[i]][E] = kReEps;
-        }
-    }
-
-    const size_t nodes_before = derive.num_nodes();
-    const size_t nodes_cap = nodes_before + static_cast<size_t>(max_re_nodes) * 8u;
-
-    // Eliminate states in order 0..tn-1 (preferring lowest in*out degree to minimize regex size).
-    std::vector<uint8_t> alive(tn, 1);
-    for (uint32_t step = 0; step < tn; ++step) {
-        uint32_t pick = tn;
-        size_t best_cost = SIZE_MAX;
-        for (uint32_t q = 0; q < tn; ++q) {
-            if (!alive[q]) continue;
-            size_t in_d = 0, out_d = 0;
-            for (size_t u = 0; u < dim; ++u) {
-                if (u < tn && !alive[u]) continue;
-                if (u == q) continue;
-                if (mat[u][q] != kReNone) ++in_d;
-                if (mat[q][u] != kReNone) ++out_d;
-            }
-            const size_t cost = in_d * out_d;
-            if (cost < best_cost) {
-                best_cost = cost;
-                pick = q;
-            }
-        }
-        if (pick == tn) break;
-        alive[pick] = 0;
-
-        const ReId loop = (mat[pick][pick] == kReNone) ? kReEps : derive.mk_star(mat[pick][pick]);
-        for (size_t u = 0; u < dim; ++u) {
-            if (u < tn && !alive[u]) continue;
-            if (mat[u][pick] == kReNone) continue;
-            const ReId pre = derive.mk_concat(mat[u][pick], loop);
-            for (size_t v = 0; v < dim; ++v) {
-                if (v < tn && !alive[v]) continue;
-                if (mat[pick][v] == kReNone) continue;
-                const ReId via = derive.mk_concat(pre, mat[pick][v]);
-                mat[u][v] = derive.mk_union(mat[u][v], via);
-                if (derive.num_nodes() > nodes_cap) {
-                    return result;
-                }
-            }
-        }
-    }
-
-    result.regex = mat[S][E];
     return result;
 }
 
@@ -465,36 +374,7 @@ bool SftSolver::extract_single_char_class(SymbolicDerive& derive, ReId r, CharSe
 }
 
 uint32_t SftSolver::estimate_re_nodes(const SymbolicDerive& derive, ReId r, uint32_t limit) {
-    if (r == kInvalidRe) return limit + 1;
-    std::vector<ReId> stack;
-    stack.push_back(r);
-    uint32_t count = 0;
-    while (!stack.empty()) {
-        ReId cur = stack.back();
-        stack.pop_back();
-        if (++count > limit) return limit + 1;
-        const ReNode& nd = derive.node(cur);
-        switch (nd.kind) {
-            case ReKind::Concat:
-                stack.push_back(nd.a);
-                stack.push_back(nd.b);
-                break;
-            case ReKind::Comp:
-            case ReKind::Star:
-            case ReKind::Loop:
-                stack.push_back(nd.a);
-                break;
-            case ReKind::Union:
-            case ReKind::Inter:
-                for (ReId k : nd.kids) stack.push_back(k);
-                break;
-            case ReKind::None:
-            case ReKind::Eps:
-            case ReKind::CharClass:
-                break;
-        }
-    }
-    return count;
+    return helix::strings::estimate_re_nodes(derive, r, limit);
 }
 
 bool SftSolver::collect_eqc_constraint(CCTerm* eqc_rep,

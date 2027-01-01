@@ -84,6 +84,16 @@ bool sort_has_int_rec(const Sort* s) noexcept {
     return false;
 }
 
+bool sort_has_string_rec(const Sort* s) noexcept {
+    if (!s) return false;
+    const Sort* rs = s->real_sort();
+    if (rs->is_string_sort() || rs->is_reglan_sort()) return true;
+    for (const Sort* a : rs->args()) {
+        if (sort_has_string_rec(a)) return true;
+    }
+    return false;
+}
+
 void flatten_conjunction(Term* t, std::vector<Term*>& out) {
     if (!t) return;
     std::vector<Term*> stk{t};
@@ -1037,6 +1047,9 @@ ChcWorkerSolver::ChcWorkerSolver(Theory& parent_th, WorkerMode mode,
         solver_->set_option(":core-preproc", false);
         solver_->set_option(":mcsat", std::string("off"));
         solver_->set_option(":ef-solver", std::string("off"));
+    } else if (mode == WorkerMode::Strings) {
+        solver_->set_option(smtlib::STRINGS_EXP, true);
+        solver_->set_option(":ef-solver", std::string("off"));
     } else {
         solver_->set_option(":ef-solver", std::string("off"));
     }
@@ -1165,6 +1178,18 @@ LBool ChcWorkerSolver::check_sat() {
     if (parent_timeout_) {
         parent_timeout_->charge_resource(8ULL + solver_->last_resource_used());
     }
+    return r;
+}
+
+LBool ChcWorkerSolver::check_sat_with_fmf(int64_t fmf_timeout_ms) {
+    if (parent_timeout_ && parent_timeout_->is_termination_requested()) return LBool::UNKNOWN;
+    const bool prev_fmf = std::get<bool>(opts_->get(smtlib::STRINGS_FMF));
+    const int64_t prev_tmo = base_timeout_ms_;
+    if (fmf_timeout_ms > 0) set_timeout_ms(fmf_timeout_ms);
+    solver_->set_option(smtlib::STRINGS_FMF, true);
+    LBool r = check_sat();
+    solver_->set_option(smtlib::STRINGS_FMF, prev_fmf);
+    if (fmf_timeout_ms > 0) set_timeout_ms(prev_tmo);
     return r;
 }
 
@@ -1420,6 +1445,15 @@ bool ChcProblem::has_ints() const {
         }
     }
     return problem_scan_terms(*this, [](const Term* t) { return sort_has_int_rec(t->sort()); });
+}
+
+bool ChcProblem::has_strings() const {
+    for (const RelSym& r : rels) {
+        for (Sort* s : r.arg_sorts) {
+            if (sort_has_string_rec(s)) return true;
+        }
+    }
+    return problem_scan_terms(*this, [](const Term* t) { return sort_has_string_rec(t->sort()); });
 }
 
 bool ChcProblem::has_quantifiers_in_constraints() const {

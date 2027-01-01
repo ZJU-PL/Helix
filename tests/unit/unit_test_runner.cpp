@@ -17,6 +17,7 @@ int run_infra_tests();
 int run_opt_tests();
 int run_mcsat_tests();
 int run_chc_tests();
+int run_chc_strings_tests();
 int run_sygus_wave1_infra_tests();
 int run_sygus_grammar_enum_tests();
 int run_find_synth_tests();
@@ -54,6 +55,7 @@ constexpr TestSuite kSuites[] = {
     {"opt",               run_opt_tests},
     {"mcsat",             run_mcsat_tests},
     {"chc",               run_chc_tests},
+    {"chc_strings",       run_chc_strings_tests},
     {"sygus_wave1_infra", run_sygus_wave1_infra_tests},
     {"sygus_grammar_enum",run_sygus_grammar_enum_tests},
     {"find_synth",        run_find_synth_tests},

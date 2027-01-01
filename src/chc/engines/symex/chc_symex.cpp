@@ -136,7 +136,8 @@ SymexResult ChcSymex::solve(const ChcProblem& prob,
     // Optional sound closed-form linear loop acceleration (with guaranteed CEX back-expansion)
     AccelResult accel;
     const ChcProblem* work_prob_ptr = &prob;
-    if (cfg.use_loop_acceleration && !prob.has_bv() && !prob.has_quantifiers_in_constraints()) {
+    if (cfg.use_loop_acceleration && !prob.has_bv() && !prob.has_strings() &&
+        !prob.has_quantifiers_in_constraints()) {
         AccelConfig acfg;
         acfg.sat_solver = cfg.sat_solver;
         accel = ChcAccelerator::accelerate(prob, acfg, eff_timeout);
@@ -149,9 +150,11 @@ SymexResult ChcSymex::solve(const ChcProblem& prob,
     const uint32_t orig_clause_count = static_cast<uint32_t>(prob.clauses.size());
     const bool used_accel = res.accel_clauses_added > 0;
 
-    const bool pure_bv = work_prob.has_bv() && !work_prob.has_ints() &&
+    const bool has_strings = work_prob.has_strings();
+    const bool pure_bv = !has_strings && work_prob.has_bv() && !work_prob.has_ints() &&
                          !work_prob.has_reals() && !work_prob.has_datatypes();
-    const WorkerMode wmode = pure_bv ? WorkerMode::NativeBv : WorkerMode::Standard;
+    const WorkerMode wmode = has_strings ? WorkerMode::Strings
+                                         : (pure_bv ? WorkerMode::NativeBv : WorkerMode::Standard);
 
     // Precompute clauses triggered by each body relation (queries first, then accel shortcuts)
     std::vector<std::vector<std::pair<uint32_t, uint32_t>>> rel_to_body_uses(num_rels);

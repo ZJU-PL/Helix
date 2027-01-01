@@ -60,6 +60,7 @@ struct ChcProblemFeatures {
     bool has_datatypes = false;
     bool has_reals = false;
     bool has_ints = false;
+    bool has_strings = false;
     bool has_bg_funs = false;
     bool has_non_size_bg_funs = false; // Uninterpreted bg_funs other than `_size`
     bool has_uninterp_sort = false;
@@ -100,6 +101,7 @@ struct ChcEngineContract {
     // 1. Input theory & structural capability matrix (hard applicability boundary)
     bool supports_lia = false;
     bool supports_lra = false;
+    bool supports_strings = false;
     bool supports_bv_native = false;
     bool supports_bv_via_int = false;
     bool supports_arrays = false;

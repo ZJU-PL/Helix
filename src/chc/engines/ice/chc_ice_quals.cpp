@@ -4,6 +4,9 @@
 #include "chc/analysis/chc_pred_store.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
+#include "theory/strings/sft_solver.hpp"
+#include "theory/strings/symbolic_derive.hpp"
+#include "theory/strings/unicode_string.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -52,6 +55,14 @@ bool ground_values_equal(const Term* a, const Term* b) {
         }
         return false;
     }
+    if (sa->is_string_sort()) {
+        if (!a->is_constant() || !b->is_constant()) return false;
+        const auto* ca = a->as_const();
+        const auto* cb = b->as_const();
+        if (!ca->is_string() || !cb->is_string()) return false;
+        if (ca->raw_string() == cb->raw_string()) return true;
+        return strings::from_utf8(ca->raw_string()) == strings::from_utf8(cb->raw_string());
+    }
     if (sa->is_datatype_sort() && a->is_application() && b->is_application()) {
         const auto* aa = a->as_app();
         const auto* ba = b->as_app();
@@ -72,7 +83,28 @@ struct EvalEnv {
     const IceSample& sample;
     std::vector<std::pair<TermVariable*, Term*>> let_bindings;
     uint32_t depth = 0;
+    strings::SymbolicDerive* derive = nullptr;
 };
+
+static bool extract_ground_string(const Term* t, strings::UString& out) {
+    if (!t || !t->is_constant() || !t->as_const()->is_string()) return false;
+    out = strings::from_utf8(t->as_const()->raw_string());
+    return true;
+}
+
+static Term* mk_string_const(Theory& th, const strings::UString& u) {
+    return th.string_lit(strings::to_utf8(u));
+}
+
+static Term* mk_str1(Theory& th, std::string_view op, Term* a) {
+    Term* args[1] = {a};
+    return th.term(op, args);
+}
+
+static Term* mk_str2(Theory& th, std::string_view op, Term* a, Term* b) {
+    Term* args[2] = {a, b};
+    return th.term(op, args);
+}
 
 Term* eval_impl(EvalEnv& env, Term* t) {
     if (!t || env.depth > 128) return nullptr;
@@ -384,6 +416,141 @@ Term* eval_impl(EvalEnv& env, Term* t) {
         return mk_numeric_const(env.th, Rational::value_of(sz), env.th.int_sort());
     }
 
+    // String & RegExp ground evaluation (for CHC(Strings) ICE-DT)
+    if (name == smtlib::STR_LEN && ps.size() == 1) {
+        Term* a = eval_impl(env, ps[0]);
+        strings::UString u;
+        if (!extract_ground_string(a, u)) return nullptr;
+        return mk_numeric_const(env.th, Rational::value_of(BigInt(static_cast<uint64_t>(u.size()))),
+                                env.th.int_sort());
+    }
+    if (name == smtlib::STR_CONCAT && !ps.empty()) {
+        strings::UString acc;
+        for (Term* p : ps) {
+            Term* ev = eval_impl(env, p);
+            strings::UString u;
+            if (!extract_ground_string(ev, u)) return nullptr;
+            acc.append(u);
+        }
+        return mk_string_const(env.th, acc);
+    }
+    if (name == smtlib::STR_SUBSTR && ps.size() == 3) {
+        Term* s_t = eval_impl(env, ps[0]);
+        Term* i_t = eval_impl(env, ps[1]);
+        Term* n_t = eval_impl(env, ps[2]);
+        strings::UString u;
+        Rational ri, rn;
+        if (!extract_ground_string(s_t, u) || !extract_ground_rational(i_t, ri) ||
+            !extract_ground_rational(n_t, rn) || !ri.is_integral() || !rn.is_integral()) {
+            return nullptr;
+        }
+        if (ri.is_negative() || rn.is_negative() || rn.is_zero()) {
+            return mk_string_const(env.th, strings::UString{});
+        }
+        const BigInt sz(static_cast<uint64_t>(u.size()));
+        if (ri.numerator() >= sz) return mk_string_const(env.th, strings::UString{});
+        const size_t pos = static_cast<size_t>(ri.numerator().to_i64());
+        const size_t max_len = u.size() - pos;
+        const size_t len = (rn.numerator() >= BigInt(static_cast<uint64_t>(max_len)))
+                               ? max_len
+                               : static_cast<size_t>(rn.numerator().to_i64());
+        return mk_string_const(env.th, u.substr(pos, len));
+    }
+    if (name == smtlib::STR_AT && ps.size() == 2) {
+        Term* s_t = eval_impl(env, ps[0]);
+        Term* i_t = eval_impl(env, ps[1]);
+        strings::UString u;
+        Rational ri;
+        if (!extract_ground_string(s_t, u) || !extract_ground_rational(i_t, ri) ||
+            !ri.is_integral()) {
+            return nullptr;
+        }
+        if (ri.is_negative() || ri.numerator() >= BigInt(static_cast<uint64_t>(u.size()))) {
+            return mk_string_const(env.th, strings::UString{});
+        }
+        return mk_string_const(env.th, u.substr(static_cast<size_t>(ri.numerator().to_i64()), 1));
+    }
+    if ((name == smtlib::STR_CONTAINS || name == smtlib::STR_PREFIXOF ||
+         name == smtlib::STR_SUFFIXOF) && ps.size() == 2) {
+        Term* a = eval_impl(env, ps[0]);
+        Term* b = eval_impl(env, ps[1]);
+        strings::UString ua, ub;
+        if (!extract_ground_string(a, ua) || !extract_ground_string(b, ub)) return nullptr;
+        bool ok = false;
+        if (name == smtlib::STR_CONTAINS) ok = ua.contains(ub);
+        else if (name == smtlib::STR_PREFIXOF) ok = ub.starts_with(ua);
+        else ok = ub.ends_with(ua);
+        return ok ? env.th.true_term() : env.th.false_term();
+    }
+    if (name == smtlib::STR_INDEXOF && ps.size() == 3) {
+        Term* s_t = eval_impl(env, ps[0]);
+        Term* p_t = eval_impl(env, ps[1]);
+        Term* i_t = eval_impl(env, ps[2]);
+        strings::UString us, up;
+        Rational ri;
+        if (!extract_ground_string(s_t, us) || !extract_ground_string(p_t, up) ||
+            !extract_ground_rational(i_t, ri) || !ri.is_integral()) {
+            return nullptr;
+        }
+        if (ri.is_negative() || ri.numerator() > BigInt(static_cast<uint64_t>(us.size()))) {
+            return mk_numeric_const(env.th, Rational::value_of(BigInt(-1)), env.th.int_sort());
+        }
+        auto pos = us.find(up, static_cast<size_t>(ri.numerator().to_i64()));
+        const int64_t ans = pos.has_value() ? static_cast<int64_t>(*pos) : -1;
+        return mk_numeric_const(env.th, Rational::value_of(BigInt(ans)), env.th.int_sort());
+    }
+    if ((name == smtlib::STR_REPLACE || name == smtlib::STR_REPLACE_ALL) && ps.size() == 3) {
+        Term* s_t = eval_impl(env, ps[0]);
+        Term* f_t = eval_impl(env, ps[1]);
+        Term* t_t = eval_impl(env, ps[2]);
+        strings::UString us, uf, ut;
+        if (!extract_ground_string(s_t, us) || !extract_ground_string(f_t, uf) ||
+            !extract_ground_string(t_t, ut)) {
+            return nullptr;
+        }
+        if (uf.empty()) {
+            if (name == smtlib::STR_REPLACE) return mk_string_const(env.th, ut.concat(us));
+            return mk_string_const(env.th, us);
+        }
+        strings::KmpSft sft(uf, ut, name == smtlib::STR_REPLACE_ALL);
+        return mk_string_const(env.th, sft.run(us));
+    }
+    if (name == smtlib::STR_TO_CODE && ps.size() == 1) {
+        Term* s_t = eval_impl(env, ps[0]);
+        strings::UString us;
+        if (!extract_ground_string(s_t, us)) return nullptr;
+        const int64_t code = (us.size() == 1) ? static_cast<int64_t>(us[0]) : -1;
+        return mk_numeric_const(env.th, Rational::value_of(BigInt(code)), env.th.int_sort());
+    }
+    if (name == smtlib::STR_FROM_CODE && ps.size() == 1) {
+        Term* c_t = eval_impl(env, ps[0]);
+        Rational rc;
+        if (!extract_ground_rational(c_t, rc) || !rc.is_integral()) return nullptr;
+        if (rc.is_negative() || rc.numerator() > BigInt(static_cast<uint64_t>(strings::kMaxCodePoint))) {
+            return mk_string_const(env.th, strings::UString{});
+        }
+        return mk_string_const(env.th,
+                               strings::UString::from_char(static_cast<uint32_t>(rc.numerator().to_i64())));
+    }
+    if ((name == smtlib::STR_LT || name == smtlib::STR_LEQ) && ps.size() == 2) {
+        Term* a = eval_impl(env, ps[0]);
+        Term* b = eval_impl(env, ps[1]);
+        strings::UString ua, ub;
+        if (!extract_ground_string(a, ua) || !extract_ground_string(b, ub)) return nullptr;
+        const bool ok = (name == smtlib::STR_LT) ? (ua < ub) : (ua <= ub);
+        return ok ? env.th.true_term() : env.th.false_term();
+    }
+    if ((name == smtlib::STR_IN_RE || name == smtlib::STR_IN_RE_LEGACY) && ps.size() == 2) {
+        Term* s_t = eval_impl(env, ps[0]);
+        strings::UString us;
+        if (!extract_ground_string(s_t, us)) return nullptr;
+        strings::SymbolicDerive local_derive;
+        strings::SymbolicDerive* d = env.derive ? env.derive : &local_derive;
+        auto m = d->matches(us, ps[1]);
+        if (!m.has_value()) return nullptr;
+        return *m ? env.th.true_term() : env.th.false_term();
+    }
+
     return nullptr;
 }
 
@@ -533,11 +700,23 @@ Term* mk_arith_bin(Theory& th, std::string_view op, Sort* s, Term* a, Term* b) {
 // Public Evaluator & Gain API
 // =========================================================================
 
+static std::optional<bool> eval_qual_with_derive(Theory& th,
+                                                 const RelSym& rel,
+                                                 Term* qual,
+                                                 const IceSample& sample,
+                                                 strings::SymbolicDerive& derive) {
+    EvalEnv env{th, rel, sample, {}, 0, &derive};
+    Term* res = eval_impl(env, qual);
+    if (res == th.true_term()) return true;
+    if (res == th.false_term()) return false;
+    return std::nullopt;
+}
+
 Term* eval_term_on_sample(Theory& th,
                           const RelSym& rel,
                           Term* term,
                           const IceSample& sample) {
-    EvalEnv env{th, rel, sample, {}, 0};
+    EvalEnv env{th, rel, sample, {}, 0, nullptr};
     return eval_impl(env, term);
 }
 
@@ -561,15 +740,16 @@ std::optional<double> compute_simple_gain(Theory& th,
     const double card = n_pos + n_neg;
     if (card <= 0.0) return std::nullopt;
 
+    strings::SymbolicDerive derive;
     double q_pos = 0.0, q_neg = 0.0, nq_pos = 0.0, nq_neg = 0.0, none = 0.0;
     for (SampleId sid : cdata.pos) {
-        auto v = eval_qual_on_sample(th, rel, qual, data.sample(sid));
+        auto v = eval_qual_with_derive(th, rel, qual, data.sample(sid), derive);
         if (!v.has_value()) none += 1.0;
         else if (*v) q_pos += 1.0;
         else nq_pos += 1.0;
     }
     for (SampleId sid : cdata.neg) {
-        auto v = eval_qual_on_sample(th, rel, qual, data.sample(sid));
+        auto v = eval_qual_with_derive(th, rel, qual, data.sample(sid), derive);
         if (!v.has_value()) none += 1.0;
         else if (*v) q_neg += 1.0;
         else nq_neg += 1.0;
@@ -606,19 +786,20 @@ std::optional<double> compute_ice_gain(Theory& th,
                                        Term* qual) {
     if (cdata.empty()) return std::nullopt;
 
+    strings::SymbolicDerive derive;
     IceEntropyAcc q_ent, nq_ent;
     size_t q_pos = 0, nq_pos = 0, q_neg = 0, nq_neg = 0;
     double q_unc = 0.0, nq_unc = 0.0;
     double none_pn = 0.0;
 
     for (SampleId sid : cdata.pos) {
-        auto v = eval_qual_on_sample(th, rel, qual, data.sample(sid));
+        auto v = eval_qual_with_derive(th, rel, qual, data.sample(sid), derive);
         if (!v.has_value()) none_pn += 1.0;
         else if (*v) ++q_pos;
         else ++nq_pos;
     }
     for (SampleId sid : cdata.neg) {
-        auto v = eval_qual_on_sample(th, rel, qual, data.sample(sid));
+        auto v = eval_qual_with_derive(th, rel, qual, data.sample(sid), derive);
         if (!v.has_value()) none_pn += 1.0;
         else if (*v) ++q_neg;
         else ++nq_neg;
@@ -641,7 +822,7 @@ std::optional<double> compute_ice_gain(Theory& th,
 
     for (SampleId sid : cdata.unc) {
         my_ent_acc.add_unc(data, sid);
-        auto v = eval_qual_on_sample(th, rel, qual, data.sample(sid));
+        auto v = eval_qual_with_derive(th, rel, qual, data.sample(sid), derive);
         if (!v.has_value()) continue;
         if (*v) {
             q_unc += 1.0;
@@ -685,11 +866,12 @@ std::pair<IceCData, IceCData> split_cdata(Theory& th,
     q.unc.reserve(cdata.unc.size());
     nq.unc.reserve(cdata.unc.size());
 
+    strings::SymbolicDerive derive;
     auto route = [&](const std::vector<SampleId>& src,
                      std::vector<SampleId>& dst_q,
                      std::vector<SampleId>& dst_nq) {
         for (SampleId sid : src) {
-            auto v = eval_qual_on_sample(th, rel, qual, data.sample(sid));
+            auto v = eval_qual_with_derive(th, rel, qual, data.sample(sid), derive);
             if (!v.has_value()) {
                 dst_q.push_back(sid);
                 dst_nq.push_back(sid);
@@ -820,6 +1002,10 @@ void IceQualStore::mine_signature(uint32_t rel_id) {
             for (size_t j = 0; j < i; ++j) {
                 if (params[j]->sort()->real_sort()->equals_sort(rs)) {
                     insert(rel_id, th_.mk_eq(params[j], v));
+                    if (rs->is_string_sort()) {
+                        insert(rel_id, mk_str2(th_, smtlib::STR_PREFIXOF, params[j], v));
+                        insert(rel_id, mk_str2(th_, smtlib::STR_PREFIXOF, v, params[j]));
+                    }
                 }
             }
         }
@@ -837,6 +1023,11 @@ void IceQualStore::mine_signature(uint32_t rel_id) {
             insert(rel_id, mk_arith_cmp(th_, smtlib::GEQ, rs, v, zero));
             insert(rel_id, mk_arith_cmp(th_, smtlib::LEQ, rs, v, zero));
             insert(rel_id, th_.mk_eq(v, zero));
+        } else if (rs->is_string_sort()) {
+            Term* empty_s = th_.string_lit("");
+            insert(rel_id, th_.mk_eq(v, empty_s));
+            Term* len_v = mk_str1(th_, smtlib::STR_LEN, v);
+            insert(rel_id, mk_arith_cmp(th_, smtlib::GEQ, th_.int_sort(), len_v, th_.numeral(1, th_.int_sort())));
         } else if (rs->is_datatype_sort()) {
             SortSymbol* dsym = rs->symbol();
             const auto& ctors = dsym->dt_constructors();
@@ -1158,6 +1349,57 @@ void IceQualStore::mine_initial(const std::vector<RelAffineInvariant>* karr_invs
         mine_clause(c);
     }
 
+    // 2b. Compact string literal repetition / prefix mining (e.g. PCP / protocol tokens)
+    if (prob_.has_strings() && !is_timed_out(timeout)) {
+        std::vector<std::string> lits;
+        std::unordered_set<std::string> seen;
+        std::unordered_set<const Term*> vis;
+        auto scan = [&](const Term* root) {
+            if (!root) return;
+            std::vector<const Term*> stk{root};
+            while (!stk.empty() && lits.size() < 16u) {
+                const Term* t = stk.back();
+                stk.pop_back();
+                if (!t || !vis.insert(t).second) continue;
+                if (t->is_constant() && t->as_const()->is_string()) {
+                    const auto u = strings::from_utf8(t->as_const()->raw_string());
+                    if (u.size() >= 2 && u.size() <= 8) {
+                        std::string canon = strings::to_utf8(u);
+                        if (seen.insert(canon).second) lits.push_back(std::move(canon));
+                    }
+                } else if (t->is_application()) {
+                    for (Term* p : t->as_app()->parameters()) stk.push_back(p);
+                } else if (t->is_let()) {
+                    for (Term* v : t->as_let()->values()) stk.push_back(v);
+                    stk.push_back(t->as_let()->subterm());
+                } else if (t->is_annotated()) {
+                    stk.push_back(t->as_annot()->subterm());
+                }
+            }
+        };
+        for (const HornClause& c : prob_.clauses) {
+            scan(c.constraint);
+            if (c.head.has_value()) {
+                for (Term* a : c.head->args) scan(a);
+            }
+            for (const RelApp& b : c.body) {
+                for (Term* a : b.args) scan(a);
+            }
+        }
+        if (!lits.empty() && lits.size() <= 12u) {
+            for (uint32_t r = 0; r < prob_.rels.size(); ++r) {
+                for (TermVariable* p : prob_.rels[r].canonical_params) {
+                    if (!p->sort()->real_sort()->is_string_sort()) continue;
+                    for (const std::string& lit_s : lits) {
+                        Term* lt = th_.string_lit(lit_s);
+                        Term* re_plus = mk_str1(th_, smtlib::RE_PLUS, mk_str1(th_, smtlib::STR_TO_RE, lt));
+                        insert(r, mk_str2(th_, smtlib::STR_IN_RE, p, re_plus));
+                    }
+                }
+            }
+        }
+    }
+
     // 3. Karr affine invariants (either precomputed by ChcSolver or computed locally)
     if (cfg_.use_karr_invariants && (prob_.has_ints() || prob_.has_reals()) &&
         !prob_.has_bv() && prob_.rels.size() <= 128 && !is_timed_out(timeout)) {
@@ -1202,7 +1444,36 @@ std::optional<std::pair<Term*, double>> IceQualStore::find_best_qual(
     for (size_t i = 0; i < qlist.size(); ++i) order[i] = i;
     std::shuffle(order.begin(), order.end(), rng);
 
+    const bool prefer_general = prob_.has_strings();
+    auto gen_rank = [&](Term* q) -> int {
+        if (!prefer_general || !q || !q->is_application()) return 0;
+        auto* a = q->as_app();
+        std::string_view fn = a->function()->name();
+        if (fn == smtlib::EQUALS && a->num_params() == 2) {
+            Term* p0 = strip_annotations(a->param(0));
+            Term* p1 = strip_annotations(a->param(1));
+            // Penalize exact string-literal equalities with len >= 2 and exact length equalities
+            // so ICE-DT prefers generalizing regex / prefix / inequality splits over memorization.
+            auto check_str_lit = [](Term* t) -> int {
+                if (!t || !t->is_constant() || !t->as_const()->is_string()) return -1;
+                return static_cast<int>(strings::from_utf8(t->as_const()->raw_string()).size());
+            };
+            const int l0 = check_str_lit(p0);
+            const int l1 = check_str_lit(p1);
+            if (l0 >= 2 || l1 >= 2) return 3;
+            if (l0 == 0 || l1 == 0) return 1;
+            if ((p0 && p0->is_application() && p0->as_app()->function()->name() == smtlib::STR_LEN) ||
+                (p1 && p1->is_application() && p1->as_app()->function()->name() == smtlib::STR_LEN)) {
+                return 2;
+            }
+            return 0;
+        }
+        if (fn == smtlib::STR_IN_RE || fn == smtlib::STR_IN_RE_LEGACY) return 0;
+        return 1;
+    };
+
     std::optional<std::pair<Term*, double>> best;
+    int best_rank = 100;
     for (size_t idx : order) {
         if (is_timed_out(timeout)) break;
         Term* q = qlist[idx];
@@ -1212,12 +1483,18 @@ std::optional<std::pair<Term*, double>> IceQualStore::find_best_qual(
         if (!g.has_value()) continue;
 
         const double gv = *g;
-        if (gv >= 0.9999 || (gv >= pivot && gv > 0.0)) {
+        const int rk = gen_rank(q);
+        if (gv >= 0.9999 && (!prefer_general || rk == 0)) {
+            return std::make_pair(q, gv);
+        }
+        if (!prefer_general && gv >= pivot && gv > 0.0) {
             return std::make_pair(q, gv);
         }
         if (!best.has_value() || gv > best->second + kEps ||
-            (std::abs(gv - best->second) <= kEps && dag_size(q) < dag_size(best->first))) {
+            (std::abs(gv - best->second) <= kEps &&
+             (rk < best_rank || (rk == best_rank && dag_size(q) < dag_size(best->first))))) {
             best = std::make_pair(q, gv);
+            best_rank = rk;
         }
     }
     return best;
@@ -1228,7 +1505,48 @@ std::optional<std::pair<Term*, double>> IceQualStore::find_best_qual(
 // =========================================================================
 
 IceSynth::IceSynth(const ChcProblem& prob, const IceConfig& cfg)
-    : prob_(prob), th_(*prob.th), cfg_(cfg), has_size_fun_(prob_uses_dt_size(prob)) {}
+    : prob_(prob),
+      th_(*prob.th),
+      cfg_(cfg),
+      has_size_fun_(prob_uses_dt_size(prob)),
+      has_strings_(prob.has_strings()) {
+    if (has_strings_) {
+        std::unordered_set<std::string> seen;
+        std::unordered_set<const Term*> vis;
+        auto scan = [&](const Term* root) {
+            if (!root) return;
+            std::vector<const Term*> stk{root};
+            while (!stk.empty() && str_vocab_utf8_.size() < 64u) {
+                const Term* t = stk.back();
+                stk.pop_back();
+                if (!t || !vis.insert(t).second) continue;
+                if (t->is_constant() && t->as_const()->is_string()) {
+                    const auto u = strings::from_utf8(t->as_const()->raw_string());
+                    std::string canon = strings::to_utf8(u);
+                    if (u.size() <= 16 && seen.insert(canon).second) {
+                        str_vocab_utf8_.push_back(std::move(canon));
+                    }
+                } else if (t->is_application()) {
+                    for (Term* p : t->as_app()->parameters()) stk.push_back(p);
+                } else if (t->is_let()) {
+                    for (Term* v : t->as_let()->values()) stk.push_back(v);
+                    stk.push_back(t->as_let()->subterm());
+                } else if (t->is_annotated()) {
+                    stk.push_back(t->as_annot()->subterm());
+                }
+            }
+        };
+        for (const HornClause& c : prob_.clauses) {
+            scan(c.constraint);
+            if (c.head.has_value()) {
+                for (Term* a : c.head->args) scan(a);
+            }
+            for (const RelApp& b : c.body) {
+                for (Term* a : b.args) scan(a);
+            }
+        }
+    }
+}
 
 void IceSynth::project_to_arith(uint32_t rel_id,
                                 const IceSample& sample,
@@ -1254,6 +1572,12 @@ void IceSynth::project_to_arith(uint32_t rel_id,
             Rational r;
             if (extract_ground_rational(val, r)) {
                 out.emplace_back(th_.term(th_.get_to_real_fun(), v), r);
+            }
+        } else if (want_int && vs->is_string_sort()) {
+            strings::UString u;
+            if (extract_ground_string(val, u)) {
+                Term* len_v = mk_str1(th_, smtlib::STR_LEN, v);
+                out.emplace_back(len_v, Rational::value_of(BigInt(static_cast<uint64_t>(u.size()))));
             }
         } else if (want_int && vs->is_real_sort()) {
             Rational r;
@@ -1474,21 +1798,134 @@ bool IceSynth::synth_adt(uint32_t rel_id,
     return false;
 }
 
+bool IceSynth::synth_strings(uint32_t rel_id,
+                             const IceData& data,
+                             const IceCData& cdata,
+                             const std::function<bool(Term*)>& emit) {
+    const RelSym& rel = prob_.rels[rel_id];
+    const auto& params = rel.canonical_params;
+    strings::SymbolicDerive derive;
+
+    for (size_t col = 0; col < params.size(); ++col) {
+        TermVariable* v = params[col];
+        if (!v->sort()->real_sort()->is_string_sort()) continue;
+
+        std::vector<strings::UString> pos_words;
+        std::vector<strings::UString> neg_words;
+        strings::CharSet pos_chars;
+        strings::CharSet neg_chars;
+
+        const size_t pos_cap = std::min<size_t>(cdata.pos.size(), 32u);
+        const size_t neg_cap = std::min<size_t>(cdata.neg.size(), 32u);
+        for (size_t i = 0; i < pos_cap; ++i) {
+            const auto& smp = data.sample(cdata.pos[i]);
+            strings::UString u;
+            if (col < smp.vals.size() && extract_ground_string(smp.vals[col], u)) {
+                for (uint32_t cp : u) pos_chars = pos_chars.unite(strings::CharSet::singleton(cp));
+                pos_words.push_back(std::move(u));
+            }
+        }
+        for (size_t i = 0; i < neg_cap; ++i) {
+            const auto& smp = data.sample(cdata.neg[i]);
+            strings::UString u;
+            if (col < smp.vals.size() && extract_ground_string(smp.vals[col], u)) {
+                for (uint32_t cp : u) neg_chars = neg_chars.unite(strings::CharSet::singleton(cp));
+                neg_words.push_back(std::move(u));
+            }
+        }
+
+        // 1. Problem vocabulary contains/prefix/suffix and repetition atoms
+        for (const std::string& utf8 : str_vocab_utf8_) {
+            if (utf8.empty()) continue;
+            Term* lit = th_.string_lit(utf8);
+            if (emit(mk_str2(th_, smtlib::STR_CONTAINS, v, lit))) return true;
+            if (emit(mk_str2(th_, smtlib::STR_PREFIXOF, lit, v))) return true;
+            if (emit(mk_str2(th_, smtlib::STR_SUFFIXOF, lit, v))) return true;
+            const auto u = strings::from_utf8(utf8);
+            if (u.size() >= 1 && u.size() <= 8) {
+                Term* to_re = mk_str1(th_, smtlib::STR_TO_RE, lit);
+                Term* re_plus = mk_str1(th_, smtlib::RE_PLUS, to_re);
+                Term* re_star = mk_str1(th_, smtlib::RE_STAR, to_re);
+                if (emit(mk_str2(th_, smtlib::STR_IN_RE, v, re_plus))) return true;
+                if (emit(mk_str2(th_, smtlib::STR_IN_RE, v, re_star))) return true;
+            }
+        }
+
+        // 2. Positive CharSet* closure: (str.in_re v (re.* pos_chars))
+        if (!pos_chars.empty() && !pos_chars.is_full()) {
+            const auto re_id = derive.mk_star(derive.mk_char_class(pos_chars));
+            if (Term* re_t = derive.to_term(re_id, th_)) {
+                if (emit(mk_str2(th_, smtlib::STR_IN_RE, v, re_t))) return true;
+            }
+        }
+
+        // 3. Forbidden single chars present in neg but absent from pos
+        strings::CharSet only_neg = neg_chars.diff(pos_chars);
+        if (!only_neg.empty()) {
+            size_t emitted_ch = 0;
+            for (const auto& [lo, hi] : only_neg.intervals()) {
+                for (uint32_t cp = lo; cp <= hi && emitted_ch < 8u; ++cp, ++emitted_ch) {
+                    Term* ch_lit = mk_string_const(th_, strings::UString::from_char(cp));
+                    if (emit(mk_str2(th_, smtlib::STR_CONTAINS, v, ch_lit))) return true;
+                }
+                if (emitted_ch >= 8u) break;
+            }
+            const auto comp_re = derive.mk_star(derive.mk_char_class(only_neg.complement()));
+            if (Term* re_t = derive.to_term(comp_re, th_)) {
+                if (emit(mk_str2(th_, smtlib::STR_IN_RE, v, re_t))) return true;
+            }
+        }
+
+        // 4. LCP / LCS across positive words
+        if (pos_words.size() >= 2) {
+            strings::UString lcp = pos_words[0];
+            size_t lcs_len = pos_words[0].size();
+            for (size_t i = 1; i < pos_words.size(); ++i) {
+                const size_t pl = lcp.common_prefix_len(pos_words[i]);
+                lcp = lcp.prefix(pl);
+                const size_t sl = pos_words[0].common_suffix_len(pos_words[i]);
+                if (sl < lcs_len) lcs_len = sl;
+            }
+            if (!lcp.empty() && lcp.size() <= 16) {
+                if (emit(mk_str2(th_, smtlib::STR_PREFIXOF, mk_string_const(th_, lcp), v))) return true;
+            }
+            if (lcs_len > 0 && lcs_len <= 16) {
+                const auto lcs = pos_words[0].suffix(lcs_len);
+                if (emit(mk_str2(th_, smtlib::STR_SUFFIXOF, mk_string_const(th_, lcs), v))) return true;
+            }
+        }
+
+        // 5. Exact equality against small observed sample words
+        for (size_t i = 0; i < std::min<size_t>(pos_words.size(), 8u); ++i) {
+            if (pos_words[i].size() <= 16) {
+                if (emit(th_.mk_eq(v, mk_string_const(th_, pos_words[i])))) return true;
+            }
+        }
+        for (size_t i = 0; i < std::min<size_t>(neg_words.size(), 8u); ++i) {
+            if (neg_words[i].size() <= 16) {
+                if (emit(th_.mk_eq(v, mk_string_const(th_, neg_words[i])))) return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool IceSynth::synth_sample_level(uint32_t rel_id,
                                   const IceSample& sample,
                                   uint32_t level,
                                   const std::function<bool(Term*)>& emit) {
     const RelSym& rel = prob_.rels[rel_id];
-    bool has_int = false, has_real = false, has_adt = false;
+    bool has_int = false, has_real = false, has_adt = false, has_string = false;
     for (Sort* s : rel.arg_sorts) {
         Sort* rs = s->real_sort();
         if (rs->is_int_sort()) has_int = true;
         else if (rs->is_real_sort()) has_real = true;
         else if (rs->is_datatype_sort()) has_adt = true;
+        else if (rs->is_string_sort()) has_string = true;
     }
 
     if (level == 0) {
-        if (has_int || has_adt) {
+        if (has_int || has_adt || has_string) {
             std::vector<std::pair<Term*, Rational>> int_items;
             project_to_arith(rel_id, sample, th_.int_sort(), int_items);
             if (!int_items.empty()) {
@@ -1511,7 +1948,7 @@ bool IceSynth::synth_sample_level(uint32_t rel_id,
     }
 
     if (level == 1) {
-        if (has_int || has_adt) {
+        if (has_int || has_adt || has_string) {
             std::vector<std::pair<Term*, Rational>> int_items;
             project_to_arith(rel_id, sample, th_.int_sort(), int_items);
             if (!int_items.empty()) {
@@ -1529,7 +1966,7 @@ bool IceSynth::synth_sample_level(uint32_t rel_id,
     }
 
     if (level == 2) {
-        if (has_int || has_adt) {
+        if (has_int || has_adt || has_string) {
             std::vector<std::pair<Term*, Rational>> int_items;
             project_to_arith(rel_id, sample, th_.int_sort(), int_items);
             if (int_items.size() >= 3) {
@@ -1608,6 +2045,15 @@ std::optional<std::pair<Term*, double>> IceSynth::synthesize(
     // Cap per-level sample fan-out so synthesis remains brisk even with many samples
     const size_t sample_cap = std::min<size_t>(pool.size(), 48u);
 
+    if (has_strings_ && !is_timed_out(timeout) && eval_budget > 0) {
+        if (synth_strings(rel_id, data, cdata, handle_candidate)) {
+            return best;
+        }
+        if (best.has_value() && best->second >= 0.9999) {
+            return best;
+        }
+    }
+
     for (uint32_t level = 0; level <= 2 && !is_timed_out(timeout) && eval_budget > 0; ++level) {
         bool stop = false;
         for (size_t si = 0; si < sample_cap && !stop; ++si) {
@@ -1654,6 +2100,8 @@ std::optional<std::pair<Term*, double>> IceSynth::synthesize(
                     eval_fallback(th_.mk_eq(v, s0.vals[c]));
                     eval_fallback(mk_arith_cmp(th_, smtlib::LEQ, rs, v, s0.vals[c]));
                     eval_fallback(mk_arith_cmp(th_, smtlib::GEQ, rs, v, s0.vals[c]));
+                } else if (rs->is_string_sort()) {
+                    eval_fallback(th_.mk_eq(v, s0.vals[c]));
                 } else if (rs->is_datatype_sort()) {
                     eval_fallback(th_.mk_eq(v, s0.vals[c]));
                 }

@@ -380,6 +380,12 @@ ChcParams ChcParams::from_option_map(const OptionMap& opts) {
     p.enable_tpa = opts.chc_tpa();
     p.enable_kind = opts.chc_kind();
     p.enable_ice = opts.chc_ice();
+    p.enable_ice_sfa = opts.chc_ice_sfa();
+    p.enable_ice_sfa_joint = opts.chc_ice_sfa_joint();
+    p.enable_str_exact_teacher = opts.chc_str_exact_teacher();
+    p.ice_sfa_max_states_per_rel = static_cast<uint32_t>(opts.chc_ice_sfa_max_states_per_rel());
+    p.ice_sfa_max_total_states = static_cast<uint32_t>(opts.chc_ice_sfa_max_total_states());
+    p.ice_sfa_max_minterms = static_cast<uint32_t>(opts.chc_ice_sfa_max_minterms());
     p.enable_symabs = opts.chc_symabs();
     p.symabs_domain = opts.chc_symabs_domain();
     p.symabs_lbe = opts.chc_symabs_lbe();
@@ -804,6 +810,12 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
             ic.use_karr_invariants = !(params_.share_hints && karr_computed);
             ic.precomputed_karr = (params_.share_hints && karr_computed) ? &karr_invs : nullptr;
             ic.verify_solution = params_.verify_solution;
+            ic.enable_sfa_learning = params_.enable_ice_sfa;
+            ic.enable_sfa_joint = params_.enable_ice_sfa_joint;
+            ic.enable_str_exact_teacher = params_.enable_str_exact_teacher;
+            ic.sfa_max_states_per_rel = params_.ice_sfa_max_states_per_rel;
+            ic.sfa_max_total_states = params_.ice_sfa_max_total_states;
+            ic.sfa_max_minterms = params_.ice_sfa_max_minterms;
             ic.sat_solver = params_.sat_solver;
             ic.initial_quals =
                 (params_.share_hints && can_share_hints(ChcEngineId::Cegar, ChcEngineId::Ice, profile))
@@ -1128,6 +1140,7 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
     }
 
     enum class ProfileBranch : uint8_t {
+        Strings,
         LinearModuloHelpers,
         PureLraLin,
         SpacerFirst,
@@ -1137,7 +1150,20 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
 
     // Round 1: Feature-routed fast probes driven primarily by deterministic (step, rlimit) budgets,
     // with proportional wall-clock safety caps active ONLY when a global timeout is set.
-    if (profile.linear_modulo_helpers && !profile.pure_bool && !opts.prefer_cegar) {
+    if (profile.has_strings && !profile.has_bv && !profile.has_arrays && !profile.has_datatypes) {
+        branch = ProfileBranch::Strings;
+        if (run_symex(12u, 256u, wall_cap_ms(12), 60000ULL, false, 1u)) return out;
+        if (terminated()) { out.status = LBool::UNKNOWN; set_term_reason(); return out; }
+        if (params_.enable_ice) {
+            const uint32_t ice_iters = params_.max_iterations > 0 ? params_.max_iterations : 120u;
+            const uint32_t ice_samples = can_escalate ? 2048u : 0u;
+            const uint64_t ice_rlim = can_escalate ? 350000ULL : 0ULL;
+            if (run_ice(ice_iters, ice_samples, wall_cap_ms(can_escalate ? 75 : 100), ice_rlim, 1u)) {
+                return out;
+            }
+            if (terminated()) { out.status = LBool::UNKNOWN; set_term_reason(); return out; }
+        }
+    } else if (profile.linear_modulo_helpers && !profile.pure_bool && !opts.prefer_cegar) {
         branch = ProfileBranch::LinearModuloHelpers;
         if (params_.enable_kind) {
             if (run_kind(32u, wall_cap_ms(30), 150000ULL, 1u)) return out;
@@ -1350,7 +1376,10 @@ ChcSolveResult ChcSolver::solve_core_non_bv(
             if (round_rem >= 0 && round_rem <= 25) break;
 
             std::vector<EscEngine> plan;
-            if (branch == ProfileBranch::LinearModuloHelpers) {
+            if (branch == ProfileBranch::Strings) {
+                if (params_.enable_ice && !ice_inapplicable) plan.push_back(EscEngine::Ice);
+                plan.push_back(EscEngine::Symex);
+            } else if (branch == ProfileBranch::LinearModuloHelpers) {
                 if (params_.enable_symabs && !symabs_inapplicable && r <= 3u) plan.push_back(EscEngine::SymAbs);
                 if (params_.enable_kind && !kind_inapplicable) plan.push_back(EscEngine::Kind);
                 if (params_.enable_tpa && !tpa_inapplicable) plan.push_back(EscEngine::Tpa);

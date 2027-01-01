@@ -277,6 +277,12 @@ public:
     bool chc_tpa() const noexcept { return chc_tpa_; }
     bool chc_kind() const noexcept { return chc_kind_; }
     bool chc_ice() const noexcept { return chc_ice_; }
+    bool chc_ice_sfa() const noexcept { return chc_ice_sfa_; }
+    bool chc_ice_sfa_joint() const noexcept { return chc_ice_sfa_joint_; }
+    bool chc_str_exact_teacher() const noexcept { return chc_str_exact_teacher_; }
+    int64_t chc_ice_sfa_max_states_per_rel() const noexcept { return chc_ice_sfa_max_states_per_rel_; }
+    int64_t chc_ice_sfa_max_total_states() const noexcept { return chc_ice_sfa_max_total_states_; }
+    int64_t chc_ice_sfa_max_minterms() const noexcept { return chc_ice_sfa_max_minterms_; }
     bool chc_symabs() const noexcept { return chc_symabs_; }
     const std::string& chc_symabs_domain() const noexcept { return chc_symabs_domain_; }
     bool chc_symabs_lbe() const noexcept { return chc_symabs_lbe_; }
@@ -440,6 +446,12 @@ private:
     bool chc_tpa_ = true;
     bool chc_kind_ = true;
     bool chc_ice_ = true;
+    bool chc_ice_sfa_ = true;
+    bool chc_ice_sfa_joint_ = true;
+    bool chc_str_exact_teacher_ = true;
+    int64_t chc_ice_sfa_max_states_per_rel_ = 6;
+    int64_t chc_ice_sfa_max_total_states_ = 12;
+    int64_t chc_ice_sfa_max_minterms_ = 16;
     bool chc_symabs_ = false;
     std::string chc_symabs_domain_ = "auto";
     bool chc_symabs_lbe_ = true;

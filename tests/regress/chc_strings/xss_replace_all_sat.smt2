@@ -1,0 +1,8 @@
+(set-info :status sat)
+(set-logic HORN)
+(declare-fun Safe (String) Bool)
+(assert (forall ((x String))
+    (=> true (Safe (str.replace_all x "<" "&lt;")))))
+(assert (forall ((s String))
+    (=> (and (Safe s) (str.contains s "<")) false)))
+(check-sat)

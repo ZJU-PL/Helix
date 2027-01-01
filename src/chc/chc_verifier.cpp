@@ -1,5 +1,8 @@
 #include "chc/chc_verifier.hpp"
 
+#include "chc/engines/ice/chc_ice_pcp.hpp"
+#include "chc/engines/ice/chc_ice_str_teacher.hpp"
+#include "chc/engines/ice/chc_ice_weq_diseq.hpp"
 #include "convert/smt_affine_term.hpp"
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
@@ -628,12 +631,54 @@ bool ChcVerifier::verify_solution(const ChcProblem& prob,
             }
         }
     }
-    const bool pure_bv = prob.has_bv() && !prob.has_ints() && !prob.has_reals() && !prob.has_datatypes();
+    const bool has_strings = prob.has_strings();
+    const bool pure_bv = !has_strings && prob.has_bv() && !prob.has_ints() &&
+                         !prob.has_reals() && !prob.has_datatypes();
+    const WorkerMode wmode = has_strings ? WorkerMode::Strings
+                                         : (pure_bv ? WorkerMode::NativeBv : WorkerMode::Standard);
+
+    std::unique_ptr<ChcStrExactTeacher> exact_str_teacher;
+    std::vector<strings::ReId> exact_rel_res;
+    if (has_strings) {
+        exact_str_teacher = std::make_unique<ChcStrExactTeacher>(prob, 4096u);
+        if (exact_str_teacher->has_any_exact()) {
+            exact_rel_res.assign(prob.rels.size(), strings::kInvalidRe);
+            for (const RelSym& r : prob.rels) {
+                if (const RelInvariant* inv = sol.find(r.id)) {
+                    exact_rel_res[r.id] = exact_str_teacher->compile_rel_invariant(r.id, inv->body);
+                } else {
+                    exact_rel_res[r.id] = strings::kReNone;
+                }
+            }
+        } else {
+            exact_str_teacher.reset();
+        }
+    }
 
     for (const HornClause& c : prob.clauses) {
         if (timeout && timeout->is_termination_requested()) {
             out_error = "Verification timed out / cancelled";
             return false;
+        }
+
+        if (has_strings) {
+            if (ChcPcpSolver::try_verify_pcp_clause(th, prob, sol, c.id) ||
+                ChcPcpSolver::try_verify_lyndon_clause(th, prob, sol, c.id)) {
+                continue;
+            }
+        }
+
+        if (exact_str_teacher && exact_str_teacher->is_exact(c.id)) {
+            auto er = exact_str_teacher->check_clause(c.id, exact_rel_res, 4096u);
+            if (er.status == ChcStrExactTeacher::CheckResult::Status::Included) {
+                continue;
+            }
+            if (er.status == ChcStrExactTeacher::CheckResult::Status::Counterexample) {
+                out_error = "Invariant verification failed on clause #" + std::to_string(c.id) +
+                            " (exact automata counterexample)";
+                return false;
+            }
+            // Unknown or Fallback falls through to strict StringTheory check below.
         }
 
         std::vector<Term*> body_conjs;
@@ -676,21 +721,25 @@ bool ChcVerifier::verify_solution(const ChcProblem& prob,
 
         Term* neg_clause = simplify_chc_term(th, mk_conj(th, conj));
         if (neg_clause == th.false_term()) continue;
+        if (has_strings && WeqDiseqProver::try_refute_clause_conjuncts(th, neg_clause)) continue;
 
         std::vector<Term*> size_axioms;
         Term* one_f[1] = {neg_clause};
         collect_dt_size_axioms(th, one_f, size_axioms);
 
-        ChcWorkerSolver worker(th, pure_bv ? WorkerMode::NativeBv : WorkerMode::Standard,
-                               0, timeout, sat_solver);
+        ChcWorkerSolver worker(th, wmode, 0, timeout, sat_solver);
         worker.assert_formula(neg_clause);
         for (Term* ax : size_axioms) {
             worker.assert_formula(ax);
         }
         LBool r = worker.check_sat();
         if (r != LBool::UNSAT) {
-            out_error = "Invariant verification failed on clause #" + std::to_string(c.id) +
-                        " (expected unsat, got " + std::string(lbool_to_string(r)) + ")";
+            if (has_strings && r == LBool::UNKNOWN) {
+                out_error = "clause-unknown-strings: #" + std::to_string(c.id);
+            } else {
+                out_error = "Invariant verification failed on clause #" + std::to_string(c.id) +
+                            " (expected unsat, got " + std::string(lbool_to_string(r)) + ")";
+            }
             return false;
         }
     }
@@ -761,7 +810,11 @@ bool ChcVerifier::verify_counterexample(const ChcProblem& prob,
     // (e.g., an engine structurally shared a clause node with distinct argument tuples),
     // fall back to bounded tree unfolding.
     Theory& th = *prob.th;
-    const bool pure_bv = prob.has_bv() && !prob.has_ints() && !prob.has_reals() && !prob.has_datatypes();
+    const bool has_strings = prob.has_strings();
+    const bool pure_bv = !has_strings && prob.has_bv() && !prob.has_ints() &&
+                         !prob.has_reals() && !prob.has_datatypes();
+    const WorkerMode wmode = has_strings ? WorkerMode::Strings
+                                         : (pure_bv ? WorkerMode::NativeBv : WorkerMode::Standard);
 
     auto run_semantic_check = [&](bool memoize_dag, bool& out_had_shared) -> bool {
         out_had_shared = false;
@@ -832,8 +885,7 @@ bool ChcVerifier::verify_counterexample(const ChcProblem& prob,
         std::vector<Term*> size_axioms;
         collect_dt_size_axioms(th, constraints, size_axioms);
 
-        ChcWorkerSolver worker(th, pure_bv ? WorkerMode::NativeBv : WorkerMode::Standard,
-                               0, timeout, sat_solver);
+        ChcWorkerSolver worker(th, wmode, 0, timeout, sat_solver);
         for (Term* f : constraints) worker.assert_formula(f);
         for (Term* ax : size_axioms) worker.assert_formula(ax);
 
@@ -844,8 +896,7 @@ bool ChcVerifier::verify_counterexample(const ChcProblem& prob,
             Term* full_conj = mk_conj(th, constraints);
             if (Term* under = try_underapprox_array_foralls_for_sat(th, full_conj)) {
                 under_worker = std::make_unique<ChcWorkerSolver>(
-                    th, pure_bv ? WorkerMode::NativeBv : WorkerMode::Standard,
-                    0, timeout, sat_solver);
+                    th, wmode, 0, timeout, sat_solver);
                 under_worker->assert_formula(under);
                 for (Term* ax : size_axioms) under_worker->assert_formula(ax);
                 if (under_worker->check_sat() == LBool::SAT) {

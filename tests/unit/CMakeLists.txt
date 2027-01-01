@@ -19,6 +19,7 @@ add_executable(helix_unit_tests
     test_chc_engines.cpp
     test_chc_tpa_spacer.cpp
     test_chc_ice.cpp
+    test_chc_strings.cpp
     test_chc_symabs.cpp
     test_chc_sessions_proofs.cpp
     test_sygus_wave1_infra.cpp
@@ -60,6 +61,7 @@ foreach(suite IN ITEMS
     opt
     mcsat
     chc
+    chc_strings
     sygus_wave1_infra
     sygus_grammar_enum
     find_synth

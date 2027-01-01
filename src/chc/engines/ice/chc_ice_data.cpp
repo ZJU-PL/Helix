@@ -2,6 +2,7 @@
 
 #include "logic/smtlib_constants.hpp"
 #include "logic/term_utils.hpp"
+#include "theory/strings/unicode_string.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -150,6 +151,11 @@ Term* canonicalize_ground_val(Theory& th, Term* raw, Sort* expected_sort) {
         Rational r;
         if (!extract_ground_rational(raw, r)) return nullptr;
         return mk_numeric_const(th, r, rs);
+    }
+    if (rs->is_string_sort()) {
+        if (!raw->is_constant() || !raw->as_const()->is_string()) return nullptr;
+        const auto u = strings::from_utf8(raw->as_const()->raw_string());
+        return th.string_lit(strings::to_utf8(u));
     }
     if (rs->is_datatype_sort()) {
         if (!raw->is_application()) return nullptr;

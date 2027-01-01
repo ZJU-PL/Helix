@@ -1,0 +1,8 @@
+(set-info :status unsat)
+(set-logic HORN)
+(declare-fun San (String) Bool)
+(assert (forall ((x String))
+    (=> true (San (str.replace x "<script>" "")))))
+(assert (forall ((s String))
+    (=> (and (San s) (str.contains s "<script>")) false)))
+(check-sat)

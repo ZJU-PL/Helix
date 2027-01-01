@@ -26,6 +26,16 @@ struct IceConfig {
     bool use_karr_invariants = true;    // Seed Karr affine invariants as initial qualifiers
     bool use_interval_mining = true;    // Seed interval bounds as initial qualifiers
     bool verify_solution = true;        // Independently verify SAT/UNSAT via ChcVerifier
+    // CHC(Strings) V2 controls (3-way ablation switches)
+    bool enable_sfa_learning = true;        // Symbolic DFA learning inside ICE-DT(Strings)
+    bool enable_sfa_joint = true;           // Joint multi-predicate minimal-K SFA synthesis
+    bool enable_str_exact_teacher = true;   // Exact SFT/concat/rewrite automata teacher
+    uint32_t sfa_max_states_per_rel = 6;
+    uint32_t sfa_max_total_states = 12;
+    uint32_t sfa_max_minterms = 16;
+    uint32_t sfa_max_re_nodes = 96;
+    uint32_t sfa_conflict_limit = 80000;
+    uint32_t str_exact_max_product_states = 4096;
     double simple_gain_ratio = 0.20;    // Fraction of rounds using simple pos/neg Shannon gain
     double sort_preds_ratio = 0.40;     // Fraction of rounds sorting predicates by data metrics
     double gain_pivot = 0.10;           // Minimum gain to accept a mined qualifier without synthesis
