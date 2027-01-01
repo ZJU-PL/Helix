@@ -87,8 +87,10 @@ Helix's Python API exports Z3-compatible constructors and helpers across theorie
 * **Arrays & Datatypes**: ``Array``, ``Select``, ``Store``, ``K`` (constant array), ``Datatype``, ``EnumSort``, ``TupleSort``
 * **Floating-Point**: ``FPSort``, ``Float16``, ``Float32``, ``Float64``, ``FP``, ``FPVal``, ``RNE``, ``RNA``, ``RTP``, ``RTN``, ``RTZ``, ``fpAdd``, ``fpSub``, ``fpMul``, ``fpDiv``, ``fpFMA``, ``fpSqrt``
 * **Finite Fields**: ``FiniteFieldSort``, ``FiniteFieldVal``, ``FiniteField``, ``FiniteFields``, ``FiniteFieldVector``, ``FFNeg``, ``FFAdd``, ``FFSub``, ``FFMul``, ``FFBitsum``, ``is_ff_sort``, ``is_ff``, ``is_ff_value``
+* **Special Relations**: ``PartialOrder``, ``LinearOrder``, ``PiecewiseLinearOrder``, ``TreeOrder``, ``TransitiveClosure`` (see :doc:`Special Relations </theories/special-relations>`)
 * **SyGuS & Abduction**: ``SyGuS``, ``SyGuSGrammar`` (``add_nt``, ``add_rule``, ``add_rules``, ``add_op_rule``, ``add_any_constant``, ``add_any_variable``), ``synth_solution``, ``synth_no_solution``, ``synth_unknown``, ``Solver.abduct``, ``Solver.abduct_next``
-* **Model Cores & Blocking**: ``Solver.block_model``, ``Solver.block_model_values``, ``Solver.model_core_string``, ``Solver.timeout_core``
+* **Model Projection, Cores & Blocking**: ``ModelRef.project``, ``ModelRef.project_skolem``, ``ModelRef.project_with_witness``, ``ModelRef.extrapolate`` / ``model_extrapolate``, ``Solver.block_model``, ``Solver.block_model_values``, ``Solver.model_core_string``, ``Solver.timeout_core``
+* **Search Guidance, Cubes, Consequences & Propagators**: ``Solver.consequences``, ``Solver.cube``, ``Solver.set_initial_value``, ``Solver.prefer``, ``Solver.reset_preferences``, ``UserPropagateBase`` (``add_fixed``, ``add_final``, ``add_eq``, ``add_diseq``, ``add_created``, ``add_decide``, ``add_on_binding``)
 * **Quantifiers & Solvers**: ``ForAll``, ``Exists``, ``Solver``, ``SolverFor(logic)``, ``Optimize``, ``Fixedpoint``, ``Tactic``, ``Goal``, ``Probe``
 * **Contexts & Params**: ``Context``, ``main_ctx()``, ``set_param``, ``get_param``, ``reset_params``
 

@@ -152,6 +152,27 @@ Finite Fields (``QF_FF``)
    (assert (= (ff.add (ff.mul x x) (as ff1 (_ FiniteField 7))) (as ff0 (_ FiniteField 7))))
    (check-sat)
 
+Special Relations (Orders & Transitive Closure)
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. code-block:: lisp
+
+   (set-logic ALL)
+   (set-option :produce-models true)
+   (declare-sort Node 0)
+   (declare-fun edge (Node Node) Bool)
+   (declare-const a Node)
+   (declare-const b Node)
+   (declare-const c Node)
+   (assert ((_ tree-order 0) a b))
+   (assert ((_ tree-order 0) a c))
+   (assert (not ((_ tree-order 0) b c)))
+   (assert (not ((_ tree-order 0) c b)))
+   (assert ((_ transitive-closure edge) a c))
+   (assert (not (edge a c)))
+   (check-sat)
+   (get-value (((_ tree-order 0) a b) ((_ transitive-closure edge) a c)))
+
 SyGuS Synthesis
 ^^^^^^^^^^^^^^^
 

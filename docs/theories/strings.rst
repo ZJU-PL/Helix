@@ -9,7 +9,7 @@ Architecture
 The ``StringTheory`` pipeline combines cvc5's stratified strategy with specialized refutation and word-equation sub-solvers:
 
 * ``base_solver`` & ``core_solver``: Normal forms, word-equation splitting, unary projection, KMP/ground-folding, length reasoning, and model consistency.
-* ``extf_solver`` & ``string_reductions``: Reductions for extended string functions (``str.replace_all``, ``str.indexof``, ``str.to_int``, ``str.from_int``, etc.; gated by ``:strings-exp``) with substr/regex avoidance and general loop reduction.
+* ``extf_solver`` & ``string_reductions``: Reductions for extended string functions (``str.replace_all``, ``str.indexof``, ``str.to_int``, ``str.from_int``, etc.; gated by ``:strings-exp``) with substr/regex avoidance, general loop reduction, and a lightweight KMP/character-class SFT pre-image solver for ``str.replace`` operations.
 * ``regexp_solver`` & ``symbolic_derive``: Regular-expression membership solving via symbolic derivatives.
 * ``regex_length_abs``: Regular-expression length abstraction (``:strings-len-abs``).
 * ``parikh_refuter``: Parikh-image / character-count refutation (``:strings-parikh``).

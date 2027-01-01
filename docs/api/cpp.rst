@@ -55,7 +55,7 @@ Core Classes
    * - ``helix::sort``
      - Sorts (``bool_sort``, ``int_sort``, ``real_sort``, ``bv_sort``, ``ff_sort``, ``array_sort``, ``uninterpreted_sort``, datatypes/tuples/enums)
    * - ``helix::func_decl``
-     - Function, constant, and constructor declarations
+     - Function, constant, constructor, and special-relation declarations (``partial_order``, ``linear_order``, ``piecewise_linear_order``, ``tree_order``, ``transitive_closure``)
    * - ``helix::expr``
      - Terms and formulas with overloaded arithmetic, bitwise, Boolean, and comparison operators
    * - ``helix::ast_vector_tpl<T>`` / ``helix::expr_vector``
@@ -63,17 +63,17 @@ Core Classes
    * - ``helix::ast_map``
      - Context-local map from AST to AST
    * - ``helix::model``
-     - Satisfying assignment with ``eval(...)``, ``get_const_interp(...)``, ``get_func_interp(...)``, ``size()``, and ``translate(...)``
+     - Satisfying assignment with ``eval(...)``, ``extrapolate(...)`` (``model_extrapolate``), ``get_const_interp(...)``, ``get_func_interp(...)``, ``size()``, and ``translate(...)``
    * - ``helix::func_interp`` / ``helix::func_entry``
      - Finite function interpretation tables in models
    * - ``helix::stats``
      - Solver statistics snapshot
    * - ``helix::solver``
-     - Incremental SMT solver with ``add``, ``push``, ``pop``, ``reset``, ``check``, ``get_model``, ``model_core_string``, ``block_model``, ``block_model_values``, ``timeout_core``, ``unsat_core``, ``proof``, ``proof_string``, ``interpolants``, ``get_abduct``, ``get_abduct_next``, ``from_string``, ``interrupt``
+     - Incremental SMT solver with ``add``, ``push``, ``pop``, ``reset``, ``check``, ``consequences``, ``cube`` / ``cubes``, ``set_initial_value``, ``prefer``, ``reset_preferences``, ``get_model``, ``model_core_string``, ``block_model``, ``block_model_values``, ``timeout_core``, ``unsat_core``, ``proof``, ``proof_string``, ``interpolants``, ``get_abduct``, ``get_abduct_next``, ``from_string``, ``interrupt``
    * - ``helix::sygus`` / ``helix::sygus_grammar``
      - SyGuS-IF 2.1 synthesis solver (``synth_fun``, ``synth_inv``, ``define_fun``, ``add_constraint``, ``add_assume``, ``add_inv_constraint``, ``check_synth``, ``check_synth_next``, ``num_solutions``, ``solution``, ``solution_string``) and CFG grammars
    * - ``helix::user_propagator_base``
-     - Custom theory propagator base class (``push``, ``pop``, ``fixed``, ``final``, ``eq``, ``diseq``, ``created``, ``decide``, ``propagate``, ``conflict``, ``next_split``)
+     - Custom theory propagator base class (``push``, ``pop``, ``fixed``, ``final``, ``eq``, ``diseq``, ``created``, ``decide``, ``on_binding``, ``propagate``, ``conflict``, ``next_split``)
    * - ``helix::optimize``
      - Optimization Modulo Theories (``add``, ``add_soft``, ``maximize``, ``minimize``, ``check``, ``lower``, ``upper``, ``get_model``, ``from_string``)
    * - ``helix::fixedpoint``
@@ -128,7 +128,7 @@ Proof Retrieval
 Custom User Propagator
 ^^^^^^^^^^^^^^^^^^^^^^
 
-Subclass ``helix::user_propagator_base`` to attach callbacks directly to the CDCL(T) search loop (``push``, ``pop``, ``fixed``, ``final``, ``eq``, ``diseq``, ``created``, ``decide``). Callbacks can watch expressions, record custom equalities/conflicts, and steer branching via ``next_split``.
+Subclass ``helix::user_propagator_base`` to attach callbacks directly to the CDCL(T) search loop (``push``, ``pop``, ``fixed``, ``final``, ``eq``, ``diseq``, ``created``, ``decide``, ``on_binding``). Callbacks can watch expressions, filter quantifier instantiations, record custom equalities/conflicts, and steer branching via ``next_split``.
 
 Multiple Solvers per Context
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^

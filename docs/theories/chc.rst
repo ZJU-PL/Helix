@@ -45,7 +45,7 @@ Engines & Techniques (``src/chc/``)
    * - ``engines/quic3/``
      - QuIC3 quantified array IC3 (``:chc.quic3``, ``:chc.array-split``)
    * - ``engines/ice/``
-     - HoIce-style ICE-DT learning engine for linear/non-linear CHCs over Int, Real, Bool, and ADTs (``:chc.ice``)
+     - HoIce-style ICE-DT learning engine for linear/non-linear CHCs over Int, Real, Bool, ADTs, and Strings (including JointSFA-ICE, exact automata teacher, word-equation disequality, PCP suffix-closure, Lyndon, and KMP substring-count provers; ``:chc.ice``)
    * - ``engines/symabs/``
      - Symbolic abstraction engine using cutpoint LBE, Bourdoncle WTO widening/narrowing, SymBA/OMT abstraction over Interval/Zone/Octagon/Poly domains, demand-driven guard partitioning, and bidirectional concrete witness ``unsat`` probing (``:chc.symabs``, default ``false`` in portfolio; ``:chc.symabs-domain``, ``:chc.symabs-lbe``, ``:chc.symabs-widening-delay``, ``:chc.symabs-narrowing-iters``, ``:chc.symabs-max-oct-cluster``, ``:chc.symabs-partition-bits``)
    * - ``engines/symex/``

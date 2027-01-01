@@ -21,7 +21,7 @@ Implemented in ``src/theory/linar/`` inside the core CDCL(T) engine:
 Implemented in ``src/theory/difflogic/diff_logic_theory.{hpp,cpp}``:
 
 * Enabled automatically for difference-logic formulas when ``:diff-logic-fast`` is ``true`` (default).
-* Uses specialized difference-constraint graph checking before falling back to general simplex when needed.
+* Uses an incremental Floyd-Warshall CDCL(T) difference-constraint engine with native white-box ``get-consequences`` backbone extraction and search-hint support before falling back to general simplex when needed.
 
 3. Nonlinear Arithmetic (``NIA``, ``NRA``, ``NIRA``)
 ----------------------------------------------------

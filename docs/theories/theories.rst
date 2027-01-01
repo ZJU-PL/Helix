@@ -44,6 +44,9 @@ Engine Dispatch Overview
    * - ``UF``, ``AX``, ``DT``, ``FF``
      - Congruence closure, weak equivalence paths, datatypes, MCSAT ``FfPlugin`` (``QF_FF``)
      - :doc:`UF, Arrays, Datatypes & Finite Fields </theories/arrays-uf-datatypes>`
+   * - Special Relations (``PO``, ``LO``, ``PLO``, ``TO``, ``TC``)
+     - Native CDCL(T) ``SpecialRelationsTheory`` (``src/theory/specrels/``)
+     - :doc:`Special Relations </theories/special-relations>`
    * - Quantifiers, ``EF``, ``QSAT``, FO ATP
      - DAWG E-matching, ``CegqiEngine``, ``SygusInstEngine``, MBQI/CEGAR, ``EfSolver``, ``QsatSolver``, ``BvQuant``, ``FoSolver``, ``InductSolver``, ``FmbSolver``
      - :doc:`Quantifiers, EF, QSAT & FO Engines </theories/quantifiers>`
@@ -71,6 +74,7 @@ Engine Dispatch Overview
    floatingpoint
    strings
    arrays-uf-datatypes
+   special-relations
    quantifiers
    sygus
    tptp

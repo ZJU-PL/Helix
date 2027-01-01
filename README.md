@@ -2,7 +2,7 @@
 
 **Helix** is a C++20 SMT solver with built-in support for:
 
-- **CDCL(T)** across `UF`, linear/difference/nonlinear arithmetic, arrays, datatypes, strings/regex, quantifiers (E-matching, CEGQI, MBQI, `sygus-inst`, EF), and user propagators.
+- **CDCL(T)** across `UF`, linear/difference/nonlinear arithmetic, arrays, datatypes, strings/regex, Z3-compatible special relations (`partial-order`, `linear-order`, `piecewise-linear-order`, `tree-order`, `transitive-closure`), quantifiers (E-matching, CEGQI, MBQI, `sygus-inst`, EF), and user propagators (`on_binding`, `next_split`, etc.).
 - **Bit-Vectors & Floating-Point**: AIG bit-blasting, `FastBv`, SymFPU (optional MPFR), BV quantifiers, and pluggable SAT backends (**CaDiCaL**, optional Kissat/CryptoMiniSat).
 - **MCSAT**: LibPoly-backed solver for `QF_NRA`/`QF_NIA`/`QF_NIRA` and finite fields (`QF_FF`).
 - **Synthesis, Horn & Optimization**: SyGuS-IF 2.1 (`-sygus`, abduction, `find-synth`), CHC/Horn (`-horn`, `Fixedpoint`), and MaxSMT/OMT (`-wcnf`/`-opb`/`-lp`).

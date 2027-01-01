@@ -41,7 +41,7 @@ print(si.interpolants([p1, p2]))
 
 ## Capabilities
 
-- **CDCL(T)**: `UF`, linear/difference/nonlinear arithmetic, arrays, algebraic datatypes, strings/regex (SMT-LIB 2.6), quantifiers, and user propagators.
+- **CDCL(T)**: `UF`, linear/difference/nonlinear arithmetic, arrays, algebraic datatypes, strings/regex (SMT-LIB 2.6), special relations (`PartialOrder`, `LinearOrder`, `PiecewiseLinearOrder`, `TreeOrder`, `TransitiveClosure`), quantifiers, `model_extrapolate`, and user propagators (`add_on_binding`, etc.).
 - **Bit-Vectors & Floating-Point**: AIG bit-blasting, SymFPU (with MPFR), and CaDiCaL SAT backend.
 - **MCSAT**: LibPoly-backed `QF_NRA` / `QF_NIA` / `QF_NIRA` and finite fields (`QF_FF`).
 - **CHC / Horn, MaxSMT / OMT, SyGuS-IF 2.1**: Spacer/PDR, CEGAR, ICE-DT, `symabs`, weighted MaxSMT, `lex`/`box`/`pareto` optimization, and synthesis.

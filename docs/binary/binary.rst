@@ -156,9 +156,9 @@ Helix supports standard SMT-LIB 2.6 commands plus CHC, optimization, SyGuS, abdu
 
 * **Script / Options / Info**: ``set-logic``, ``set-option``, ``get-option``, ``set-info``, ``get-info``, ``echo``, ``exit``, ``include``, ``timed``, ``set-feature``
 * **Declarations & Definitions**: ``declare-sort``, ``define-sort``, ``declare-datatype``, ``declare-datatypes``, ``declare-const``, ``define-const``, ``declare-fun``, ``define-fun``, ``define-fun-rec``, ``define-funs-rec``
-* **Assertions & Scopes**: ``assert``, ``push``, ``pop``, ``reset``, ``reset-assertions``, ``get-assertions``
+* **Assertions & Scopes**: ``assert``, ``push``, ``pop``, ``reset``, ``reset-assertions``, ``get-assertions``, ``set-initial-value``, ``prefer``, ``reset-preferences``
 * **Checking**: ``check-sat``, ``check-sat-assuming``, ``check-allsat``
-* **Queries & Artifacts**: ``get-model``, ``get-model-core``, ``get-value``, ``get-assignment``, ``get-proof``, ``get-interpolants``, ``get-unsat-core``, ``get-unsat-assumptions``, ``get-timeout-core``, ``get-timeout-core-assuming``, ``block-model``, ``block-model-values``, ``simplify``, ``find-implied-equality``
+* **Queries & Artifacts**: ``get-model``, ``get-model-core``, ``get-value``, ``get-assignment``, ``get-proof``, ``get-interpolants``, ``get-unsat-core``, ``get-unsat-assumptions``, ``get-consequences``, ``get-timeout-core``, ``get-timeout-core-assuming``, ``block-model``, ``block-model-values``, ``simplify``, ``find-implied-equality``
 * **SyGuS, Abduction & ``find-synth``**: ``declare-var``, ``synth-fun``, ``synth-inv``, ``constraint``, ``assume``, ``inv-constraint``, ``check-synth``, ``check-synth-next``, ``get-abduct``, ``get-abduct-next``, ``find-synth``, ``find-synth-next``
 * **Optimization**: ``assert-soft``, ``maximize``, ``minimize``, ``get-objectives``
 * **CHC / Horn**: ``declare-rel``, ``declare-var``, ``rule``, ``query``
@@ -194,7 +194,7 @@ Staged Portfolio Driver (``--use-portfolio``)
 Modeled after cvc5's ``PortfolioDriver``, Helix includes a native C++ staged portfolio driver (``src/smtlib2/portfolio_driver.{hpp,cpp}``):
 
 * Parses the SMT-LIB 2 script **once** into memory up to the first ``(check-sat)``.
-* Automatically falls back to single-process execution for incremental scripts (containing ``push``, ``pop``, ``reset``, ``reset-assertions``, ``check-sat-assuming``, or more than one ``check-sat``), SyGuS/abduction/``find-synth`` scripts, ``--horn``, ``--sygus``, ``--incremental``, optimization objectives, or explicit user side-engine flags.
+* Automatically falls back to single-process execution for incremental scripts (containing ``push``, ``pop``, ``reset``, ``reset-assertions``, ``check-sat-assuming``, or more than one ``check-sat``), SyGuS/abduction/``find-synth`` scripts, ``--horn``, ``--sygus``, ``--incremental``, optimization objectives, special-relations formulas, or explicit user side-engine flags.
 * When ``--portfolio-jobs > 1`` on a clean single-query script (≤ 256 KB, budget ≥ 300 ms), performs a lightweight **zero-fork in-process fast probe** before spawning copy-on-write worker processes.
 * On POSIX systems, forks copy-on-write workers with non-blocking pipe draining (avoiding 64 KB pipe deadlocks on large models/cores) and strict ``SIGKILL`` deadlines.
 * Single-stage logics run directly in-process with zero fork overhead.
