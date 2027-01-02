@@ -883,12 +883,12 @@ var_pts(mctx, fv, hctx, h) <--
     bool checked_cast_delta = false;
     bool checked_load_vpts_delta = false;
     bool checked_load_fpts_delta = false;
+    bool checked_vcall_delta = false;
     for (const auto& rule : main_scc->rules) {
         const auto& bc0 = std::get<MirBodyClause>(rule.body[0]);
-        CHECK(bc0.version == MirRelVersion::Delta);
         CHECK(bc0.rel != "actual_arg");
         CHECK(bc0.rel != "dispatch_table");
-        if (bc0.rel == "var_pts" && rule.body.size() >= 3) {
+        if (bc0.rel == "var_pts" && bc0.version == MirRelVersion::Delta && rule.body.size() >= 3) {
             const auto& bc1 = std::get<MirBodyClause>(rule.body[1]);
             const auto& bc2 = std::get<MirBodyClause>(rule.body[2]);
             if (bc1.rel == "move_in") {
@@ -902,19 +902,32 @@ var_pts(mctx, fv, hctx, h) <--
                 CHECK(bc2.rel == "reachable" && bc2.index.key_cols == std::vector<std::size_t>({0, 1}));
                 const auto& bc3 = std::get<MirBodyClause>(rule.body[3]);
                 CHECK(bc3.rel == "field_pts" && bc3.index.key_cols == std::vector<std::size_t>({0, 1, 2}));
+            } else if (bc1.rel == "vcall_in") {
+                checked_vcall_delta = true;
+                CHECK(bc1.index.key_cols == std::vector<std::size_t>({2}));
+                CHECK(bc2.rel == "reachable" && bc2.index.key_cols == std::vector<std::size_t>({0, 1}));
             }
-        } else if (bc0.rel == "field_pts" && rule.body.size() == 4) {
+        } else if (bc0.rel == "reachable" && bc0.version == MirRelVersion::Total && rule.body.size() == 4) {
+            // Perf-v4 Pillar 3: Doop load field_pts_delta rule avoids catastrophic reverse
+            // `var_pts<2,3>` scan by driving from `reachable_total -> load_in<0> -> var_pts<0,1> -> field_pts_delta<0,1,2>`.
             checked_load_fpts_delta = true;
             const auto& bc1 = std::get<MirBodyClause>(rule.body[1]);
             const auto& bc2 = std::get<MirBodyClause>(rule.body[2]);
-            CHECK(bc1.rel == "var_pts" && bc1.index.key_cols == std::vector<std::size_t>({2, 3}));
-            CHECK(bc2.rel == "load_in" && bc2.index.key_cols == std::vector<std::size_t>({2, 3}));
+            const auto& bc3 = std::get<MirBodyClause>(rule.body[3]);
+            CHECK(bc1.rel == "load_in" && bc1.index.key_cols == std::vector<std::size_t>({0}));
+            CHECK(bc2.rel == "var_pts" && bc2.index.key_cols == std::vector<std::size_t>({0, 1}));
+            CHECK(bc3.rel == "field_pts" && bc3.version == MirRelVersion::Delta &&
+                  bc3.index.key_cols == std::vector<std::size_t>({0, 1, 2}));
+        } else {
+            CHECK(bc0.version == MirRelVersion::Delta);
         }
     }
-    CHECK(checked_move_delta && checked_cast_delta && checked_load_vpts_delta && checked_load_fpts_delta);
+    CHECK(checked_move_delta && checked_cast_delta && checked_load_vpts_delta &&
+          checked_load_fpts_delta && checked_vcall_delta);
     std::string dhpp = generate_cpp_header(dmir);
     CHECK(dhpp.find("__factive_") != std::string::npos);
     CHECK(dhpp.find("__hview_") != std::string::npos);
+    CHECK(dhpp.find("no_total_vec") != std::string::npos);
 
     // 3. 5-column covering query join order: small query relations `q0`/`q01`/`q012`/`q0123`
     //    MUST precede 5-column `fact5` so Dilworth covering indices are probed instead of full scans!
@@ -945,6 +958,92 @@ r0123(a, e) <-- q0123(a, b, c, d), fact5(a, b, c, d, e);
     ++g_tests_passed;
 }
 
+void test_perf_v4_compiler_optimizations() {
+    // 1. Pillar 1: bound constant-key outer scan emits `parallel_for_view_key` under `--par`
+    //    AND constant-only Total index emits `filtered_index_cols`.
+    {
+        const std::string src = R"ASC(
+relation emp(int32_t, int32_t, int32_t);
+relation view(int32_t, int32_t, int32_t);
+view(4, a, b) <-- emp(a, b, _);
+view(u, p, b) <-- view(4, u, _), view(4, p, b);
+)ASC";
+        CompilerOptions opts;
+        opts.parallel = true;
+        MirProgram mir = compile_hir_to_mir(compile_to_hir(parse_lattix_source(src, "hot_key.lattix"), opts));
+        optimize_mir_join_and_wcoj(mir);
+        std::string hpp = generate_cpp_header(mir);
+        CHECK(hpp.find("parallel_for_view_key") != std::string::npos);
+        CHECK(hpp.find("filtered_index_cols") != std::string::npos);
+    }
+
+    // 2. Pillar 2: direct_total for write-only acyclic relations, existential semi-join early-exit
+    //    (`for_each_until_view` + hoisted `__hne_` head precheck + hoisted negation `__hview_`),
+    //    and head-before-existential join order (nfsa2fsa pattern).
+    {
+        const std::string src = R"ASC(
+relation vec(uint32_t);
+relation alpha(int32_t);
+relation tr(int32_t, int32_t, int32_t);
+relation mem(uint32_t, int32_t, int32_t);
+relation has_x(uint32_t, int32_t, int32_t);
+relation not_tr(uint32_t, uint32_t, int32_t);
+mem(s, x, 1) <-- mem(s, x, 1);
+not_tr(s, q, a) <-- vec(s), vec(q), alpha(a), mem(q, y, 1), !has_x(s, y, a);
+not_tr(s, q, a) <-- vec(s), vec(q), alpha(a), tr(x, y, a), mem(s, x, 1), !mem(q, y, 1);
+)ASC";
+        MirProgram mir = compile_hir_to_mir(compile_to_hir(parse_lattix_source(src, "exist_semi.lattix")));
+        optimize_mir_join_and_wcoj(mir);
+        for (const auto& scc : mir.sccs) {
+            if (!scc.dynamic_relations.contains("not_tr")) continue;
+            CHECK(scc.rules.size() == 1);
+            const auto& r = scc.rules[0];
+            // First 3 body clauses ground head variables (s, q, a) before existential witness `mem`!
+            const auto& bc0 = std::get<MirBodyClause>(r.body[0]);
+            const auto& bc1 = std::get<MirBodyClause>(r.body[1]);
+            const auto& bc2 = std::get<MirBodyClause>(r.body[2]);
+            CHECK(bc0.rel != "mem" && bc1.rel != "mem" && bc2.rel != "mem");
+        }
+        std::string hpp = generate_cpp_header(mir);
+        CHECK(hpp.find("direct_total") != std::string::npos);
+        CHECK(hpp.find("for_each_until_view") != std::string::npos);
+        CHECK(hpp.find("__hne_") != std::string::npos);
+    }
+
+    // 3. Pillar 3 regression guard: Andersen `store` rule keeps `pts_delta -> store<2> -> pts<0>`!
+    {
+        const std::string src = R"ASC(
+relation alloc(uint32_t, uint32_t);
+relation store(uint32_t, uint32_t, uint32_t);
+relation load(uint32_t, uint32_t, uint32_t);
+relation pts(uint32_t, uint32_t);
+relation fpts(uint32_t, uint32_t, uint32_t);
+pts(v, o) <-- alloc(v, o);
+fpts(o1, f, o2) <-- store(base, f, src), pts(base, o1), pts(src, o2);
+pts(dst, o2) <-- load(dst, base, f), pts(base, o1), fpts(o1, f, o2);
+)ASC";
+        MirProgram mir = compile_hir_to_mir(compile_to_hir(parse_lattix_source(src, "andersen_ord.lattix")));
+        optimize_mir_join_and_wcoj(mir);
+        bool checked_store_src_delta = false;
+        for (const auto& scc : mir.sccs) {
+            if (!scc.is_looping) continue;
+            for (const auto& r : scc.rules) {
+                if (r.heads[0].rel == "fpts") {
+                    const auto& bc0 = std::get<MirBodyClause>(r.body[0]);
+                    CHECK(bc0.rel == "pts" && bc0.version == MirRelVersion::Delta);
+                    const auto& bc1 = std::get<MirBodyClause>(r.body[1]);
+                    if (bc1.rel == "store" && bc1.index.key_cols == std::vector<std::size_t>({2})) {
+                        checked_store_src_delta = true;
+                    }
+                }
+            }
+        }
+        CHECK(checked_store_src_delta);
+    }
+
+    ++g_tests_passed;
+}
+
 } // namespace
 
 int main() {
@@ -959,6 +1058,7 @@ int main() {
     test_join_reorder_cse_and_wcoj();
     test_codegen_all_e2e_programs();
     test_round3_nullary_patterns_doop_join_and_guards();
+    test_perf_v4_compiler_optimizations();
 
     std::cout << "test_compiler_passes: ALL " << g_tests_passed << " test suites PASSED.\n";
     return 0;

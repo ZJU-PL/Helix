@@ -3,6 +3,8 @@
 #include "lexer.hpp"
 
 #include <algorithm>
+#include <charconv>
+#include <limits>
 #include <set>
 #include <sstream>
 #include <unordered_set>
@@ -65,16 +67,59 @@ std::string normalize_ds_arg(const std::string& raw) {
     static const std::unordered_set<std::string> kKnownTags = {
         "standard_tc", "reflexive", "anti_reflexive",
         "with_reverse", "no_reverse", "with_reverse1", "with_reverse2",
-        "with_trie_csr", "direct_dedup"
+        "with_trie_csr", "direct_dedup", "no_total_vec", "direct_total"
     };
     std::string s = trim_ws(raw);
     if (kKnownTags.contains(s)) {
         return "lattix::byods::" + s;
     }
-    if (s.rfind("shards<", 0) == 0 || s.rfind("col_order<", 0) == 0 || s.rfind("index_cols<", 0) == 0) {
+    if (s.rfind("shards<", 0) == 0 || s.rfind("col_order<", 0) == 0 ||
+        s.rfind("index_cols<", 0) == 0 || s.rfind("delta_only_index_cols<", 0) == 0 ||
+        s.rfind("filtered_index_cols<", 0) == 0) {
         return "lattix::byods::" + s;
     }
     return s;
+}
+
+bool is_filterable_int_type(std::string_view raw) {
+    std::string s = trim_ws(std::string(raw));
+    static const std::unordered_set<std::string> kTypes = {
+        "int", "int8_t", "uint8_t", "int16_t", "uint16_t",
+        "int32_t", "uint32_t", "int64_t",
+        "std::int8_t", "std::uint8_t", "std::int16_t", "std::uint16_t",
+        "std::int32_t", "std::uint32_t", "std::int64_t",
+        "unsigned", "unsigned int", "short", "unsigned short", "long"
+    };
+    return kTypes.contains(s);
+}
+
+std::optional<int64_t> try_parse_int64_literal(std::string_view raw) {
+    std::string s = trim_ws(std::string(raw));
+    while (s.size() >= 2 && s.front() == '(' && s.back() == ')') {
+        s = trim_ws(s.substr(1, s.size() - 2));
+    }
+    if (s.empty()) return std::nullopt;
+    // Strip integer literal suffixes (u, U, l, L)
+    while (!s.empty() && (s.back() == 'u' || s.back() == 'U' || s.back() == 'l' || s.back() == 'L')) {
+        s.pop_back();
+    }
+    if (s.empty()) return std::nullopt;
+    std::size_t start = 0;
+    if (s[0] == '-' || s[0] == '+') start = 1;
+    if (start >= s.size()) return std::nullopt;
+    // Reject hex/octal/binary/float/identifiers; accept decimal only (with leading 0 allowed as 0).
+    for (std::size_t i = start; i < s.size(); ++i) {
+        if (s[i] < '0' || s[i] > '9') return std::nullopt;
+    }
+    if (s.size() - start > 1 && s[start] == '0') {
+        return std::nullopt; // avoid C++ octal ambiguity
+    }
+    int64_t val = 0;
+    const char* first = s.data() + (s[0] == '+' ? 1 : 0);
+    const char* last = s.data() + s.size();
+    auto [ptr, ec] = std::from_chars(first, last, val);
+    if (ec != std::errc() || ptr != last) return std::nullopt;
+    return val;
 }
 
 std::string strip_constructor_ns(const std::string& name) {
@@ -456,6 +501,7 @@ public:
 
     bool insert_parallel(std::size_t worker_id, const Tuple& t) {
         if constexpr (Parallel) {
+            const std::size_t wid = (worker_id == lattix::kSerialWorkerId) ? 0 : worker_id;
             KeyTuple k = extract_key(t);
             const LatVal& incoming = std::get<kKeyArity>(t);
             const std::size_t h = lattix::TupleHash{}(k);
@@ -463,7 +509,7 @@ public:
             if (const Entry* ce = shards_[part].cur.get_ptr_with_hash(k, h)) {
                 if (is_dominated(incoming, ce->val)) return false;
             }
-            par_new_.push_to_part(worker_id, part, DeltaEntry(std::move(k), incoming));
+            par_new_.push_to_part(wid, part, DeltaEntry(std::move(k), incoming));
             return true;
         } else {
             (void)worker_id;
@@ -990,39 +1036,95 @@ private:
     int tmp_counter_ = 0;
     std::unordered_set<std::string> wcoj_rels_;
     std::unordered_set<std::string> loop_full_lookup_rels_;
+    std::unordered_set<std::string> loop_total_full_scan_rels_;
+    std::unordered_set<std::string> ever_looping_dynamic_rels_;
     std::unordered_set<std::string> non_inplace_lattices_;
+
+    struct TotalIndexUsage {
+        bool seen_total_read = false;
+        std::vector<bool> all_const;
+        std::vector<std::set<int64_t>> const_vals;
+    };
+    using RelIndexKey = std::pair<std::string, std::vector<std::size_t>>;
+    std::map<RelIndexKey, TotalIndexUsage> total_index_usage_;
+
+    void record_total_index_read(
+        const std::string& rel,
+        const std::vector<std::size_t>& key_cols,
+        const std::vector<std::string>& args) {
+        std::vector<std::size_t> sorted = key_cols;
+        std::sort(sorted.begin(), sorted.end());
+        auto& u = total_index_usage_[RelIndexKey{rel, sorted}];
+        if (!u.seen_total_read) {
+            u.seen_total_read = true;
+            u.all_const.assign(sorted.size(), true);
+            u.const_vals.resize(sorted.size());
+        }
+        for (std::size_t kp = 0; kp < sorted.size(); ++kp) {
+            if (!u.all_const[kp]) continue;
+            const std::size_t col = sorted[kp];
+            if (col >= args.size()) {
+                u.all_const[kp] = false;
+                continue;
+            }
+            if (auto v = try_parse_int64_literal(args[col])) {
+                u.const_vals[kp].insert(*v);
+            } else {
+                u.all_const[kp] = false;
+            }
+        }
+    }
 
     void analyze_relation_access_patterns() {
         for (const auto& scc : mir_.sccs) {
+            if (scc.is_looping) {
+                for (const auto& [rname, _] : scc.dynamic_relations) {
+                    ever_looping_dynamic_rels_.insert(rname);
+                }
+            }
             for (const auto& rule : scc.rules) {
                 if (rule.wcoj_plan.has_value()) {
                     for (const auto& atom : rule.wcoj_plan->atoms) {
                         wcoj_rels_.insert(atom.rel);
                     }
                 }
-                if (!scc.is_looping) continue;
                 for (const auto& bi : rule.body) {
-                    const auto* bc = std::get_if<MirBodyClause>(&bi);
-                    if (!bc) continue;
-                    if (!scc.dynamic_relations.contains(bc->rel)) continue;
-                    const auto& rinfo = mir_.relations.at(bc->rel);
-                    if (bc->index.key_cols.size() == rinfo.arity()) {
-                        loop_full_lookup_rels_.insert(bc->rel);
-                    }
-                    if (rinfo.is_lattice) {
-                        if (bc->version != MirRelVersion::Delta) {
-                            non_inplace_lattices_.insert(bc->rel);
-                        } else if (bc->index.key_cols.size() + 1 == rinfo.arity()) {
-                            bool is_lat_key = true;
-                            for (std::size_t c = 0; c < bc->index.key_cols.size(); ++c) {
-                                if (bc->index.key_cols[c] != c) {
-                                    is_lat_key = false;
-                                    break;
+                    if (const auto* bc = std::get_if<MirBodyClause>(&bi)) {
+                        const auto& rinfo = mir_.relations.at(bc->rel);
+                        if (bc->version != MirRelVersion::Delta &&
+                            !bc->index.key_cols.empty() &&
+                            bc->index.key_cols.size() < rinfo.arity()) {
+                            record_total_index_read(bc->rel, bc->index.key_cols, bc->args);
+                        }
+                        if (bc->index.key_cols.empty() && bc->version != MirRelVersion::Delta) {
+                            loop_total_full_scan_rels_.insert(bc->rel);
+                        }
+                        if (!scc.is_looping) continue;
+                        if (!scc.dynamic_relations.contains(bc->rel)) continue;
+                        if (bc->index.key_cols.size() == rinfo.arity()) {
+                            loop_full_lookup_rels_.insert(bc->rel);
+                        }
+                        if (rinfo.is_lattice) {
+                            if (bc->version != MirRelVersion::Delta) {
+                                non_inplace_lattices_.insert(bc->rel);
+                            } else if (bc->index.key_cols.size() + 1 == rinfo.arity()) {
+                                bool is_lat_key = true;
+                                for (std::size_t c = 0; c < bc->index.key_cols.size(); ++c) {
+                                    if (bc->index.key_cols[c] != c) {
+                                        is_lat_key = false;
+                                        break;
+                                    }
+                                }
+                                if (is_lat_key) {
+                                    non_inplace_lattices_.insert(bc->rel);
                                 }
                             }
-                            if (is_lat_key) {
-                                non_inplace_lattices_.insert(bc->rel);
-                            }
+                        }
+                    } else if (const auto* agg = std::get_if<HirAggClause>(&bi)) {
+                        const auto& rinfo = mir_.relations.at(agg->rel);
+                        if (!agg->index.key_cols.empty() &&
+                            agg->index.key_cols.size() < rinfo.arity()) {
+                            record_total_index_read(agg->rel, agg->index.key_cols, agg->rel_args);
                         }
                     }
                 }
@@ -1089,16 +1191,58 @@ private:
                 os << ", " << normalize_ds_arg(arg);
             }
         } else if (ds.provider == "lattix::byods::default_ds") {
-            if (!loop_full_lookup_rels_.contains(rinfo.name)) {
-                os << ", lattix::byods::direct_dedup";
-            }
+            std::vector<std::vector<std::size_t>> partial_indices;
             auto it = mir_.relation_indices.find(rinfo.name);
             if (it != mir_.relation_indices.end()) {
                 for (const auto& idx : it->second) {
                     if (idx.key_cols.empty() || idx.key_cols.size() == rinfo.arity()) {
                         continue;
                     }
-                    os << ", lattix::byods::index_cols<" << col_list_str(idx.key_cols) << ">";
+                    partial_indices.push_back(idx.key_cols);
+                }
+            }
+            const bool is_one_shot_direct =
+                !ever_looping_dynamic_rels_.contains(rinfo.name) &&
+                partial_indices.empty() &&
+                !loop_total_full_scan_rels_.contains(rinfo.name);
+            if (is_one_shot_direct) {
+                os << ", lattix::byods::direct_total";
+            } else {
+                if (!loop_full_lookup_rels_.contains(rinfo.name)) {
+                    os << ", lattix::byods::direct_dedup";
+                }
+                if (!loop_total_full_scan_rels_.contains(rinfo.name)) {
+                    os << ", lattix::byods::no_total_vec";
+                }
+            }
+            for (const auto& kcols : partial_indices) {
+                std::vector<std::size_t> sorted = kcols;
+                std::sort(sorted.begin(), sorted.end());
+                auto uit = total_index_usage_.find(RelIndexKey{rinfo.name, sorted});
+                if (uit == total_index_usage_.end() || !uit->second.seen_total_read) {
+                    os << ", lattix::byods::delta_only_index_cols<" << col_list_str(kcols) << ">";
+                } else {
+                    const auto& u = uit->second;
+                    std::optional<std::size_t> filter_kp;
+                    for (std::size_t kp = 0; kp < kcols.size(); ++kp) {
+                        // Find position of kcols[kp] in sorted (they are identical since kcols is ascending)
+                        if (kp < u.all_const.size() && u.all_const[kp] &&
+                            !u.const_vals[kp].empty() && u.const_vals[kp].size() <= 8 &&
+                            is_filterable_int_type(rinfo.field_types[kcols[kp]])) {
+                            filter_kp = kp;
+                            break;
+                        }
+                    }
+                    if (filter_kp.has_value()) {
+                        os << ", lattix::byods::filtered_index_cols<lattix::byods::index_cols<"
+                           << col_list_str(kcols) << ">, " << *filter_kp;
+                        for (int64_t v : u.const_vals[*filter_kp]) {
+                            os << ", " << v << "LL";
+                        }
+                        os << ">";
+                    } else {
+                        os << ", lattix::byods::index_cols<" << col_list_str(kcols) << ">";
+                    }
                 }
             }
             for (const auto& arg : ds.args) {
@@ -1313,9 +1457,15 @@ private:
     };
     using HoistedViewMap = std::map<HoistedViewKey, std::string>;
 
+    struct ExistentialInfo {
+        std::size_t suffix_start = 0;
+        std::string head_nonempty_var;
+    };
+
     HoistedViewMap emit_hoisted_clause_views(
         std::ostringstream& os,
         const std::vector<const MirBodyClause*>& clauses,
+        const std::vector<const HirAggClause*>& neg_clauses,
         int indent) {
         HoistedViewMap hoisted;
         const std::string ind = indent_str(indent);
@@ -1326,6 +1476,17 @@ private:
             const std::string cols_str = col_list_str(bc->index.key_cols);
             os << ind << "const auto " << vvar << " = this->" << bc->rel
                << ".template view<" << mir_version_cpp_enum(bc->version)
+               << (cols_str.empty() ? "" : ", " + cols_str) << ">();\n";
+            hoisted.emplace(std::move(key), vvar);
+        }
+        for (const HirAggClause* agg : neg_clauses) {
+            if (!agg->is_negation) continue;
+            HoistedViewKey key{agg->rel, MirRelVersion::Total, agg->index.key_cols};
+            if (hoisted.contains(key)) continue;
+            const std::string vvar = fresh("__hview_");
+            const std::string cols_str = col_list_str(agg->index.key_cols);
+            os << ind << "const auto " << vvar << " = this->" << agg->rel
+               << ".template view<lattix::byods::RelVersion::Total"
                << (cols_str.empty() ? "" : ", " + cols_str) << ">();\n";
             hoisted.emplace(std::move(key), vvar);
         }
@@ -1409,17 +1570,38 @@ private:
         }
         os << ") {\n";
 
-        // Hoist all inner clause views across all branches out of the fused outer loop!
+        // Hoist all inner clause & negation views across all branches out of the fused outer loop!
         std::vector<const MirBodyClause*> inner_clauses;
-        for (std::size_t r_idx : grp.rule_indices) {
+        std::vector<const HirAggClause*> inner_negs;
+        bool has_inner_join = false;
+        std::vector<std::optional<ExistentialInfo>> branch_ex_infos(grp.rule_indices.size());
+        for (std::size_t bi = 0; bi < grp.rule_indices.size(); ++bi) {
+            const std::size_t r_idx = grp.rule_indices[bi];
             const auto& rule = scc.rules[r_idx];
             for (std::size_t i = 1; i < rule.body.size(); ++i) {
                 if (const auto* bc = std::get_if<MirBodyClause>(&rule.body[i])) {
                     inner_clauses.push_back(bc);
+                    has_inner_join = true;
+                } else if (const auto* agg = std::get_if<HirAggClause>(&rule.body[i])) {
+                    if (agg->is_negation) inner_negs.push_back(agg);
+                    has_inner_join = true;
                 }
             }
+            if (auto ex_start = find_existential_suffix_start(rule); ex_start && *ex_start >= 1) {
+                ExistentialInfo ex{*ex_start, ""};
+                const auto& hrinfo = mir_.relations.at(rule.heads[0].rel);
+                if (!hrinfo.is_lattice && hrinfo.ds.has_value() &&
+                    hrinfo.ds->provider == "lattix::byods::default_ds" &&
+                    worth_head_precheck(rule, *ex_start)) {
+                    const std::string hne = fresh("__hne_");
+                    os << ind << "        const bool " << hne << " = !this->"
+                       << rule.heads[0].rel << ".empty();\n";
+                    ex.head_nonempty_var = hne;
+                }
+                branch_ex_infos[bi] = std::move(ex);
+            }
         }
-        HoistedViewMap hoisted = emit_hoisted_clause_views(os, inner_clauses, indent + 2);
+        HoistedViewMap hoisted = emit_hoisted_clause_views(os, inner_clauses, inner_negs, indent + 2);
 
         auto emit_branches = [&](int b_ind, const std::string& val_var, bool inner_has_wid) {
             const std::string bi_str = indent_str(b_ind);
@@ -1443,7 +1625,9 @@ private:
                         }
                     }
                 }
-                emit_rule_items(os, rule, /*start_idx=*/1, b_ind + 1, inner_has_wid, &hoisted);
+                const ExistentialInfo* ex_ptr =
+                    branch_ex_infos[bi].has_value() ? &(*branch_ex_infos[bi]) : nullptr;
+                emit_rule_items(os, rule, /*start_idx=*/1, b_ind + 1, inner_has_wid, &hoisted, ex_ptr);
                 os << bi_str << "}\n";
             }
         };
@@ -1474,9 +1658,19 @@ private:
             const std::string val_var = fresh("__fval_");
             os << ind << "        const " << tuple_type_str(key_types) << " " << key_var
                << "(" << key_args.str() << ");\n";
-            os << ind << "        " << view_var << ".for_each(" << key_var << ", [&]([[maybe_unused]] const auto& " << val_var << ") LATTIX_LAMBDA_INLINE {\n";
-            emit_branches(indent + 3, val_var, has_wid);
-            os << ind << "        });\n";
+            if (parallel_outer && !has_wid && !bc0.index.val_cols.empty()) {
+                const std::size_t min_par = has_inner_join ? 64 : 512;
+                os << ind << "        lattix::byods::parallel_for_view_key(" << view_var
+                   << ", " << key_var << ", [&](std::size_t __wid, [[maybe_unused]] const auto& "
+                   << val_var << ") {\n";
+                emit_branches(indent + 3, val_var, /*inner_has_wid=*/true);
+                os << ind << "        }, " << min_par << ");\n";
+            } else {
+                os << ind << "        " << view_var << ".for_each(" << key_var
+                   << ", [&]([[maybe_unused]] const auto& " << val_var << ") LATTIX_LAMBDA_INLINE {\n";
+                emit_branches(indent + 3, val_var, has_wid);
+                os << ind << "        });\n";
+            }
         }
         os << ind << "    }\n";
         os << ind << "}\n";
@@ -1520,29 +1714,60 @@ private:
             ++indent;
         }
 
-        // Hoist all inner clause views (index >= 1) once per rule execution so hot probe loops
+        // Hoist all inner clause & negation views (index >= 1) once per rule execution so hot probe loops
         // pin view handles & hash table pointers in registers instead of reconstructing them.
         std::vector<const MirBodyClause*> inner_clauses;
+        std::vector<const HirAggClause*> inner_negs;
+        bool has_inner_join = false;
         for (std::size_t i = 1; i < rule.body.size(); ++i) {
             if (const auto* bc = std::get_if<MirBodyClause>(&rule.body[i])) {
                 inner_clauses.push_back(bc);
+                has_inner_join = true;
+            } else if (const auto* agg = std::get_if<HirAggClause>(&rule.body[i])) {
+                if (agg->is_negation) inner_negs.push_back(agg);
+                has_inner_join = true;
             }
         }
-        HoistedViewMap hoisted = emit_hoisted_clause_views(os, inner_clauses, indent);
+        HoistedViewMap hoisted = emit_hoisted_clause_views(os, inner_clauses, inner_negs, indent);
 
-        // If parallel_outer is requested and the first body item is an unindexed scan clause,
-        // parallelize its outer iteration across ThreadPool!
+        std::optional<ExistentialInfo> ex_opt;
+        if (auto ex_start = find_existential_suffix_start(rule); ex_start && *ex_start >= 1) {
+            ExistentialInfo ex{*ex_start, ""};
+            const auto& hrinfo = mir_.relations.at(rule.heads[0].rel);
+            if (!hrinfo.is_lattice && hrinfo.ds.has_value() &&
+                hrinfo.ds->provider == "lattix::byods::default_ds" &&
+                worth_head_precheck(rule, *ex_start)) {
+                const std::string hne = fresh("__hne_");
+                os << indent_str(indent) << "const bool " << hne << " = !this->"
+                   << rule.heads[0].rel << ".empty();\n";
+                ex.head_nonempty_var = hne;
+            }
+            ex_opt = std::move(ex);
+        }
+        const ExistentialInfo* ex_ptr = ex_opt.has_value() ? &(*ex_opt) : nullptr;
+
+        // If parallel_outer is requested and the first body item is an unindexed scan clause
+        // OR a bound constant-key lookup with unbound value columns, parallelize its outer loop!
         if (parallel_outer && !has_wid) {
-            if (const auto* bc0 = std::get_if<MirBodyClause>(&rule.body[0]);
-                bc0 && bc0->index.key_cols.empty()) {
-                emit_parallel_outer_clause(os, rule, *bc0, indent, &hoisted);
-                if (opened_empty_guard) {
-                    os << ind << "}\n";
+            if (const auto* bc0 = std::get_if<MirBodyClause>(&rule.body[0])) {
+                if (bc0->index.key_cols.empty()) {
+                    emit_parallel_outer_clause(os, rule, *bc0, indent, &hoisted, ex_ptr);
+                    if (opened_empty_guard) {
+                        os << ind << "}\n";
+                    }
+                    return;
                 }
-                return;
+                if (!bc0->index.val_cols.empty()) {
+                    const std::size_t min_par = has_inner_join ? 64 : 512;
+                    emit_parallel_outer_key_clause(os, rule, *bc0, indent, &hoisted, min_par, ex_ptr);
+                    if (opened_empty_guard) {
+                        os << ind << "}\n";
+                    }
+                    return;
+                }
             }
             if (const auto* gen0 = std::get_if<GeneratorClause>(&rule.body[0])) {
-                emit_parallel_outer_generator(os, rule, *gen0, indent, &hoisted);
+                emit_parallel_outer_generator(os, rule, *gen0, indent, &hoisted, ex_ptr);
                 if (opened_empty_guard) {
                     os << ind << "}\n";
                 }
@@ -1550,7 +1775,7 @@ private:
             }
         }
 
-        emit_rule_items(os, rule, /*start_idx=*/0, indent, has_wid, &hoisted);
+        emit_rule_items(os, rule, /*start_idx=*/0, indent, has_wid, &hoisted, ex_ptr);
 
         if (opened_empty_guard) {
             os << ind << "}\n";
@@ -1562,7 +1787,8 @@ private:
         const MirRule& rule,
         const MirBodyClause& bc0,
         int indent,
-        const HoistedViewMap* hoisted) {
+        const HoistedViewMap* hoisted,
+        const ExistentialInfo* ex_info = nullptr) {
         const std::string ind = indent_str(indent);
         const std::string view_var = fresh("__pview_");
         const std::string tup_var = fresh("__ptup_");
@@ -1582,10 +1808,59 @@ private:
         auto guards = find_semijoin_guards_after(rule, 0);
         emit_cond_clauses_chain(os, bc0.cond_clauses, 0, indent + 1, [&]() {
             emit_semijoin_guards_then(os, guards, 0, indent + 1, [&]() {
-                emit_rule_items(os, rule, /*start_idx=*/1, indent + 1 + static_cast<int>(guards.size()), /*has_wid=*/true, hoisted);
+                emit_rule_items(os, rule, /*start_idx=*/1, indent + 1 + static_cast<int>(guards.size()), /*has_wid=*/true, hoisted, ex_info);
             });
         });
         os << ind << "});\n";
+    }
+
+    void emit_parallel_outer_key_clause(
+        std::ostringstream& os,
+        const MirRule& rule,
+        const MirBodyClause& bc0,
+        int indent,
+        const HoistedViewMap* hoisted,
+        std::size_t min_par_size,
+        const ExistentialInfo* ex_info = nullptr) {
+        const std::string ind = indent_str(indent);
+        const auto& rinfo = mir_.relations.at(bc0.rel);
+        const std::string cols_str = col_list_str(bc0.index.key_cols);
+        const std::string view_var = fresh("__pkview_");
+        const std::string key_var = fresh("__pkkey_");
+        const std::string val_var = fresh("__pkval_");
+
+        std::vector<std::string> key_types;
+        std::ostringstream key_args;
+        for (std::size_t i = 0; i < bc0.index.key_cols.size(); ++i) {
+            std::size_t col = bc0.index.key_cols[i];
+            key_types.push_back(rinfo.field_types[col]);
+            if (i > 0) key_args << ", ";
+            key_args << bc0.args[col];
+        }
+
+        os << ind << "const auto " << view_var << " = this->" << bc0.rel
+           << ".template view<" << mir_version_cpp_enum(bc0.version)
+           << (cols_str.empty() ? "" : ", " + cols_str) << ">();\n";
+        os << ind << "const " << tuple_type_str(key_types) << " " << key_var
+           << "(" << key_args.str() << ");\n";
+        os << ind << "lattix::byods::parallel_for_view_key(" << view_var << ", " << key_var
+           << ", [&](std::size_t __wid, [[maybe_unused]] const auto& " << val_var << ") {\n";
+        for (std::size_t vi = 0; vi < bc0.index.val_cols.size(); ++vi) {
+            std::size_t col = bc0.index.val_cols[vi];
+            if (auto id = expr_as_simple_ident(bc0.args[col])) {
+                if (id->rfind("__wild_", 0) != 0) {
+                    os << ind << "    [[maybe_unused]] decltype(auto) " << *id
+                       << " = lattix::byods::detail::bind_col(std::get<" << vi << ">(" << val_var << "));\n";
+                }
+            }
+        }
+        auto guards = find_semijoin_guards_after(rule, 0);
+        emit_cond_clauses_chain(os, bc0.cond_clauses, 0, indent + 1, [&]() {
+            emit_semijoin_guards_then(os, guards, 0, indent + 1, [&]() {
+                emit_rule_items(os, rule, /*start_idx=*/1, indent + 1 + static_cast<int>(guards.size()), /*has_wid=*/true, hoisted, ex_info);
+            });
+        });
+        os << ind << "}, " << min_par_size << ");\n";
     }
 
     void emit_parallel_outer_generator(
@@ -1593,7 +1868,8 @@ private:
         const MirRule& rule,
         const GeneratorClause& gen0,
         int indent,
-        const HoistedViewMap* hoisted) {
+        const HoistedViewMap* hoisted,
+        const ExistentialInfo* ex_info = nullptr) {
         const std::string ind = indent_str(indent);
         const std::string vec_var = fresh("__gvec_");
         const std::string item_var = fresh("__gitem_");
@@ -1607,7 +1883,7 @@ private:
         os << ind << "lattix::ThreadPool::global().parallel_for(0, " << vec_var
            << ".size(), [&](std::size_t __wid, std::size_t __gidx) {\n";
         emit_pattern_match(os, gen0.pat, vec_var + "[__gidx]", indent + 1, [&]() {
-            emit_rule_items(os, rule, /*start_idx=*/1, indent + 1, /*has_wid=*/true, hoisted);
+            emit_rule_items(os, rule, /*start_idx=*/1, indent + 1, /*has_wid=*/true, hoisted, ex_info);
         });
         os << ind << "}, 64);\n";
     }
@@ -1908,21 +2184,264 @@ private:
         os << ind << "}\n";
     }
 
+    // Detects a pure existential semi-join suffix: single non-lattice head where all head
+    // variables are grounded before at least one trailing looping clause/generator (and no
+    // non-negation aggregator appears in the suffix).
+    std::optional<std::size_t> find_existential_suffix_start(const MirRule& rule) const {
+        if (rule.heads.size() != 1 || rule.body.size() < 2) return std::nullopt;
+        const auto& head = rule.heads[0];
+        if (mir_.relations.at(head.rel).is_lattice) return std::nullopt;
+
+        std::unordered_set<std::string> head_vars;
+        for (const auto& arg : head.args) {
+            for (const auto& fv : extract_free_vars(arg)) {
+                head_vars.insert(fv);
+            }
+        }
+
+        auto add_bound = [](const MirBodyItem& bi, std::unordered_set<std::string>& g) {
+            if (const auto* bc = std::get_if<MirBodyClause>(&bi)) {
+                for (const auto& a : bc->args) {
+                    if (auto id = expr_as_simple_ident(a); id && id->rfind("__wild_", 0) != 0) {
+                        g.insert(*id);
+                    }
+                }
+                for (const auto& cc : bc->cond_clauses) {
+                    for (const auto& v : pattern_bound_vars(cc.pat)) g.insert(v);
+                }
+            } else if (const auto* gen = std::get_if<GeneratorClause>(&bi)) {
+                for (const auto& v : pattern_bound_vars(gen->pat)) g.insert(v);
+            } else if (const auto* cond = std::get_if<CondClause>(&bi)) {
+                for (const auto& v : pattern_bound_vars(cond->pat)) g.insert(v);
+            } else if (const auto* agg = std::get_if<HirAggClause>(&bi)) {
+                for (const auto& v : pattern_bound_vars(agg->pat)) g.insert(v);
+            }
+        };
+
+        std::unordered_set<std::string> grounded;
+        std::optional<std::size_t> split;
+        for (std::size_t i = 0; i + 1 < rule.body.size(); ++i) {
+            add_bound(rule.body[i], grounded);
+            bool all_ok = true;
+            for (const auto& hv : head_vars) {
+                if (!grounded.contains(hv)) {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if (all_ok) {
+                split = i + 1;
+                break;
+            }
+        }
+        if (!split.has_value()) return std::nullopt;
+
+        bool has_looping_suffix = false;
+        for (std::size_t k = *split; k < rule.body.size(); ++k) {
+            if (const auto* bc = std::get_if<MirBodyClause>(&rule.body[k])) {
+                if (!bc->index.val_cols.empty()) {
+                    has_looping_suffix = true;
+                }
+            } else if (std::holds_alternative<GeneratorClause>(rule.body[k])) {
+                has_looping_suffix = true;
+            } else if (const auto* agg = std::get_if<HirAggClause>(&rule.body[k])) {
+                if (!agg->is_negation) return std::nullopt;
+            }
+        }
+        if (!has_looping_suffix) return std::nullopt;
+        return split;
+    }
+
+    // Pre-checking `this->H.contains(__htup)` before entering the existential suffix avoids
+    // multi-row/negated witness scans for already-derived head tuples, while skipping the
+    // pre-check when the suffix is just a single 2-arity static primary-key lookup (e.g.
+    // `heap_type(h, hty)` followed by a point check) which is cheaper than probing a large head.
+    bool worth_head_precheck(const MirRule& rule, std::size_t suffix_start) const {
+        std::size_t loop_clauses = 0;
+        for (std::size_t k = suffix_start; k < rule.body.size(); ++k) {
+            if (const auto* bc = std::get_if<MirBodyClause>(&rule.body[k])) {
+                if (!bc->index.val_cols.empty()) {
+                    ++loop_clauses;
+                    const auto& rinfo = mir_.relations.at(bc->rel);
+                    if (rinfo.arity() >= 3 || bc->index.key_cols.empty() ||
+                        bc->index.key_cols[0] != 0) {
+                        return true;
+                    }
+                }
+            } else if (std::holds_alternative<GeneratorClause>(rule.body[k])) {
+                return true;
+            } else if (const auto* agg = std::get_if<HirAggClause>(&rule.body[k])) {
+                if (agg->is_negation) return true;
+            }
+        }
+        return loop_clauses >= 2;
+    }
+
+    void emit_existential_items(
+        std::ostringstream& os,
+        const MirRule& rule,
+        std::size_t idx,
+        int indent,
+        const HoistedViewMap* hoisted) {
+        const std::string ind = indent_str(indent);
+        if (idx >= rule.body.size()) {
+            os << ind << "return true;\n";
+            return;
+        }
+        const auto& bi = rule.body[idx];
+        if (const auto* bc = std::get_if<MirBodyClause>(&bi)) {
+            const auto& rinfo = mir_.relations.at(bc->rel);
+            const std::string ver_enum = mir_version_cpp_enum(bc->version);
+            const std::string cols_str = col_list_str(bc->index.key_cols);
+            std::string view_var;
+            if (hoisted) {
+                HoistedViewKey hk{bc->rel, bc->version, bc->index.key_cols};
+                if (auto it = hoisted->find(hk); it != hoisted->end()) {
+                    view_var = it->second;
+                }
+            }
+            if (view_var.empty()) {
+                view_var = fresh("__view_");
+                os << ind << "const auto " << view_var << " = this->" << bc->rel
+                   << ".template view<" << ver_enum << (cols_str.empty() ? "" : ", " + cols_str) << ">();\n";
+            }
+
+            const bool direct_leaf = (idx + 1 >= rule.body.size()) && bc->cond_clauses.empty();
+            if (bc->index.key_cols.empty()) {
+                const std::string tup_var = fresh("__tup_");
+                os << ind << "if (lattix::byods::for_each_tuple_until_view(" << view_var
+                   << ", [&]([[maybe_unused]] const auto& " << tup_var << ") LATTIX_LAMBDA_INLINE -> bool {\n";
+                for (std::size_t col = 0; col < bc->args.size(); ++col) {
+                    if (auto id = expr_as_simple_ident(bc->args[col])) {
+                        if (id->rfind("__wild_", 0) != 0) {
+                            os << ind << "    [[maybe_unused]] decltype(auto) " << *id
+                               << " = lattix::byods::detail::bind_col(std::get<" << col << ">(" << tup_var << "));\n";
+                        }
+                    }
+                }
+                emit_cond_clauses_chain(os, bc->cond_clauses, 0, indent + 1, [&]() {
+                    emit_existential_items(os, rule, idx + 1, indent + 1, hoisted);
+                });
+                if (!direct_leaf) {
+                    os << ind << "    return false;\n";
+                }
+                os << ind << "})) return true;\n";
+            } else {
+                std::vector<std::string> key_types;
+                std::ostringstream key_args;
+                for (std::size_t i = 0; i < bc->index.key_cols.size(); ++i) {
+                    std::size_t col = bc->index.key_cols[i];
+                    key_types.push_back(rinfo.field_types[col]);
+                    if (i > 0) key_args << ", ";
+                    key_args << bc->args[col];
+                }
+                const std::string key_var = fresh("__key_");
+                os << ind << "const " << tuple_type_str(key_types) << " " << key_var
+                   << "(" << key_args.str() << ");\n";
+
+                if (bc->index.val_cols.empty()) {
+                    os << ind << "if (" << view_var << ".contains(" << key_var << ")) {\n";
+                    emit_cond_clauses_chain(os, bc->cond_clauses, 0, indent + 1, [&]() {
+                        emit_existential_items(os, rule, idx + 1, indent + 1, hoisted);
+                    });
+                    os << ind << "}\n";
+                } else {
+                    const std::string val_var = fresh("__val_");
+                    os << ind << "if (lattix::byods::for_each_until_view(" << view_var << ", " << key_var
+                       << ", [&]([[maybe_unused]] const auto& " << val_var << ") LATTIX_LAMBDA_INLINE -> bool {\n";
+                    for (std::size_t vi = 0; vi < bc->index.val_cols.size(); ++vi) {
+                        std::size_t col = bc->index.val_cols[vi];
+                        if (auto id = expr_as_simple_ident(bc->args[col])) {
+                            if (id->rfind("__wild_", 0) != 0) {
+                                os << ind << "    [[maybe_unused]] decltype(auto) " << *id
+                                   << " = lattix::byods::detail::bind_col(std::get<" << vi << ">(" << val_var << "));\n";
+                            }
+                        }
+                    }
+                    emit_cond_clauses_chain(os, bc->cond_clauses, 0, indent + 1, [&]() {
+                        emit_existential_items(os, rule, idx + 1, indent + 1, hoisted);
+                    });
+                    if (!direct_leaf) {
+                        os << ind << "    return false;\n";
+                    }
+                    os << ind << "})) return true;\n";
+                }
+            }
+        } else if (const auto* gen = std::get_if<GeneratorClause>(&bi)) {
+            const std::string elem_var = fresh("__gen_");
+            os << ind << "for (const auto& " << elem_var << " : (" << gen->expr << ")) {\n";
+            emit_pattern_match(os, gen->pat, elem_var, indent + 1, [&]() {
+                emit_existential_items(os, rule, idx + 1, indent + 1, hoisted);
+            });
+            os << ind << "}\n";
+        } else if (const auto* cond = std::get_if<CondClause>(&bi)) {
+            emit_cond_clause(os, *cond, indent, [&]() {
+                emit_existential_items(os, rule, idx + 1, indent + 1, hoisted);
+            });
+        } else if (const auto* agg = std::get_if<HirAggClause>(&bi)) {
+            emit_agg_clause(os, *agg, indent, [&]() {
+                emit_existential_items(os, rule, idx + 1, indent + 1, hoisted);
+            }, hoisted);
+        }
+    }
+
     void emit_rule_items(
         std::ostringstream& os,
         const MirRule& rule,
         std::size_t idx,
         int indent,
         bool has_wid,
-        const HoistedViewMap* hoisted = nullptr) {
+        const HoistedViewMap* hoisted = nullptr,
+        const ExistentialInfo* ex_info = nullptr) {
         if (idx >= rule.body.size()) {
             emit_heads(os, rule.heads, indent, has_wid);
+            return;
+        }
+        if (ex_info && ex_info->suffix_start == idx) {
+            const std::string ind = indent_str(indent);
+            const auto& h = rule.heads[0];
+            const auto& hrinfo = mir_.relations.at(h.rel);
+            const std::string tup = tuple_type_str(hrinfo.field_types);
+            const std::string htup_var = fresh("__htup_");
+            std::ostringstream args;
+            for (std::size_t i = 0; i < h.args.size(); ++i) {
+                if (i > 0) args << ", ";
+                args << "(" << h.args[i] << ")";
+            }
+            os << ind << "const " << tup << " " << htup_var << "(" << args.str() << ");\n";
+            int cur_ind = indent;
+            if (!ex_info->head_nonempty_var.empty()) {
+                os << ind << "if (!(" << ex_info->head_nonempty_var << " && this->" << h.rel
+                   << ".contains(" << htup_var << "))) {\n";
+                ++cur_ind;
+            }
+            const std::string cind = indent_str(cur_ind);
+            os << cind << "if ([&]() LATTIX_LAMBDA_INLINE -> bool {\n";
+            emit_existential_items(os, rule, idx, cur_ind + 1, hoisted);
+            os << cind << "    return false;\n";
+            os << cind << "}()) {\n";
+            const bool is_default_ds =
+                !hrinfo.is_lattice && hrinfo.ds.has_value() &&
+                hrinfo.ds->provider == "lattix::byods::default_ds";
+            if (has_wid) {
+                if (is_default_ds) {
+                    os << cind << "    this->" << h.rel << ".insert_lockfree(__wid, " << htup_var << ");\n";
+                } else {
+                    os << cind << "    this->" << h.rel << ".insert_parallel(__wid, " << htup_var << ");\n";
+                }
+            } else {
+                os << cind << "    this->" << h.rel << ".insert(" << htup_var << ");\n";
+            }
+            os << cind << "}\n";
+            if (!ex_info->head_nonempty_var.empty()) {
+                os << ind << "}\n";
+            }
             return;
         }
         auto guards = find_semijoin_guards_after(rule, idx);
         emit_single_body_item(os, rule.body[idx], indent, [&]() {
             emit_semijoin_guards_then(os, guards, 0, indent + 1, [&]() {
-                emit_rule_items(os, rule, idx + 1, indent + 1 + static_cast<int>(guards.size()) - 1, has_wid, hoisted);
+                emit_rule_items(os, rule, idx + 1, indent + 1 + static_cast<int>(guards.size()) - 1, has_wid, hoisted, ex_info);
             });
         }, hoisted);
     }
@@ -2007,7 +2526,7 @@ private:
         } else if (const auto* cond = std::get_if<CondClause>(&bi)) {
             emit_cond_clause(os, *cond, indent, emit_next);
         } else if (const auto* agg = std::get_if<HirAggClause>(&bi)) {
-            emit_agg_clause(os, *agg, indent, emit_next);
+            emit_agg_clause(os, *agg, indent, emit_next, hoisted);
         }
     }
 
@@ -2015,15 +2534,24 @@ private:
         std::ostringstream& os,
         const HirAggClause& agg,
         int indent,
-        const std::function<void()>& emit_next) {
+        const std::function<void()>& emit_next,
+        const HoistedViewMap* hoisted = nullptr) {
         const std::string ind = indent_str(indent);
         const auto& rinfo = mir_.relations.at(agg.rel);
         const std::string cols_str = col_list_str(agg.index.key_cols);
-        const std::string view_var = fresh("__aview_");
-
-        os << ind << "auto " << view_var << " = this->" << agg.rel
-           << ".template view<lattix::byods::RelVersion::Total"
-           << (cols_str.empty() ? "" : ", " + cols_str) << ">();\n";
+        std::string view_var;
+        if (hoisted && agg.is_negation) {
+            HoistedViewKey hk{agg.rel, MirRelVersion::Total, agg.index.key_cols};
+            if (auto it = hoisted->find(hk); it != hoisted->end()) {
+                view_var = it->second;
+            }
+        }
+        if (view_var.empty()) {
+            view_var = fresh("__aview_");
+            os << ind << "const auto " << view_var << " = this->" << agg.rel
+               << ".template view<lattix::byods::RelVersion::Total"
+               << (cols_str.empty() ? "" : ", " + cols_str) << ">();\n";
+        }
 
         // Fast zero-allocation path for stratified negation (`!rel(...)` / `not_agg()`)
         if (agg.is_negation) {

@@ -78,6 +78,7 @@ struct ClauseCostEstimate {
     int fanout = 0;
     int filter_drop = 0;
     std::size_t eff_bound_cols = 0;
+    std::size_t first_bound_col = 0;
     int const_cols = 0;
     bool is_full_check = false;
     bool is_dynamic = false;
@@ -141,7 +142,7 @@ ClauseCostEstimate estimate_clause_cost(
         if (eff_arity <= 2) base = 34;
         else if (eff_arity == 3) base = 48;
         else if (eff_arity == 4) base = 48;
-        else base = 50;
+        else base = 54;
     } else {
         if (eff_arity <= 1) base = 42;
         else if (eff_arity == 2) base = 52;
@@ -153,6 +154,7 @@ ClauseCostEstimate estimate_clause_cost(
     ClauseCostEstimate est;
     est.base = base;
     est.eff_bound_cols = eff_bound_cols;
+    est.first_bound_col = first_bound_col;
     est.const_cols = const_cols;
     est.is_dynamic = is_dynamic;
     est.is_closure = is_closure;
@@ -161,8 +163,10 @@ ClauseCostEstimate estimate_clause_cost(
     if (arity > 0 && bound_cols == arity) {
         est.is_full_check = true;
         est.fanout = 0;
-        const int full_drop = (is_dynamic && bc.version == MirRelVersion::Delta) ? 18 : 12;
-        est.filter_drop += full_drop + const_cols * 6;
+        const int full_drop = (is_dynamic && bc.version == MirRelVersion::Delta)
+                                  ? 18
+                                  : ((arity == 1) ? 3 : 12);
+        est.filter_drop += full_drop + const_cols * 4;
         return est;
     }
 
@@ -211,7 +215,9 @@ ClauseCostEstimate estimate_clause_cost(
             }
         } else {
             if (eff_bound_cols == 1) {
-                fanout = primary_key_only ? 16 : 20;
+                if (primary_key_only) fanout = 12;
+                else if (first_bound_col + 1 == eff_arity) fanout = 28;
+                else fanout = 20;
             } else {
                 fanout = 6;
             }
@@ -223,26 +229,39 @@ ClauseCostEstimate estimate_clause_cost(
             else fanout = 32;
         } else if (eff_bound_cols == 2) {
             if (unbound <= 1) fanout = 4;
-            else if (unbound == 2) fanout = 10;
+            else if (unbound == 2) fanout = (first_bound_col == 0) ? 10 : 14;
             else fanout = 18;
         } else {
-            fanout = (unbound <= 1) ? 3 : 6;
+            fanout = (unbound <= 1) ? 3 : 4;
         }
     } else {
         if (eff_bound_cols == 1) {
             if (unbound <= 1) fanout = primary_key_only ? 18 : 22;
             else if (unbound == 2) fanout = 30;
-            else fanout = 38;
+            else fanout = primary_key_only ? 38 : 42;
         } else if (eff_bound_cols == 2) {
-            if (unbound <= 1) fanout = 10;
-            else if (unbound == 2) fanout = 16;
-            else fanout = 26;
+            if (unbound <= 1) fanout = (first_bound_col == 0) ? 10 : 14;
+            else if (unbound == 2) fanout = (first_bound_col == 0) ? 16 : 32;
+            else fanout = (first_bound_col == 0) ? 26 : 36;
         } else {
-            fanout = (unbound <= 1) ? 6 : 10;
+            if (unbound <= 1) fanout = (first_bound_col == 0) ? 6 : 12;
+            else fanout = (first_bound_col == 0) ? 10 : 16;
         }
     }
 
-    fanout = std::max(0, fanout - const_cols * 10);
+    fanout = std::max(0, fanout - const_cols * 2);
+
+    // A lookup constrained ONLY by constant(s) (zero bound join variables) with >= 2 unbound
+    // columns scans an entire constant-key bucket (e.g. a boolean flag like `member == 1`),
+    // whose cardinality scales with the relation's base size rather than per-key join fanout.
+    const std::size_t var_bound_cols =
+        (bound_cols > static_cast<std::size_t>(const_cols))
+            ? (bound_cols - static_cast<std::size_t>(const_cols))
+            : 0;
+    if (var_bound_cols == 0 && const_cols > 0 && unbound >= 2) {
+        const int bucket_floor = std::max(10, base - const_cols * 10);
+        fanout = std::max(fanout, bucket_floor);
+    }
 
     // Penalize partial-key probes on lattice relations (requires secondary index maintenance).
     if (is_lattice && eff_bound_cols > 0 && eff_bound_cols < eff_arity) {
@@ -268,7 +287,9 @@ std::vector<std::size_t> plan_clause_segment(
     const std::unordered_set<std::string>& initial_grounded,
     const MirScc& scc,
     const MirProgram& mir,
-    const std::unordered_set<std::string>& prior_recursive_rels) {
+    const std::unordered_set<std::string>& prior_recursive_rels,
+    const std::unordered_set<std::string>& head_vars,
+    bool can_existential_exit) {
     const std::size_t n = seg.size();
     if (n <= 1) {
         return n == 1 ? std::vector<std::size_t>{0} : std::vector<std::size_t>{};
@@ -299,6 +320,25 @@ std::vector<std::size_t> plan_clause_segment(
         }
     };
 
+    auto all_head_grounded = [&](const std::unordered_set<std::string>& g) -> bool {
+        if (!can_existential_exit || head_vars.empty()) return false;
+        for (const auto& hv : head_vars) {
+            if (!g.contains(hv)) return false;
+        }
+        return true;
+    };
+
+    auto binds_non_head_var = [&](const MirBodyClause& bc, const std::unordered_set<std::string>& g) -> bool {
+        if (!can_existential_exit || head_vars.empty()) return false;
+        for (const auto& arg : bc.args) {
+            if (auto id = expr_as_simple_ident(arg)) {
+                if (id->rfind("__wild_", 0) == 0) continue;
+                if (!g.contains(*id) && !head_vars.contains(*id)) return true;
+            }
+        }
+        return false;
+    };
+
     // Exact branch-and-bound over all permutations for segments up to 7 clauses.
     if (n <= 7) {
         PlanScore best_score;
@@ -307,19 +347,30 @@ std::vector<std::size_t> plan_clause_segment(
         cur_order.reserve(n);
         std::vector<bool> used(n, false);
 
-        std::function<void(std::size_t, int, int, int, bool, const std::unordered_set<std::string>&)> dfs =
+        std::function<void(std::size_t, int, int, int, bool, bool, bool, const std::unordered_set<std::string>&)> dfs =
             [&](std::size_t depth, int cur_rows, int max_step, int sum_step, bool seen_delta,
-                const std::unordered_set<std::string>& grounded) {
+                bool seen_dynamic, bool has_live_non_head, const std::unordered_set<std::string>& grounded) {
                 if (max_step > best_score.max_step ||
                     (max_step == best_score.max_step && sum_step >= best_score.sum_step)) {
                     return;
                 }
                 if (depth == n) {
-                    best_score = PlanScore{max_step, sum_step};
-                    best_order = cur_order;
+                    int final_max = max_step;
+                    int final_sum = sum_step;
+                    if (can_existential_exit && has_live_non_head) {
+                        const int dup_head_cost = cur_rows + 4;
+                        final_max = std::max(final_max, dup_head_cost);
+                        final_sum += 4;
+                    }
+                    PlanScore cand{final_max, final_sum};
+                    if (cand < best_score) {
+                        best_score = cand;
+                        best_order = cur_order;
+                    }
                     return;
                 }
 
+                const bool head_done = all_head_grounded(grounded);
                 bool any_sched = false;
                 for (std::size_t c = 0; c < n; ++c) {
                     if (used[c]) continue;
@@ -327,12 +378,19 @@ std::vector<std::size_t> plan_clause_segment(
                     any_sched = true;
 
                     ClauseCostEstimate est =
-                estimate_clause_cost(seg[c], grounded, scc, mir, prior_recursive_rels);
+                        estimate_clause_cost(seg[c], grounded, scc, mir, prior_recursive_rels);
                     const bool is_delta_clause =
                         (seg[c].version == MirRelVersion::Delta) && est.is_dynamic;
                     int step_cost = 0;
+                    int sum_extra = 0;
                     int next_rows = cur_rows;
-                    if (depth == 0) {
+                    if (head_done) {
+                        // Pure existential semi-join suffix: short-circuits on the first witness
+                        // (<= 1 output per outer tuple, never multiplies head-table inserts).
+                        step_cost = cur_rows;
+                        next_rows = cur_rows;
+                        sum_extra = est.is_full_check ? 0 : std::max(1, (est.fanout + 1) / 3);
+                    } else if (depth == 0) {
                         // In a looping SCC with a non-closure Delta clause, scanning a static/Total
                         // relation first repeats the full outer scan every fixpoint iteration.
                         int rescan_pen =
@@ -346,17 +404,26 @@ std::vector<std::size_t> plan_clause_segment(
                         int eff_fanout = est.fanout;
                         // Avoid speculative 1-column EDB-EDB joins (e.g. actual_arg x formal_arg
                         // on arg-index, or dispatch_table x heap_type x vcall_in on type/sig)
-                        // before grounding with the rule's selective Delta clause.
+                        // before grounding with a dynamic relation or primary-key lookup.
                         if (has_non_closure_delta && !seen_delta && !est.is_dynamic &&
-                            est.eff_bound_cols == 1 && est.const_cols == 0) {
+                            est.eff_bound_cols == 1 && est.const_cols == 0 &&
+                            (!seen_dynamic || est.first_bound_col > 0)) {
                             eff_fanout += 22;
+                        }
+                        // Penalize disconnected Cartesian products scheduled AFTER expanding
+                        // non-head existential variables: doing so multiplies duplicate head
+                        // writes and prevents existential semi-join early-exit.
+                        if (can_existential_exit && has_live_non_head && est.eff_bound_cols == 0) {
+                            eff_fanout += 10;
                         }
                         step_cost = cur_rows + eff_fanout;
                         next_rows = std::max(0, step_cost - est.filter_drop);
                     }
 
                     int next_max = std::max(max_step, step_cost);
-                    int next_sum = sum_step + step_cost;
+                    int next_sum = sum_step + step_cost + sum_extra;
+                    const bool next_live_non_head =
+                        has_live_non_head || (!head_done && binds_non_head_var(seg[c], grounded));
 
                     std::unordered_set<std::string> next_grounded = grounded;
                     bind_clause_vars(seg[c], next_grounded);
@@ -364,7 +431,10 @@ std::vector<std::size_t> plan_clause_segment(
                     used[c] = true;
                     cur_order.push_back(c);
                     dfs(depth + 1, next_rows, next_max, next_sum,
-                        seen_delta || is_delta_clause, next_grounded);
+                        seen_delta || is_delta_clause,
+                        seen_dynamic || est.is_dynamic,
+                        next_live_non_head,
+                        next_grounded);
                     cur_order.pop_back();
                     used[c] = false;
                 }
@@ -378,7 +448,8 @@ std::vector<std::size_t> plan_clause_segment(
                         used[c] = true;
                         cur_order.push_back(c);
                         dfs(depth + 1, cur_rows + 50, std::max(max_step, cur_rows + 50),
-                            sum_step + cur_rows + 50, seen_delta, next_grounded);
+                            sum_step + cur_rows + 50, seen_delta, seen_dynamic,
+                            has_live_non_head, next_grounded);
                         cur_order.pop_back();
                         used[c] = false;
                         break;
@@ -386,7 +457,7 @@ std::vector<std::size_t> plan_clause_segment(
                 }
             };
 
-        dfs(0, 0, 0, 0, false, initial_grounded);
+        dfs(0, 0, 0, 0, false, false, false, initial_grounded);
         if (best_order.size() == n) {
             return best_order;
         }
@@ -398,7 +469,10 @@ std::vector<std::size_t> plan_clause_segment(
     order.reserve(n);
     std::unordered_set<std::string> grounded = initial_grounded;
     bool seen_delta = false;
+    bool seen_dynamic = false;
+    bool has_live_non_head = false;
     for (std::size_t step = 0; step < n; ++step) {
+        const bool head_done = all_head_grounded(grounded);
         int best_idx = -1;
         int best_cost = 1000000000;
         for (std::size_t c = 0; c < n; ++c) {
@@ -409,11 +483,18 @@ std::vector<std::size_t> plan_clause_segment(
             const bool is_delta_clause =
                 (seg[c].version == MirRelVersion::Delta) && est.is_dynamic;
             int cost = est.is_full_check ? -est.filter_drop : (est.fanout - est.filter_drop);
-            if (step == 0 && has_non_closure_delta && !is_delta_clause) {
+            if (head_done && !est.is_full_check) {
+                cost = std::max(1, (est.fanout + 1) / 3) - est.filter_drop;
+            } else if (step == 0 && has_non_closure_delta && !is_delta_clause) {
                 cost += 7;
             } else if (step > 0 && has_non_closure_delta && !seen_delta && !est.is_dynamic &&
-                       !est.is_full_check && est.eff_bound_cols == 1 && est.const_cols == 0) {
+                       !est.is_full_check && est.eff_bound_cols == 1 && est.const_cols == 0 &&
+                       (!seen_dynamic || est.first_bound_col > 0)) {
                 cost += 22;
+            }
+            if (!head_done && can_existential_exit && has_live_non_head &&
+                est.eff_bound_cols == 0 && !est.is_full_check) {
+                cost += 10;
             }
             if (cost < best_cost) {
                 best_cost = cost;
@@ -430,9 +511,14 @@ std::vector<std::size_t> plan_clause_segment(
         }
         std::size_t pick = static_cast<std::size_t>(best_idx);
         used[pick] = true;
-        if (seg[pick].version == MirRelVersion::Delta &&
-            scc.dynamic_relations.contains(seg[pick].rel)) {
-            seen_delta = true;
+        if (!head_done && binds_non_head_var(seg[pick], grounded)) {
+            has_live_non_head = true;
+        }
+        if (scc.dynamic_relations.contains(seg[pick].rel)) {
+            seen_dynamic = true;
+            if (seg[pick].version == MirRelVersion::Delta) {
+                seen_delta = true;
+            }
         }
         bind_clause_vars(seg[pick], grounded);
         order.push_back(pick);
@@ -614,6 +700,16 @@ void reorder_mir_joins(MirProgram& mir) {
     std::unordered_set<std::string> prior_recursive_rels;
     for (auto& scc : mir.sccs) {
         for (auto& rule : scc.rules) {
+            std::unordered_set<std::string> head_vars;
+            bool rule_single_set_head = false;
+            if (rule.heads.size() == 1 && !mir.relations.at(rule.heads[0].rel).is_lattice) {
+                rule_single_set_head = true;
+                for (const auto& arg : rule.heads[0].args) {
+                    for (const auto& fv : extract_free_vars(arg)) {
+                        head_vars.insert(fv);
+                    }
+                }
+            }
             std::unordered_set<std::string> grounded;
             std::size_t i = 0;
             while (i < rule.body.size()) {
@@ -634,11 +730,36 @@ void reorder_mir_joins(MirProgram& mir) {
                 if (j - i >= 2) {
                     std::vector<MirBodyClause> seg;
                     seg.reserve(j - i);
+                    std::unordered_set<std::string> grounded_after_seg = grounded;
                     for (std::size_t k = i; k < j; ++k) {
-                        seg.push_back(std::get<MirBodyClause>(rule.body[k]));
+                        const auto& bc = std::get<MirBodyClause>(rule.body[k]);
+                        seg.push_back(bc);
+                        for (const auto& v : mir_item_bound_vars(rule.body[k])) {
+                            grounded_after_seg.insert(v);
+                        }
                     }
-                    std::vector<std::size_t> best_perm =
-                        plan_clause_segment(seg, grounded, scc, mir, prior_recursive_rels);
+                    bool can_existential_exit =
+                        rule_single_set_head && !head_vars.empty() && !scc.is_looping;
+                    if (can_existential_exit) {
+                        for (const auto& hv : head_vars) {
+                            if (!grounded_after_seg.contains(hv)) {
+                                can_existential_exit = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (can_existential_exit) {
+                        for (std::size_t k = j; k < rule.body.size(); ++k) {
+                            if (const auto* agg = std::get_if<HirAggClause>(&rule.body[k])) {
+                                if (!agg->is_negation) {
+                                    can_existential_exit = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    std::vector<std::size_t> best_perm = plan_clause_segment(
+                        seg, grounded, scc, mir, prior_recursive_rels, head_vars, can_existential_exit);
                     std::vector<MirBodyClause> ordered;
                     ordered.reserve(seg.size());
                     for (std::size_t pick : best_perm) {
@@ -892,6 +1013,35 @@ void fuse_scc_common_prefixes(MirProgram& mir) {
 
         for (auto& [key, indices] : buckets) {
             if (indices.size() < 2) {
+                continue;
+            }
+            // When > 3 rules share an unindexed sequential scan prefix (e.g. `var_pts_delta`),
+            // fusing all of them into one giant loop creates severe register spilling and L1
+            // hash-table thrashing across distinct inner EDB probes. Sub-group by the second
+            // clause's `(rel, key_cols)` so rules sharing the same inner probe stay fused while
+            // unrelated rules execute in tight L1-resident loops!
+            if (key.key_cols.empty() && indices.size() > 3) {
+                using SubKey = std::pair<std::string, std::vector<std::size_t>>;
+                std::map<SubKey, std::vector<std::size_t>> sub_buckets;
+                for (std::size_t r_idx : indices) {
+                    const auto& rule = scc.rules[r_idx];
+                    if (rule.body.size() >= 2) {
+                        if (const auto* bc1 = std::get_if<MirBodyClause>(&rule.body[1])) {
+                            sub_buckets[SubKey{bc1->rel, bc1->index.key_cols}].push_back(r_idx);
+                        }
+                    }
+                }
+                for (auto& [sk, sub_indices] : sub_buckets) {
+                    (void)sk;
+                    if (sub_indices.size() < 2) continue;
+                    PrefixFusionGroup grp;
+                    grp.shared_prefix = std::get<MirBodyClause>(scc.rules[sub_indices[0]].body[0]);
+                    grp.rule_indices = sub_indices;
+                    for (std::size_t r_idx : sub_indices) {
+                        scc.rules[r_idx].is_fused_member = true;
+                    }
+                    scc.fusion_groups.push_back(std::move(grp));
+                }
                 continue;
             }
             PrefixFusionGroup grp;

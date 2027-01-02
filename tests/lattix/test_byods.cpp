@@ -1479,6 +1479,118 @@ void test_parallel_providers_stress() {
     }
 }
 
+void test_v4_default_ds_policies_and_views() {
+    using Tup3 = std::tuple<uint32_t, int32_t, int32_t>;
+
+    // 1. direct_total (serial & parallel, multi-wave, no total_.vec)
+    {
+        default_ds<Tup3, false, direct_total>::RelType rel;
+        for (uint32_t i = 0; i < 500; ++i) {
+            CHECK(rel.insert(Tup3{i, static_cast<int32_t>(i % 7), 1}));
+            CHECK(!rel.insert(Tup3{i, static_cast<int32_t>(i % 7), 1}));
+        }
+        rel.update_indices();
+        CHECK(rel.size() == 500);
+        CHECK(rel.contains(Tup3{42u, 0, 1}));
+        CHECK(!rel.contains(Tup3{42u, 1, 1}));
+
+        std::size_t scanned = 0;
+        rel.total_view<>().for_each_tuple([&](const Tup3&) { ++scanned; });
+        CHECK(scanned == 500);
+
+        std::size_t early = 0;
+        CHECK(for_each_tuple_until_view(rel.total_view<>(), [&](const Tup3&) {
+            ++early;
+            return early == 25;
+        }));
+        CHECK(early == 25);
+        CHECK(rel.to_vec().size() == 500);
+    }
+    {
+        default_ds<Tup3, true, direct_total>::RelType par_rel;
+        lattix::ThreadPool::global().parallel_for(
+            0, 1000,
+            [&](std::size_t wid, std::size_t i) {
+                par_rel.insert_lockfree(wid, Tup3{static_cast<uint32_t>(i), static_cast<int32_t>(i % 5), 1});
+                par_rel.insert_lockfree(wid, Tup3{static_cast<uint32_t>(i), static_cast<int32_t>(i % 5), 1});
+            },
+            16);
+        par_rel.update_indices();
+        CHECK(par_rel.size() == 1000);
+        // Second wave into direct_total (like SCC 36 appending to SCC 35's not_fsa_tr)
+        lattix::ThreadPool::global().parallel_for(
+            500, 1500,
+            [&](std::size_t wid, std::size_t i) {
+                par_rel.insert_lockfree(wid, Tup3{static_cast<uint32_t>(i), static_cast<int32_t>(i % 5), 1});
+            },
+            16);
+        par_rel.update_indices();
+        CHECK(par_rel.size() == 1500);
+        CHECK(par_rel.contains(Tup3{1499u, 4, 1}));
+
+        std::atomic<uint64_t> sum{0};
+        parallel_for_view(par_rel.total_view<>(), [&](std::size_t, const Tup3& t) {
+            sum.fetch_add(std::get<0>(t), std::memory_order_relaxed);
+        });
+        CHECK(sum.load() == 1499ULL * 1500ULL / 2ULL);
+    }
+
+    // 2. no_total_vec + delta_only_index_cols + filtered_index_cols + parallel_for_view_key + for_each_until_view
+    {
+        using Rel = default_ds<
+            Tup3, true, direct_dedup, no_total_vec,
+            delta_only_index_cols<0>,
+            filtered_index_cols<index_cols<2>, 0, 1LL>>::RelType;
+        Rel rel;
+        for (uint32_t i = 0; i < 600; ++i) {
+            rel.insert(Tup3{i, static_cast<int32_t>(i * 2), static_cast<int32_t>(i % 2)});
+        }
+        CHECK(rel.merge_delta());
+        CHECK(rel.size() == 600);
+
+        // delta_only_index_cols<0> serves Delta lookups
+        std::size_t d_hits = 0;
+        rel.delta_view<0>().for_each(std::tuple<uint32_t>{10u}, [&](const auto& v) {
+            CHECK(std::get<0>(v) == 20 && std::get<1>(v) == 0);
+            ++d_hits;
+        });
+        CHECK(d_hits == 1);
+
+        // Merge Delta -> Total; filtered_index_cols<index_cols<2>, 0, 1LL> only retains col2 == 1!
+        CHECK(!rel.merge_delta());
+        CHECK(rel.size() == 600);
+        std::atomic<uint64_t> hot_cnt{0};
+        parallel_for_view_key(
+            rel.total_view<2>(), std::tuple<int32_t>{1},
+            [&](std::size_t, const auto&) { hot_cnt.fetch_add(1, std::memory_order_relaxed); },
+            64);
+        CHECK(hot_cnt.load() == 300);
+        // Key 0 was filtered out of the constant-filtered total index
+        std::size_t zero_hits = 0;
+        rel.total_view<2>().for_each(std::tuple<int32_t>{0}, [&](const auto&) { ++zero_hits; });
+        CHECK(zero_hits == 0);
+
+        // CombinedView::parallel_for_each + for_each_until_view across Total U Delta
+        for (uint32_t i = 600; i < 1000; ++i) {
+            rel.insert(Tup3{i, static_cast<int32_t>(i * 2), 1});
+        }
+        CHECK(rel.merge_delta());
+        std::atomic<uint64_t> comb_cnt{0};
+        parallel_for_view_key(
+            rel.combined_view<2>(), std::tuple<int32_t>{1},
+            [&](std::size_t, const auto&) { comb_cnt.fetch_add(1, std::memory_order_relaxed); },
+            64);
+        CHECK(comb_cnt.load() == 700);
+
+        std::size_t stop_cnt = 0;
+        CHECK(for_each_until_view(rel.combined_view<2>(), std::tuple<int32_t>{1}, [&](const auto&) {
+            ++stop_cnt;
+            return stop_cnt == 15;
+        }));
+        CHECK(stop_cnt == 15);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1494,6 +1606,7 @@ int main() {
     test_btree_rel_covering_and_wcoj();
     test_simulated_seminaive_fixpoint_equivalence();
     test_parallel_providers_stress();
+    test_v4_default_ds_policies_and_views();
 
     std::cout << "lattix.byods PASS (" << g_assertions.load() << " assertions verified)\n";
     return 0;

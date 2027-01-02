@@ -1111,6 +1111,190 @@ void test_lattices() {
     }
 }
 
+// ============================================================================
+// 9. Perf-v4 Runtime Primitives: parallel_for_key, 2-tier ChunkedMultiMap,
+//    for_each_until, FlatHashSet::insert_bool / for_each_fast_until / parallel_for_each,
+//    PartitionedDelta::has_any, ThreadPool::is_parallel_context, multi-arity TupleHash
+// ============================================================================
+void test_v4_runtime_primitives() {
+    auto& pool = lattix::ThreadPool::global();
+    CHECK(!lattix::ThreadPool::is_parallel_context());
+
+    // 1. ThreadPool::is_parallel_context() inside parallel_for
+    {
+        std::atomic<size_t> in_ctx{0};
+        pool.parallel_for(0, 64, [&](size_t, size_t) {
+            if (lattix::ThreadPool::is_parallel_context()) {
+                in_ctx.fetch_add(1, std::memory_order_relaxed);
+            }
+        }, 1);
+        CHECK(in_ctx.load() == 64);
+        CHECK(!lattix::ThreadPool::is_parallel_context());
+    }
+
+    // 2. PartitionedDelta::has_any() + O(1) empty fast path
+    {
+        lattix::PartitionedDelta<uint32_t, 16> pd(4);
+        CHECK(!pd.has_any());
+        CHECK(pd.empty());
+        CHECK(pd.total_size() == 0);
+        pd.push(0, 42u);
+        CHECK(pd.has_any());
+        CHECK(!pd.empty());
+        CHECK(pd.total_size() == 1);
+        pd.clear();
+        CHECK(!pd.has_any());
+        CHECK(pd.empty());
+        CHECK(pd.total_size() == 0);
+    }
+
+    // 3. FlatHashSet::insert_bool, for_each_fast, for_each_fast_until, parallel_for_each
+    {
+        lattix::FlatHashSet<std::tuple<uint32_t, uint32_t, uint32_t>> s;
+        for (uint32_t i = 0; i < 600; ++i) {
+            CHECK(s.insert_bool(std::tuple<uint32_t, uint32_t, uint32_t>{i, i * 2, i * 3}));
+            CHECK(!s.insert_bool(std::tuple<uint32_t, uint32_t, uint32_t>{i, i * 2, i * 3}));
+        }
+        CHECK(s.size() == 600);
+
+        size_t fast_cnt = 0;
+        s.for_each_fast([&](const auto&) { ++fast_cnt; });
+        CHECK(fast_cnt == 600);
+
+        size_t early_cnt = 0;
+        bool stopped = s.for_each_fast_until([&](const auto&) {
+            ++early_cnt;
+            return early_cnt == 17;
+        });
+        CHECK(stopped && early_cnt == 17);
+
+        size_t never_cnt = 0;
+        bool not_stopped = s.for_each_fast_until([&](const auto&) {
+            ++never_cnt;
+            return false;
+        });
+        CHECK(!not_stopped && never_cnt == 600);
+
+        std::atomic<uint64_t> par_sum{0};
+        s.parallel_for_each(pool, [&](size_t, const auto& t) {
+            par_sum.fetch_add(std::get<0>(t), std::memory_order_relaxed);
+        }, 64);
+        CHECK(par_sum.load() == 599ULL * 600ULL / 2ULL);
+    }
+
+    // 4. ChunkedMultiMap: build_bulk (n=0,1,40,400), 2-tier SmallChunk->BigChunk promotion,
+    //    for_each_until, parallel_for_key (serial fallback, flat CSR, chunked, mixed), merge_from_filtered
+    {
+        using MM = lattix::ChunkedMultiMap<uint32_t, std::tuple<uint32_t, uint32_t>>;
+        MM mm;
+
+        // build_bulk n=0, n=1, n=40 (<=64 stack path), n=400 (general CSR path)
+        mm.build_bulk(0, [](size_t) { return 0u; }, [](size_t) { return std::tuple{0u, 0u}; });
+        CHECK(mm.empty());
+
+        mm.build_bulk(1, [](size_t) { return 7u; }, [](size_t) { return std::tuple{1u, 2u}; });
+        CHECK(mm.size() == 1 && mm.key_count() == 1);
+
+        mm.build_bulk(
+            40,
+            [](size_t i) { return static_cast<uint32_t>(i % 5); },
+            [](size_t i) { return std::tuple{static_cast<uint32_t>(i), static_cast<uint32_t>(i * 10)}; });
+        CHECK(mm.size() == 40 && mm.key_count() == 5);
+
+        // Hot flat CSR bucket (key 4 has 1200 values) + small bucket (key 9 has 10 values)
+        std::vector<std::pair<uint32_t, std::tuple<uint32_t, uint32_t>>> rows;
+        for (uint32_t i = 0; i < 1200; ++i) rows.push_back({4u, {i, i + 1}});
+        for (uint32_t i = 0; i < 10; ++i) rows.push_back({9u, {i, i + 1}});
+        mm.build_bulk(rows.size(), [&](size_t i) { return rows[i].first; }, [&](size_t i) { return rows[i].second; });
+        CHECK(mm.size() == 1210);
+
+        // parallel_for_key on small bucket (<256 -> serial fallback)
+        std::atomic<uint64_t> small_sum{0};
+        mm.parallel_for_key(9u, pool, [&](size_t, const auto& v) {
+            small_sum.fetch_add(std::get<0>(v), std::memory_order_relaxed);
+        }, 256);
+        CHECK(small_sum.load() == 45);
+
+        // parallel_for_key on flat CSR hot bucket (>=256)
+        std::atomic<uint64_t> flat_sum{0};
+        mm.parallel_for_key(4u, pool, [&](size_t, const auto& v) {
+            flat_sum.fetch_add(std::get<0>(v), std::memory_order_relaxed);
+        }, 256);
+        CHECK(flat_sum.load() == 1199ULL * 1200ULL / 2ULL);
+
+        // Append 500 more values to key 4 (mixed flat CSR + SmallChunk + BigChunk promotion!)
+        // and 600 values to brand-new key 5 (pure chunked SmallChunk -> BigChunk chain!)
+        for (uint32_t i = 1200; i < 1700; ++i) mm.insert(4u, std::tuple{i, i + 1});
+        for (uint32_t i = 0; i < 600; ++i) mm.insert(5u, std::tuple{i, i + 1});
+
+        std::atomic<uint64_t> mixed_sum{0};
+        mm.parallel_for_key(4u, pool, [&](size_t, const auto& v) {
+            mixed_sum.fetch_add(std::get<0>(v), std::memory_order_relaxed);
+        }, 256);
+        CHECK(mixed_sum.load() == 1699ULL * 1700ULL / 2ULL);
+
+        std::atomic<uint64_t> chunked_sum{0};
+        mm.parallel_for_key(5u, pool, [&](size_t, const auto& v) {
+            chunked_sum.fetch_add(std::get<0>(v), std::memory_order_relaxed);
+        }, 256);
+        CHECK(chunked_sum.load() == 599ULL * 600ULL / 2ULL);
+
+        // Missing key is a no-op
+        size_t missing_hits = 0;
+        mm.parallel_for_key(999u, pool, [&](size_t, const auto&) { ++missing_hits; }, 16);
+        CHECK(missing_hits == 0);
+
+        // for_each_until stops early across flat + 2-tier chunks
+        size_t visited = 0;
+        CHECK(mm.for_each_until(4u, [&](const auto& v) {
+            ++visited;
+            return std::get<0>(v) == 1350u;
+        }));
+        CHECK(visited == 1351);
+
+        visited = 0;
+        CHECK(!mm.for_each_until(5u, [&](const auto&) {
+            ++visited;
+            return false;
+        }));
+        CHECK(visited == 600);
+
+        // Copy constructor preserves all values across flat + SmallChunk + BigChunk
+        MM mm_copy(mm);
+        CHECK(mm_copy.size() == mm.size());
+        uint64_t copy_sum = 0;
+        for (const auto& v : mm_copy.get(5u)) copy_sum += std::get<0>(v);
+        CHECK(copy_sum == 599ULL * 600ULL / 2ULL);
+
+        // merge_from_filtered keeps only matching keys and empties source
+        MM dst;
+        dst.merge_from_filtered(mm_copy, [](uint32_t k) { return k == 5u || k == 9u; });
+        CHECK(mm_copy.empty());
+        CHECK(dst.key_count() == 2 && dst.size() == 610);
+        CHECK(!dst.contains_key(4u) && dst.contains_key(5u) && dst.contains_key(9u));
+    }
+
+    // 5. Multi-arity TupleHash consistency (5-tuple and 8-tuple fast int32s)
+    {
+        using T5 = std::tuple<int32_t, int32_t, int32_t, int32_t, int32_t>;
+        lattix::FlatHashSet<T5> s5;
+        for (int32_t i = 0; i < 100; ++i) {
+            CHECK(s5.insert_bool(T5{i, i + 1, i + 2, i + 3, i + 4}));
+        }
+        CHECK(s5.size() == 100);
+        CHECK(s5.contains(T5{50, 51, 52, 53, 54}));
+        CHECK(!s5.contains(T5{50, 51, 52, 53, 55}));
+
+        using T8 = std::tuple<int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t>;
+        lattix::FlatHashSet<T8> s8;
+        for (int32_t i = 0; i < 100; ++i) {
+            CHECK(s8.insert_bool(T8{4, i, i * 2, i * 3, i * 4, i % 7, i % 3, i * 5}));
+        }
+        CHECK(s8.size() == 100);
+        CHECK(s8.contains(T8{4, 10, 20, 30, 40, 3, 1, 50}));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1122,6 +1306,7 @@ int main() {
     test_aggregators();
     test_timing_and_extract();
     test_lattices();
+    test_v4_runtime_primitives();
 
     std::cout << "lattix_test_runtime_lattice: SIMD=" << lattix::simd::active_simd_backend()
               << ", assertions=" << g_assertions

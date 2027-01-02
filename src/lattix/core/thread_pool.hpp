@@ -18,6 +18,9 @@
 
 namespace lattix {
 
+// Sentinel worker ID indicating guaranteed single-threaded execution (serial fast path).
+inline constexpr size_t kSerialWorkerId = static_cast<size_t>(-1);
+
 namespace detail {
 
 [[nodiscard]] inline size_t resolve_default_num_threads() noexcept {
@@ -89,6 +92,10 @@ public:
 
     [[nodiscard]] static size_t current_worker_id() noexcept {
         return tls_worker_id_;
+    }
+
+    [[nodiscard]] static bool is_parallel_context() noexcept {
+        return tls_in_flat_job_ || tls_worker_id_ != 0;
     }
 
     // Parallel chunked loop: invokes `fn(worker_id, chunk_begin, chunk_end)`

@@ -269,42 +269,12 @@ struct Hash<std::tuple<Ts...>> {
                 uint64_t h1 = static_cast<uint64_t>(hash_value(std::get<1>(t)));
                 return static_cast<size_t>(fx2_finish((h0 * kFx2Mult + h1) * kFx2Mult));
             }
-        } else if constexpr (sizeof...(Ts) == 3) {
-            using T0 = std::tuple_element_t<0, std::tuple<Ts...>>;
-            using T1 = std::tuple_element_t<1, std::tuple<Ts...>>;
-            using T2 = std::tuple_element_t<2, std::tuple<Ts...>>;
-            if constexpr (detail::kIsFastInt64<T0> && detail::kIsFastInt64<T1> &&
-                          detail::kIsFastInt64<T2>) {
-                uint64_t h = detail::to_u64_bits(std::get<0>(t)) * kFx2Mult;
-                h = (h + detail::to_u64_bits(std::get<1>(t))) * kFx2Mult;
-                h = (h + detail::to_u64_bits(std::get<2>(t))) * kFx2Mult;
-                return static_cast<size_t>(fx2_finish(h));
-            } else {
-                FxHasher hasher;
-                std::apply([&](const auto&... elems) {
-                    (hasher.write_u64(static_cast<uint64_t>(hash_value(elems))), ...);
-                }, t);
-                return static_cast<size_t>(hasher.finish());
-            }
-        } else if constexpr (sizeof...(Ts) == 4) {
-            using T0 = std::tuple_element_t<0, std::tuple<Ts...>>;
-            using T1 = std::tuple_element_t<1, std::tuple<Ts...>>;
-            using T2 = std::tuple_element_t<2, std::tuple<Ts...>>;
-            using T3 = std::tuple_element_t<3, std::tuple<Ts...>>;
-            if constexpr (detail::kIsFastInt64<T0> && detail::kIsFastInt64<T1> &&
-                          detail::kIsFastInt64<T2> && detail::kIsFastInt64<T3>) {
-                uint64_t h = detail::to_u64_bits(std::get<0>(t)) * kFx2Mult;
-                h = (h + detail::to_u64_bits(std::get<1>(t))) * kFx2Mult;
-                h = (h + detail::to_u64_bits(std::get<2>(t))) * kFx2Mult;
-                h = (h + detail::to_u64_bits(std::get<3>(t))) * kFx2Mult;
-                return static_cast<size_t>(fx2_finish(h));
-            } else {
-                FxHasher hasher;
-                std::apply([&](const auto&... elems) {
-                    (hasher.write_u64(static_cast<uint64_t>(hash_value(elems))), ...);
-                }, t);
-                return static_cast<size_t>(hasher.finish());
-            }
+        } else if constexpr (sizeof...(Ts) >= 3 && (detail::kIsFastInt64<Ts> && ...)) {
+            uint64_t h = 0;
+            std::apply([&](const auto&... elems) {
+                ((h = (h + detail::to_u64_bits(elems)) * kFx2Mult), ...);
+            }, t);
+            return static_cast<size_t>(fx2_finish(h));
         } else {
             FxHasher hasher;
             std::apply([&](const auto&... elems) {

@@ -55,22 +55,33 @@ public:
 
     void reset_workers(size_t num_workers) {
         workers_.assign(std::max<size_t>(1, num_workers), WorkerBuckets{});
+        has_any_.store(false, std::memory_order_relaxed);
     }
 
     [[nodiscard]] size_t num_workers() const noexcept { return workers_.size(); }
     [[nodiscard]] static constexpr size_t num_partitions() noexcept { return NumPartitions; }
+
+    [[nodiscard]] bool has_any() const noexcept {
+        return has_any_.load(std::memory_order_acquire);
+    }
+
+    void mark_drained() noexcept {
+        has_any_.store(false, std::memory_order_relaxed);
+    }
 
     // Lock-free worker-local push partitioned by Hasher{}(t).
     void push(size_t worker_id, const Tuple& t) {
         const size_t wid = worker_id < workers_.size() ? worker_id : (worker_id % workers_.size());
         const size_t part = partition_of_hash(hasher_(t));
         workers_[wid].buckets[part].push_back(t);
+        note_push();
     }
 
     void push(size_t worker_id, Tuple&& t) {
         const size_t wid = worker_id < workers_.size() ? worker_id : (worker_id % workers_.size());
         const size_t part = partition_of_hash(hasher_(t));
         workers_[wid].buckets[part].push_back(std::move(t));
+        note_push();
     }
 
     template <typename... Args>
@@ -84,23 +95,27 @@ public:
         const size_t wid = worker_id < workers_.size() ? worker_id : (worker_id % workers_.size());
         const size_t part = partition_of_hash(key_hash);
         workers_[wid].buckets[part].push_back(t);
+        note_push();
     }
 
     void push_with_hash(size_t worker_id, size_t key_hash, Tuple&& t) {
         const size_t wid = worker_id < workers_.size() ? worker_id : (worker_id % workers_.size());
         const size_t part = partition_of_hash(key_hash);
         workers_[wid].buckets[part].push_back(std::move(t));
+        note_push();
     }
 
     // Lock-free push directly to an already-computed partition index.
     void push_to_part(size_t worker_id, size_t part, const Tuple& t) {
         const size_t wid = worker_id < workers_.size() ? worker_id : (worker_id % workers_.size());
         workers_[wid].buckets[part].push_back(t);
+        note_push();
     }
 
     void push_to_part(size_t worker_id, size_t part, Tuple&& t) {
         const size_t wid = worker_id < workers_.size() ? worker_id : (worker_id % workers_.size());
         workers_[wid].buckets[part].push_back(std::move(t));
+        note_push();
     }
 
     // Lock-free push returning the resulting worker-local bucket size (for bounded batch spills).
@@ -108,6 +123,7 @@ public:
         const size_t wid = worker_id < workers_.size() ? worker_id : (worker_id % workers_.size());
         auto& vec = workers_[wid].buckets[part];
         vec.push_back(t);
+        note_push();
         return vec.size();
     }
 
@@ -145,38 +161,53 @@ public:
     }
 
     void clear() noexcept {
+        if (!has_any_.load(std::memory_order_acquire)) return;
         for (auto& wb : workers_) {
             for (auto& b : wb.buckets) {
                 b.clear();
             }
         }
+        has_any_.store(false, std::memory_order_relaxed);
     }
 
     [[nodiscard]] size_t total_size() const noexcept {
+        if (!has_any_.load(std::memory_order_acquire)) return 0;
         size_t n = 0;
         for (const auto& wb : workers_) {
             for (const auto& b : wb.buckets) {
                 n += b.size();
             }
         }
+        if (n == 0) {
+            has_any_.store(false, std::memory_order_relaxed);
+        }
         return n;
     }
 
     [[nodiscard]] bool empty() const noexcept {
+        if (!has_any_.load(std::memory_order_acquire)) return true;
         for (const auto& wb : workers_) {
             for (const auto& b : wb.buckets) {
                 if (!b.empty()) return false;
             }
         }
+        has_any_.store(false, std::memory_order_relaxed);
         return true;
     }
 
 private:
+    void note_push() noexcept {
+        if (!has_any_.load(std::memory_order_relaxed)) {
+            has_any_.store(true, std::memory_order_relaxed);
+        }
+    }
+
     struct alignas(64) WorkerBuckets {
         std::array<std::vector<Tuple>, NumPartitions> buckets{};
     };
 
     std::vector<WorkerBuckets> workers_;
+    alignas(64) mutable std::atomic<bool> has_any_{false};
     [[no_unique_address]] Hasher hasher_{};
 };
 

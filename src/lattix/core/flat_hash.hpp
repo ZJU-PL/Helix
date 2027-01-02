@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lattix/core/hash.hpp"
+#include "lattix/core/thread_pool.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -274,9 +275,9 @@ private:
     [[no_unique_address]] Hasher hasher_{};
     [[no_unique_address]] KeyEq eq_{};
 
-    void set_ctrl(size_t idx, uint8_t tag) noexcept {
+    LATTIX_FORCE_INLINE void set_ctrl(size_t idx, uint8_t tag) noexcept {
         ctrl_[idx] = tag;
-        if (idx < detail::kGroupWidth) {
+        if (idx < detail::kGroupWidth) [[unlikely]] {
             ctrl_[cap_ + idx] = tag;
         }
     }
@@ -823,9 +824,9 @@ private:
     [[no_unique_address]] Hasher hasher_{};
     [[no_unique_address]] KeyEq eq_{};
 
-    void set_ctrl(size_t idx, uint8_t tag) noexcept {
+    LATTIX_FORCE_INLINE void set_ctrl(size_t idx, uint8_t tag) noexcept {
         ctrl_[idx] = tag;
-        if (idx < detail::kGroupWidth) {
+        if (idx < detail::kGroupWidth) [[unlikely]] {
             ctrl_[cap_ + idx] = tag;
         }
     }
@@ -1353,6 +1354,154 @@ public:
         return insert_with_hash(std::move(key), h);
     }
 
+    template <typename KeyArg>
+    [[nodiscard]] LATTIX_NOINLINE bool insert_bool_slow(KeyArg&& key, size_t h) {
+        auto [idx, is_new] = find_or_prepare_insert(key, h);
+        if (!is_new) return false;
+        const bool was_empty = (ctrl_[idx] == detail::kCtrlEmpty);
+        std::construct_at(slots_ + idx, std::forward<KeyArg>(key));
+        set_ctrl(idx, detail::h2_tag(h));
+        ++size_;
+        if (was_empty) --growth_left_;
+        return true;
+    }
+
+    template <typename KeyArg>
+    [[nodiscard]] LATTIX_NOINLINE bool insert_bool_overflow(
+        KeyArg&& key, size_t h, uint8_t h2, size_t pos) {
+        (void)h;
+        const size_t mask = cap_ - 1;
+        size_t step = detail::kGroupWidth;
+        pos = (pos + step) & mask;
+        while (true) {
+            detail::CtrlGroup grp(ctrl_ + pos);
+            auto m = grp.match_h2(h2);
+            while (m) {
+                const size_t idx = (pos + m.lowest_set()) & mask;
+                if (eq_(slots_[idx], key)) {
+                    return false;
+                }
+                m.clear_lowest();
+            }
+            auto em = grp.match_empty_or_deleted();
+            if (em) [[likely]] {
+                const size_t idx = (pos + em.lowest_set()) & mask;
+                std::construct_at(slots_ + idx, std::forward<KeyArg>(key));
+                set_ctrl(idx, h2);
+                ++size_;
+                --growth_left_;
+                return true;
+            }
+            step += detail::kGroupWidth;
+            pos = (pos + step) & mask;
+        }
+    }
+
+    // Ultra-tight inline fast-path insert returning bool only (zero iterator construction,
+    // zero stack spills on duplicate hits or group-0 fresh inserts; cold rehash/overflow
+    // strictly out-of-line).
+    template <typename KeyArg>
+    [[nodiscard]] LATTIX_FORCE_INLINE bool insert_bool_with_hash(KeyArg&& key, size_t h) {
+        if (growth_left_ == 0 || has_tombstones_) [[unlikely]] {
+            return insert_bool_slow(std::forward<KeyArg>(key), h);
+        }
+        const size_t mask = cap_ - 1;
+        const uint8_t h2 = detail::h2_tag(h);
+        const size_t pos = detail::h1_index(h) & mask;
+        const detail::CtrlGroup grp(ctrl_ + pos);
+        auto m = grp.match_h2(h2);
+        if (m) {
+            do {
+                const size_t idx = (pos + m.lowest_set()) & mask;
+                if (eq_(slots_[idx], key)) [[likely]] {
+                    return false;
+                }
+                m.clear_lowest();
+            } while (m);
+        }
+        auto em = grp.match_empty_or_deleted();
+        if (em) [[likely]] {
+            const size_t idx = (pos + em.lowest_set()) & mask;
+            std::construct_at(slots_ + idx, std::forward<KeyArg>(key));
+            set_ctrl(idx, h2);
+            ++size_;
+            --growth_left_;
+            return true;
+        }
+        return insert_bool_overflow(std::forward<KeyArg>(key), h, h2, pos);
+    }
+
+    template <typename KeyArg>
+    [[nodiscard]] LATTIX_FORCE_INLINE bool insert_bool(KeyArg&& key) {
+        const size_t h = hasher_(key);
+        return insert_bool_with_hash(std::forward<KeyArg>(key), h);
+    }
+
+    // Aligned SIMD group-stride full scan (8x fewer ctrl loads than iterator++).
+    template <typename Fn>
+    LATTIX_FORCE_INLINE void for_each_fast(Fn&& fn) const {
+        if (size_ == 0) return;
+        const uint8_t* c = ctrl_;
+        const K* s = slots_;
+        const size_t cap = cap_;
+        for (size_t base = 0; base < cap; base += detail::kGroupWidth) {
+            detail::CtrlGroup grp(c + base);
+            auto full = grp.match_full();
+            while (full) {
+                fn(s[base + full.lowest_set()]);
+                full.clear_lowest();
+            }
+        }
+    }
+
+    // Early-exit aligned SIMD group-stride scan (stops immediately when `fn` returns true).
+    template <typename Fn>
+    LATTIX_FORCE_INLINE bool for_each_fast_until(Fn&& fn) const {
+        if (size_ == 0) return false;
+        const uint8_t* c = ctrl_;
+        const K* s = slots_;
+        const size_t cap = cap_;
+        for (size_t base = 0; base < cap; base += detail::kGroupWidth) {
+            detail::CtrlGroup grp(c + base);
+            auto full = grp.match_full();
+            while (full) {
+                if (fn(s[base + full.lowest_set()])) return true;
+                full.clear_lowest();
+            }
+        }
+        return false;
+    }
+
+    // Zero-copy parallel group-stride full scan over all populated slots.
+    template <typename Fn>
+    void parallel_for_each(ThreadPool& pool, Fn&& fn, size_t min_par_size = 128) const {
+        if (size_ == 0) return;
+        if (size_ < min_par_size || pool.num_threads() <= 1) {
+            const size_t wid = ThreadPool::is_parallel_context() ? ThreadPool::current_worker_id()
+                                                                 : kSerialWorkerId;
+            for_each_fast([&](const K& k) { fn(wid, k); });
+            return;
+        }
+        const uint8_t* c = ctrl_;
+        const K* s = slots_;
+        const size_t num_groups = cap_ / detail::kGroupWidth;
+        const size_t grain = std::max<size_t>(8, num_groups / (pool.num_threads() * 8));
+        pool.parallel_for_chunks(
+            0, num_groups,
+            [&](size_t wid, size_t gb, size_t ge) {
+                for (size_t g = gb; g < ge; ++g) {
+                    const size_t base = g * detail::kGroupWidth;
+                    detail::CtrlGroup grp(c + base);
+                    auto full = grp.match_full();
+                    while (full) {
+                        fn(wid, s[base + full.lowest_set()]);
+                        full.clear_lowest();
+                    }
+                }
+            },
+            grain);
+    }
+
     // Fast insert when caller guarantees `key` is NOT already present in the set.
     template <typename KeyArg>
     void insert_unique_unchecked_with_hash(KeyArg&& key, size_t h) {
@@ -1405,10 +1554,18 @@ namespace detail {
 template <typename V>
 [[nodiscard]] consteval size_t default_chunk_cap() noexcept {
     constexpr size_t sz = sizeof(V) > 0 ? sizeof(V) : 1;
-    constexpr size_t target = 64 / sz;
+    constexpr size_t target = 32 / sz;
     if constexpr (target < 4) return 4;
-    else if constexpr (target > 16) return 16;
+    else if constexpr (target > 8) return 8;
     else return target;
+}
+
+template <typename V, size_t SmallCap>
+[[nodiscard]] consteval size_t default_big_chunk_cap() noexcept {
+    constexpr size_t sz = sizeof(V) > 0 ? sizeof(V) : 1;
+    constexpr size_t target = 256 / sz;
+    constexpr size_t clamped = (target < 16) ? 16 : ((target > 64) ? 64 : target);
+    return clamped > SmallCap ? clamped : (SmallCap * 4);
 }
 
 } // namespace detail
@@ -1421,37 +1578,61 @@ template <
     size_t ChunkCap = detail::default_chunk_cap<V>()>
 class ChunkedMultiMap {
 public:
-    static constexpr uint32_t kNullChunk = UINT32_MAX;
-    static constexpr size_t kChunksPerSlab = 128;
+    static constexpr size_t kSmallCap = ChunkCap;
+    static constexpr size_t kBigCap = detail::default_big_chunk_cap<V, ChunkCap>();
+    static constexpr size_t kChunksPerSlab = 256;
 
     using key_type = K;
     using value_type = V;
 
 private:
-    struct Chunk {
-        uint32_t next = kNullChunk;
+    struct ChunkHeader {
+        ChunkHeader* next = nullptr;
         uint32_t count = 0;
-        alignas(V) std::byte storage[ChunkCap * sizeof(V)];
+        uint32_t cap = 0;
 
-        [[nodiscard]] V* elems() noexcept {
-            return std::launder(reinterpret_cast<V*>(storage));
+        static constexpr size_t kElemsOffset =
+            (16 + alignof(V) - 1) & ~(alignof(V) - 1);
+
+        [[nodiscard]] LATTIX_FORCE_INLINE V* elems() noexcept {
+            return std::launder(reinterpret_cast<V*>(reinterpret_cast<std::byte*>(this) + kElemsOffset));
         }
-        [[nodiscard]] const V* elems() const noexcept {
-            return std::launder(reinterpret_cast<const V*>(storage));
+        [[nodiscard]] LATTIX_FORCE_INLINE const V* elems() const noexcept {
+            return std::launder(reinterpret_cast<const V*>(reinterpret_cast<const std::byte*>(this) + kElemsOffset));
         }
     };
+    static_assert(sizeof(ChunkHeader) == 16);
+
+    template <size_t Cap>
+    struct alignas(alignof(V) > alignof(ChunkHeader) ? alignof(V) : alignof(ChunkHeader)) TypedChunk {
+        ChunkHeader hdr{};
+        alignas(V) std::byte storage[Cap * sizeof(V)];
+    };
+
+    using SmallChunk = TypedChunk<kSmallCap>;
+    using BigChunk = TypedChunk<kBigCap>;
+    static_assert(offsetof(SmallChunk, hdr) == 0);
+    static_assert(offsetof(BigChunk, hdr) == 0);
+    static_assert(offsetof(SmallChunk, storage) == ChunkHeader::kElemsOffset);
+    static_assert(offsetof(BigChunk, storage) == ChunkHeader::kElemsOffset);
 
     struct BucketMeta {
         uint32_t flat_off = 0;
         uint32_t flat_cnt = 0;
-        uint32_t head = kNullChunk;
-        uint32_t tail = kNullChunk;
         uint32_t total_count = 0;
+        ChunkHeader* head = nullptr;
+        ChunkHeader* tail = nullptr;
     };
 
+    // Two-tier slab arena: tiny keys start in compact SmallChunks (minimal RSS on
+    // millions of 1..4-element keys) while growing buckets promote to cache-line-wide
+    // BigChunks. Direct ChunkHeader* links eliminate all slab-table indexing & branching
+    // inside hot `for_each` / `for_each_until` loops.
     struct ChunkArena {
-        std::vector<std::unique_ptr<Chunk[]>> slabs;
-        uint32_t allocated = 0;
+        std::vector<std::unique_ptr<SmallChunk[]>> small_slabs;
+        std::vector<std::unique_ptr<BigChunk[]>> big_slabs;
+        uint32_t small_alloc = 0;
+        uint32_t big_alloc = 0;
 
         ChunkArena() = default;
         ~ChunkArena() noexcept { destroy_elements(); }
@@ -1460,56 +1641,85 @@ private:
         ChunkArena& operator=(const ChunkArena&) = delete;
 
         ChunkArena(ChunkArena&& other) noexcept
-            : slabs(std::move(other.slabs)),
-              allocated(std::exchange(other.allocated, 0)) {}
+            : small_slabs(std::move(other.small_slabs)),
+              big_slabs(std::move(other.big_slabs)),
+              small_alloc(std::exchange(other.small_alloc, 0)),
+              big_alloc(std::exchange(other.big_alloc, 0)) {}
 
         ChunkArena& operator=(ChunkArena&& other) noexcept {
             if (this != &other) {
                 destroy_elements();
-                slabs = std::move(other.slabs);
-                allocated = std::exchange(other.allocated, 0);
+                small_slabs = std::move(other.small_slabs);
+                big_slabs = std::move(other.big_slabs);
+                small_alloc = std::exchange(other.small_alloc, 0);
+                big_alloc = std::exchange(other.big_alloc, 0);
             }
             return *this;
         }
 
+        [[nodiscard]] bool empty() const noexcept { return small_alloc == 0 && big_alloc == 0; }
+
         void destroy_elements() noexcept {
             if constexpr (!std::is_trivially_destructible_v<V>) {
-                for (uint32_t id = 0; id < allocated; ++id) {
-                    Chunk& c = get(id);
-                    V* ptr = c.elems();
-                    for (uint32_t j = 0; j < c.count; ++j) {
+                for (uint32_t id = 0; id < small_alloc; ++id) {
+                    ChunkHeader& h = small_slabs[id / kChunksPerSlab][id % kChunksPerSlab].hdr;
+                    V* ptr = h.elems();
+                    for (uint32_t j = 0; j < h.count; ++j) {
                         std::destroy_at(ptr + j);
                     }
-                    c.count = 0;
+                    h.count = 0;
+                }
+                for (uint32_t id = 0; id < big_alloc; ++id) {
+                    ChunkHeader& h = big_slabs[id / kChunksPerSlab][id % kChunksPerSlab].hdr;
+                    V* ptr = h.elems();
+                    for (uint32_t j = 0; j < h.count; ++j) {
+                        std::destroy_at(ptr + j);
+                    }
+                    h.count = 0;
                 }
             }
-            allocated = 0;
+            small_alloc = 0;
+            big_alloc = 0;
         }
 
         void clear() noexcept {
             destroy_elements();
-            slabs.clear();
+            small_slabs.clear();
+            big_slabs.clear();
         }
 
-        [[nodiscard]] uint32_t alloc_chunk() {
-            const uint32_t id = allocated;
+        void clear_keep_one_slab() noexcept {
+            destroy_elements();
+            if (small_slabs.size() > 1) small_slabs.resize(1);
+            if (big_slabs.size() > 1) big_slabs.resize(1);
+        }
+
+        [[nodiscard]] ChunkHeader* alloc_small() {
+            const uint32_t id = small_alloc;
             const size_t slab_idx = id / kChunksPerSlab;
-            if (slab_idx >= slabs.size()) {
-                slabs.push_back(std::make_unique<Chunk[]>(kChunksPerSlab));
+            if (slab_idx >= small_slabs.size()) {
+                small_slabs.push_back(std::make_unique<SmallChunk[]>(kChunksPerSlab));
             }
-            ++allocated;
-            Chunk& c = get(id);
-            c.next = kNullChunk;
-            c.count = 0;
-            return id;
+            ++small_alloc;
+            ChunkHeader& h = small_slabs[slab_idx][id % kChunksPerSlab].hdr;
+            h.next = nullptr;
+            h.count = 0;
+            h.cap = static_cast<uint32_t>(kSmallCap);
+            return &h;
         }
 
-        [[nodiscard]] Chunk& get(uint32_t id) noexcept {
-            return slabs[id / kChunksPerSlab][id % kChunksPerSlab];
-        }
-
-        [[nodiscard]] const Chunk& get(uint32_t id) const noexcept {
-            return slabs[id / kChunksPerSlab][id % kChunksPerSlab];
+        [[nodiscard]] ChunkHeader* alloc_big() {
+            const uint32_t id = big_alloc;
+            const size_t slab_idx = id / kChunksPerSlab;
+            if (slab_idx >= big_slabs.size()) {
+                big_slabs.push_back(std::make_unique<BigChunk[]>(kChunksPerSlab));
+            }
+            ++big_alloc;
+            ChunkHeader& h = big_slabs[slab_idx][id % kChunksPerSlab].hdr;
+            h.next = nullptr;
+            h.count = 0;
+            h.cap = static_cast<uint32_t>(kBigCap);
+            return &h;
         }
     };
 
@@ -1528,41 +1738,30 @@ public:
         using reference = const V&;
 
         ValueIterator() noexcept = default;
-        ValueIterator(const V* flat_ptr, uint32_t flat_rem,
-                      const ChunkArena* arena, uint32_t chunk_id) noexcept
+        ValueIterator(const V* flat_ptr, uint32_t flat_rem, const ChunkHeader* head) noexcept
             : flat_ptr_(flat_ptr),
               flat_rem_(flat_rem),
-              arena_(arena),
-              chunk_id_(chunk_id),
-              cur_chunk_(nullptr),
-              idx_(0) {
-            if (flat_rem_ == 0 && chunk_id_ != kNullChunk) {
-                cur_chunk_ = &arena_->get(chunk_id_);
-            }
-        }
+              cur_(head),
+              idx_(0) {}
 
         [[nodiscard]] reference operator*() const noexcept {
             if (flat_rem_ > 0) return *flat_ptr_;
-            return cur_chunk_->elems()[idx_];
+            return cur_->elems()[idx_];
         }
         [[nodiscard]] pointer operator->() const noexcept {
             if (flat_rem_ > 0) return flat_ptr_;
-            return cur_chunk_->elems() + idx_;
+            return cur_->elems() + idx_;
         }
 
         ValueIterator& operator++() noexcept {
             if (flat_rem_ > 0) {
                 ++flat_ptr_;
                 --flat_rem_;
-                if (flat_rem_ == 0 && chunk_id_ != kNullChunk) {
-                    cur_chunk_ = &arena_->get(chunk_id_);
-                }
                 return *this;
             }
             ++idx_;
-            if (idx_ >= cur_chunk_->count) {
-                chunk_id_ = cur_chunk_->next;
-                cur_chunk_ = (chunk_id_ != kNullChunk) ? &arena_->get(chunk_id_) : nullptr;
+            if (idx_ >= cur_->count) {
+                cur_ = cur_->next;
                 idx_ = 0;
             }
             return *this;
@@ -1577,15 +1776,13 @@ public:
         [[nodiscard]] bool operator==(const ValueIterator& other) const noexcept {
             if (flat_rem_ != other.flat_rem_) return false;
             if (flat_rem_ > 0) return flat_ptr_ == other.flat_ptr_;
-            return chunk_id_ == other.chunk_id_ && idx_ == other.idx_;
+            return cur_ == other.cur_ && idx_ == other.idx_;
         }
 
     private:
         const V* flat_ptr_ = nullptr;
         uint32_t flat_rem_ = 0;
-        const ChunkArena* arena_ = nullptr;
-        uint32_t chunk_id_ = kNullChunk;
-        const Chunk* cur_chunk_ = nullptr;
+        const ChunkHeader* cur_ = nullptr;
         uint32_t idx_ = 0;
     };
 
@@ -1597,14 +1794,14 @@ public:
 
         ValueRange() noexcept = default;
         ValueRange(const V* flat_ptr, uint32_t flat_cnt,
-                   const ChunkArena* arena, uint32_t head, uint32_t count) noexcept
-            : flat_ptr_(flat_ptr), flat_cnt_(flat_cnt), arena_(arena), head_(head), count_(count) {}
+                   const ChunkHeader* head, uint32_t count) noexcept
+            : flat_ptr_(flat_ptr), flat_cnt_(flat_cnt), head_(head), count_(count) {}
 
         [[nodiscard]] ValueIterator begin() const noexcept {
-            return ValueIterator(flat_ptr_, flat_cnt_, arena_, head_);
+            return ValueIterator(flat_ptr_, flat_cnt_, head_);
         }
         [[nodiscard]] ValueIterator end() const noexcept {
-            return ValueIterator(nullptr, 0, arena_, kNullChunk);
+            return ValueIterator(nullptr, 0, nullptr);
         }
         [[nodiscard]] size_t size() const noexcept { return count_; }
         [[nodiscard]] bool empty() const noexcept { return count_ == 0; }
@@ -1613,8 +1810,7 @@ public:
     private:
         const V* flat_ptr_ = nullptr;
         uint32_t flat_cnt_ = 0;
-        const ChunkArena* arena_ = nullptr;
-        uint32_t head_ = kNullChunk;
+        const ChunkHeader* head_ = nullptr;
         uint32_t count_ = 0;
     };
 
@@ -1626,13 +1822,13 @@ public:
         using value_type = std::pair<const K&, ValueRange>;
 
         AllIterator() noexcept = default;
-        AllIterator(const std::vector<V>* flat_vals, const ChunkArena* arena, MapIter it) noexcept
-            : flat_vals_(flat_vals), arena_(arena), it_(it) {}
+        AllIterator(const std::vector<V>* flat_vals, MapIter it) noexcept
+            : flat_vals_(flat_vals), it_(it) {}
 
         [[nodiscard]] value_type operator*() const noexcept {
             const auto& [k, meta] = *it_;
             const V* fp = meta.flat_cnt > 0 ? (flat_vals_->data() + meta.flat_off) : nullptr;
-            return {k, ValueRange(fp, meta.flat_cnt, arena_, meta.head, meta.total_count)};
+            return {k, ValueRange(fp, meta.flat_cnt, meta.head, meta.total_count)};
         }
 
         AllIterator& operator++() noexcept {
@@ -1652,7 +1848,6 @@ public:
 
     private:
         const std::vector<V>* flat_vals_ = nullptr;
-        const ChunkArena* arena_ = nullptr;
         MapIter it_{};
     };
 
@@ -1662,22 +1857,20 @@ public:
         using const_iterator = AllIterator;
 
         AllRange(const std::vector<V>* flat_vals,
-                 const ChunkArena* arena,
                  const FlatHashMap<K, BucketMeta, Hasher, KeyEq>* map) noexcept
-            : flat_vals_(flat_vals), arena_(arena), map_(map) {}
+            : flat_vals_(flat_vals), map_(map) {}
 
         [[nodiscard]] AllIterator begin() const noexcept {
-            return AllIterator(flat_vals_, arena_, map_->begin());
+            return AllIterator(flat_vals_, map_->begin());
         }
         [[nodiscard]] AllIterator end() const noexcept {
-            return AllIterator(flat_vals_, arena_, map_->end());
+            return AllIterator(flat_vals_, map_->end());
         }
         [[nodiscard]] bool empty() const noexcept { return map_->empty(); }
         [[nodiscard]] size_t size() const noexcept { return map_->size(); }
 
     private:
         const std::vector<V>* flat_vals_;
-        const ChunkArena* arena_;
         const FlatHashMap<K, BucketMeta, Hasher, KeyEq>* map_;
     };
 
@@ -1686,7 +1879,7 @@ public:
 
     ChunkedMultiMap(const ChunkedMultiMap& other) {
         if (other.empty()) return;
-        if (other.arena_.allocated == 0) {
+        if (other.arena_.empty()) {
             map_ = other.map_;
             flat_vals_ = other.flat_vals_;
             total_values_ = other.total_values_;
@@ -1700,14 +1893,13 @@ public:
                     insert(k, fp[j]);
                 }
             }
-            uint32_t cid = meta.head;
-            while (cid != kNullChunk) {
-                const Chunk& c = other.arena_.get(cid);
-                const V* ptr = c.elems();
-                for (uint32_t j = 0; j < c.count; ++j) {
+            const ChunkHeader* ch = meta.head;
+            while (ch != nullptr) {
+                const V* ptr = ch->elems();
+                for (uint32_t j = 0; j < ch->count; ++j) {
                     insert(k, ptr[j]);
                 }
-                cid = c.next;
+                ch = ch->next;
             }
         }
     }
@@ -1743,14 +1935,85 @@ public:
         total_values_ = 0;
     }
 
+    void clear_keep_capacity() noexcept {
+        if (map_.capacity() > 4096) {
+            FlatHashMap<K, BucketMeta, Hasher, KeyEq>{}.swap(map_);
+        } else {
+            map_.clear();
+        }
+        if (flat_vals_.capacity() > 4096) {
+            std::vector<V>{}.swap(flat_vals_);
+        } else {
+            flat_vals_.clear();
+        }
+        arena_.clear_keep_one_slab();
+        total_values_ = 0;
+    }
+
     // Two-pass CSR bulk builder: ONE hash lookup per element, ZERO chunk allocations,
-    // and 100% contiguous flat value slices per key!
+    // and 100% contiguous flat value slices per key! Fast stack-allocated paths for
+    // tiny waves (n == 1 and n <= 64) avoid all heap allocations on high-iteration loops.
     template <typename KeyFn, typename ValFn>
     void build_bulk(size_t n, KeyFn&& key_fn, ValFn&& val_fn) {
-        clear();
+        clear_keep_capacity();
         if (n == 0) return;
 
         if constexpr (std::is_default_constructible_v<V>) {
+            if (n == 1) {
+                flat_vals_.resize(1);
+                flat_vals_[0] = val_fn(0);
+                auto [it, is_new] = map_.try_emplace(key_fn(0));
+                (void)is_new;
+                it->second = BucketMeta{0, 1, 1, nullptr, nullptr};
+                total_values_ = 1;
+                return;
+            }
+            if (n <= 64) {
+                uint32_t elem_key_id[64];
+                uint32_t counts[64];
+                uint32_t offsets[64];
+                uint32_t num_keys = 0;
+
+                for (size_t i = 0; i < n; ++i) {
+                    auto [it, is_new] = map_.try_emplace(key_fn(i));
+                    BucketMeta& meta = it->second;
+                    if (is_new) {
+                        const uint32_t kid = num_keys++;
+                        meta.flat_off = kid;
+                        counts[kid] = 1;
+                        elem_key_id[i] = kid;
+                    } else {
+                        const uint32_t kid = meta.flat_off;
+                        ++counts[kid];
+                        elem_key_id[i] = kid;
+                    }
+                }
+
+                uint32_t running = 0;
+                for (uint32_t k = 0; k < num_keys; ++k) {
+                    offsets[k] = running;
+                    running += counts[k];
+                }
+
+                for (auto& [k, meta] : map_) {
+                    (void)k;
+                    const uint32_t kid = meta.flat_off;
+                    meta.flat_off = offsets[kid];
+                    meta.flat_cnt = counts[kid];
+                    meta.total_count = counts[kid];
+                    meta.head = nullptr;
+                    meta.tail = nullptr;
+                }
+
+                flat_vals_.resize(n);
+                for (size_t i = 0; i < n; ++i) {
+                    const uint32_t pos = offsets[elem_key_id[i]]++;
+                    flat_vals_[pos] = val_fn(i);
+                }
+                total_values_ = n;
+                return;
+            }
+
             std::vector<uint32_t> elem_key_id;
             elem_key_id.resize(n);
             std::vector<uint32_t> counts;
@@ -1787,8 +2050,8 @@ public:
                 meta.flat_off = offsets[kid];
                 meta.flat_cnt = counts[kid];
                 meta.total_count = counts[kid];
-                meta.head = kNullChunk;
-                meta.tail = kNullChunk;
+                meta.head = nullptr;
+                meta.tail = nullptr;
             }
 
             // Pass 2: scatter values into contiguous flat buffer (ZERO hash lookups!).
@@ -1805,19 +2068,52 @@ public:
         }
     }
 
+    // Bulk-appends `count` values from `src` into `meta` (contiguous memcpy chunks for trivial V).
+    void append_slice_to_bucket(BucketMeta& meta, V* src, uint32_t count) {
+        if (count == 0) return;
+        if constexpr (std::is_trivially_copyable_v<V>) {
+            uint32_t off = 0;
+            while (off < count) {
+                if (!meta.tail) {
+                    ChunkHeader* ch = (count > kSmallCap) ? arena_.alloc_big() : arena_.alloc_small();
+                    meta.head = ch;
+                    meta.tail = ch;
+                }
+                ChunkHeader* tail = meta.tail;
+                if (tail->count == tail->cap) {
+                    ChunkHeader* next_ch = arena_.alloc_big();
+                    tail->next = next_ch;
+                    meta.tail = next_ch;
+                    tail = next_ch;
+                }
+                const uint32_t space = tail->cap - tail->count;
+                const uint32_t take = std::min(space, count - off);
+                std::memcpy(tail->elems() + tail->count, src + off, take * sizeof(V));
+                tail->count += take;
+                off += take;
+            }
+            meta.total_count += count;
+            total_values_ += count;
+        } else {
+            for (uint32_t j = 0; j < count; ++j) {
+                append_to_bucket(meta, std::move(src[j]));
+            }
+        }
+    }
+
     template <typename... VArgs>
     void append_to_bucket(BucketMeta& meta, VArgs&&... args) {
-        if (meta.tail == kNullChunk) {
-            uint32_t cid = arena_.alloc_chunk();
-            meta.head = cid;
-            meta.tail = cid;
+        if (!meta.tail) {
+            ChunkHeader* ch = arena_.alloc_small();
+            meta.head = ch;
+            meta.tail = ch;
         }
-        Chunk* tail = &arena_.get(meta.tail);
-        if (tail->count == ChunkCap) {
-            uint32_t new_cid = arena_.alloc_chunk();
-            arena_.get(meta.tail).next = new_cid;
-            meta.tail = new_cid;
-            tail = &arena_.get(new_cid);
+        ChunkHeader* tail = meta.tail;
+        if (tail->count == tail->cap) {
+            ChunkHeader* next_ch = arena_.alloc_big();
+            tail->next = next_ch;
+            meta.tail = next_ch;
+            tail = next_ch;
         }
         std::construct_at(tail->elems() + tail->count, std::forward<VArgs>(args)...);
         ++tail->count;
@@ -1843,16 +2139,130 @@ public:
         if (!meta) return;
         const V* ptr = flat_vals_.data() + meta->flat_off;
         uint32_t cnt = meta->flat_cnt;
-        uint32_t cid = meta->head;
+        const ChunkHeader* ch = meta->head;
         while (true) {
             for (uint32_t i = 0; i < cnt; ++i) {
                 fn(ptr[i]);
             }
-            if (cid == kNullChunk) [[likely]] break;
-            const Chunk& c = arena_.get(cid);
-            ptr = c.elems();
-            cnt = c.count;
-            cid = c.next;
+            if (!ch) [[likely]] break;
+            ptr = ch->elems();
+            cnt = ch->count;
+            ch = ch->next;
+        }
+    }
+
+    template <typename KeyLike, typename Fn>
+    LATTIX_FORCE_INLINE bool for_each_until(const KeyLike& key, Fn&& fn) const {
+        const BucketMeta* meta = map_.get_ptr(key);
+        if (!meta) return false;
+        const V* ptr = flat_vals_.data() + meta->flat_off;
+        uint32_t cnt = meta->flat_cnt;
+        const ChunkHeader* ch = meta->head;
+        while (true) {
+            for (uint32_t i = 0; i < cnt; ++i) {
+                if (fn(ptr[i])) return true;
+            }
+            if (!ch) [[likely]] break;
+            ptr = ch->elems();
+            cnt = ch->count;
+            ch = ch->next;
+        }
+        return false;
+    }
+
+    // Parallel hot-bucket sub-slicing for single-key lookups (e.g. view_employee(4, ...),
+    // fs_member_at(_, _, 1)): zero-overhead serial fast path below `min_par_size`, flat CSR
+    // contiguous range slicing and chunk-pointer array parallel split above `min_par_size`.
+    template <typename KeyLike, typename Fn>
+    void parallel_for_key(
+        const KeyLike& key,
+        ThreadPool& pool,
+        Fn&& fn,
+        size_t min_par_size = 256) const {
+        const BucketMeta* meta = map_.get_ptr(key);
+        if (!meta || meta->total_count == 0) return;
+        const size_t serial_wid = ThreadPool::is_parallel_context()
+                                      ? ThreadPool::current_worker_id()
+                                      : kSerialWorkerId;
+        if (meta->total_count < min_par_size || pool.num_threads() <= 1) {
+            const V* ptr = flat_vals_.data() + meta->flat_off;
+            uint32_t cnt = meta->flat_cnt;
+            const ChunkHeader* ch = meta->head;
+            while (true) {
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    fn(serial_wid, ptr[i]);
+                }
+                if (!ch) [[likely]] break;
+                ptr = ch->elems();
+                cnt = ch->count;
+                ch = ch->next;
+            }
+            return;
+        }
+
+        if (meta->flat_cnt > 0) {
+            const V* base = flat_vals_.data() + meta->flat_off;
+            if (meta->flat_cnt >= min_par_size || !meta->head) {
+                const size_t grain =
+                    std::max<size_t>(1, static_cast<size_t>(meta->flat_cnt) / (pool.num_threads() * 8));
+                pool.parallel_for_chunks(
+                    0, static_cast<size_t>(meta->flat_cnt),
+                    [&](size_t wid, size_t c_begin, size_t c_end) {
+                        for (size_t i = c_begin; i < c_end; ++i) {
+                            fn(wid, base[i]);
+                        }
+                    },
+                    grain);
+            } else {
+                for (uint32_t i = 0; i < meta->flat_cnt; ++i) {
+                    fn(serial_wid, base[i]);
+                }
+            }
+        }
+
+        if (meta->head) {
+            const uint32_t chunk_elems = meta->total_count - meta->flat_cnt;
+            std::vector<const ChunkHeader*> chunks;
+            chunks.reserve((chunk_elems + kBigCap - 1) / kBigCap + 1);
+            const ChunkHeader* ch = meta->head;
+            while (ch != nullptr) {
+                chunks.push_back(ch);
+                ch = ch->next;
+            }
+            if (chunk_elems < min_par_size && meta->flat_cnt >= min_par_size) {
+                for (const ChunkHeader* c : chunks) {
+                    const V* ptr = c->elems();
+                    const uint32_t cnt = c->count;
+                    for (uint32_t j = 0; j < cnt; ++j) {
+                        fn(serial_wid, ptr[j]);
+                    }
+                }
+            } else if (chunks.size() == 1) {
+                const V* ptr = chunks[0]->elems();
+                const size_t cnt = chunks[0]->count;
+                const size_t grain = std::max<size_t>(1, cnt / (pool.num_threads() * 8));
+                pool.parallel_for_chunks(
+                    0, cnt,
+                    [&](size_t wid, size_t b, size_t e) {
+                        for (size_t j = b; j < e; ++j) fn(wid, ptr[j]);
+                    },
+                    grain);
+            } else {
+                const size_t cgrain = std::max<size_t>(1, chunks.size() / (pool.num_threads() * 8));
+                pool.parallel_for_chunks(
+                    0, chunks.size(),
+                    [&](size_t wid, size_t cb, size_t ce) {
+                        for (size_t ci = cb; ci < ce; ++ci) {
+                            const ChunkHeader* c = chunks[ci];
+                            const V* ptr = c->elems();
+                            const uint32_t cnt = c->count;
+                            for (uint32_t j = 0; j < cnt; ++j) {
+                                fn(wid, ptr[j]);
+                            }
+                        }
+                    },
+                    cgrain);
+            }
         }
     }
 
@@ -1861,7 +2271,7 @@ public:
         const BucketMeta* meta = map_.get_ptr(key);
         if (!meta) return ValueRange{};
         const V* fp = meta->flat_cnt > 0 ? (flat_vals_.data() + meta->flat_off) : nullptr;
-        return ValueRange(fp, meta->flat_cnt, &arena_, meta->head, meta->total_count);
+        return ValueRange(fp, meta->flat_cnt, meta->head, meta->total_count);
     }
 
     template <typename KeyLike>
@@ -1870,14 +2280,14 @@ public:
     }
 
     [[nodiscard]] AllRange iter_all() const noexcept {
-        return AllRange(&flat_vals_, &arena_, &map_);
+        return AllRange(&flat_vals_, &map_);
     }
 
     [[nodiscard]] AllIterator begin() const noexcept {
-        return AllIterator(&flat_vals_, &arena_, map_.begin());
+        return AllIterator(&flat_vals_, map_.begin());
     }
     [[nodiscard]] AllIterator end() const noexcept {
-        return AllIterator(&flat_vals_, &arena_, map_.end());
+        return AllIterator(&flat_vals_, map_.end());
     }
 
     // Moves all contents of `from` into `*this` and empties `from`.
@@ -1897,21 +2307,38 @@ public:
             BucketMeta& dst_meta = it->second;
             if (meta.flat_cnt > 0) {
                 V* fp = from.flat_vals_.data() + meta.flat_off;
-                for (uint32_t j = 0; j < meta.flat_cnt; ++j) {
-                    append_to_bucket(dst_meta, std::move(fp[j]));
-                }
+                append_slice_to_bucket(dst_meta, fp, meta.flat_cnt);
             }
-            uint32_t cid = meta.head;
-            while (cid != kNullChunk) {
-                Chunk& c = from.arena_.get(cid);
-                V* ptr = c.elems();
-                for (uint32_t j = 0; j < c.count; ++j) {
-                    append_to_bucket(dst_meta, std::move(ptr[j]));
-                }
-                cid = c.next;
+            ChunkHeader* ch = meta.head;
+            while (ch != nullptr) {
+                append_slice_to_bucket(dst_meta, ch->elems(), ch->count);
+                ch = ch->next;
             }
         }
-        from.clear();
+        from.clear_keep_capacity();
+    }
+
+    // Moves only buckets whose key satisfies `pred(k)` from `from` into `*this`,
+    // then empties `from`. Never swaps unfiltered keys into `*this`.
+    template <typename KeyPred>
+    void merge_from_filtered(ChunkedMultiMap& from, KeyPred&& pred) {
+        if (from.empty()) return;
+        for (auto& [k, meta] : from.map_) {
+            if (!pred(k)) continue;
+            auto [it, is_new] = map_.try_emplace(k);
+            (void)is_new;
+            BucketMeta& dst_meta = it->second;
+            if (meta.flat_cnt > 0) {
+                V* fp = from.flat_vals_.data() + meta.flat_off;
+                append_slice_to_bucket(dst_meta, fp, meta.flat_cnt);
+            }
+            ChunkHeader* ch = meta.head;
+            while (ch != nullptr) {
+                append_slice_to_bucket(dst_meta, ch->elems(), ch->count);
+                ch = ch->next;
+            }
+        }
+        from.clear_keep_capacity();
     }
 };
 

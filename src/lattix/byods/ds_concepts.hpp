@@ -67,11 +67,41 @@ struct with_trie_csr {};
 // full-tuple Total/Delta point lookups on the relation while dynamic.
 struct direct_dedup {};
 
+// Unified hash storage for default_ds: omits the redundant `total_.vec` copy when no
+// looping SCC performs an unindexed Total/Combined full scan while the relation is dynamic.
+struct no_total_vec {};
+
+// One-shot direct-to-total storage for acyclic default_ds relations with no partial indices:
+// bypasses `new_vec_` and `total_.vec` completely and inserts directly into `all_seen_`.
+struct direct_total {};
+
 // Logical index hint tag for default_ds.
 template <std::size_t... Cols>
 struct index_cols {
     static constexpr std::size_t arity = sizeof...(Cols);
     static constexpr std::array<std::size_t, sizeof...(Cols)> cols = {Cols...};
+};
+
+// Delta-only index hint tag for default_ds: materialized in `delta_` only, omitted from `total_`.
+template <std::size_t... Cols>
+struct delta_only_index_cols {
+    static constexpr std::size_t arity = sizeof...(Cols);
+    static constexpr std::array<std::size_t, sizeof...(Cols)> cols = {Cols...};
+};
+
+// Constant-key-filtered Total index tag for default_ds: `delta_` indexes all keys while
+// `total_` only retains buckets whose `KeyPos`-th key column matches one of `AllowedVals...`.
+template <typename IndexTag, std::size_t KeyPos, int64_t... AllowedVals>
+struct filtered_index_cols {
+    using index_tag = IndexTag;
+    static constexpr std::size_t key_pos = KeyPos;
+    static constexpr std::array<int64_t, sizeof...(AllowedVals)> allowed = {AllowedVals...};
+
+    template <typename KeyT>
+    [[nodiscard]] static constexpr bool matches(const KeyT& k) noexcept {
+        const int64_t v = static_cast<int64_t>(std::get<KeyPos>(k));
+        return ((v == AllowedVals) || ...);
+    }
 };
 
 // Parallel shard-count hint tag (e.g. ceqrel, default_ds).
@@ -187,6 +217,11 @@ template <typename T>
 struct is_index_cols_tag : std::false_type {};
 template <std::size_t... Cs>
 struct is_index_cols_tag<index_cols<Cs...>> : std::true_type {};
+template <std::size_t... Cs>
+struct is_index_cols_tag<delta_only_index_cols<Cs...>> : std::true_type {};
+template <std::size_t... Cs, std::size_t KeyPos, int64_t... AllowedVals>
+struct is_index_cols_tag<filtered_index_cols<index_cols<Cs...>, KeyPos, AllowedVals...>>
+    : std::true_type {};
 
 // Validate column subset indices (< Arity, pairwise distinct).
 template <std::size_t Arity, std::size_t... Cols>
@@ -526,6 +561,16 @@ public:
     }
 
     template <typename Fn>
+    LATTIX_FORCE_INLINE bool for_each_until(const key_type& key, Fn&& fn) const
+        requires requires(const ViewA& a, const ViewB& b, const key_type& k, Fn&& f) {
+            { a.for_each_until(k, f) } -> std::convertible_to<bool>;
+            { b.for_each_until(k, f) } -> std::convertible_to<bool>;
+        } {
+        if (a_.for_each_until(key, fn)) return true;
+        return b_.for_each_until(key, fn);
+    }
+
+    template <typename Fn>
     void for_each_all(Fn&& fn) const {
         a_.for_each_all(fn);
         b_.for_each_all(fn);
@@ -538,6 +583,16 @@ public:
     }
 
     template <typename Fn>
+    LATTIX_FORCE_INLINE bool for_each_tuple_until(Fn&& fn) const
+        requires requires(const ViewA& a, const ViewB& b, Fn&& f) {
+            { a.for_each_tuple_until(f) } -> std::convertible_to<bool>;
+            { b.for_each_tuple_until(f) } -> std::convertible_to<bool>;
+        } {
+        if (a_.for_each_tuple_until(fn)) return true;
+        return b_.for_each_tuple_until(fn);
+    }
+
+    template <typename Fn>
     void parallel_for_each_tuple(Fn&& fn) const
         requires requires(const ViewA& a, const ViewB& b, Fn&& f) {
             a.parallel_for_each_tuple(f);
@@ -545,6 +600,28 @@ public:
         } {
         a_.parallel_for_each_tuple(fn);
         b_.parallel_for_each_tuple(fn);
+    }
+
+    template <typename Fn>
+    void parallel_for_each(const key_type& key, Fn&& fn, std::size_t min_par_size = 256) const
+        requires requires(const ViewA& a, const ViewB& b, const key_type& k, Fn&& f, std::size_t mp) {
+            a.parallel_for_each(k, f, mp);
+            b.parallel_for_each(k, f, mp);
+        } {
+        a_.parallel_for_each(key, fn, min_par_size);
+        b_.parallel_for_each(key, fn, min_par_size);
+    }
+
+    template <typename Fn>
+    void parallel_for_each(
+        const key_type& key, ::lattix::ThreadPool& pool, Fn&& fn, std::size_t min_par_size = 256) const
+        requires requires(const ViewA& a, const ViewB& b, const key_type& k,
+                          ::lattix::ThreadPool& p, Fn&& f, std::size_t mp) {
+            a.parallel_for_each(k, p, f, mp);
+            b.parallel_for_each(k, p, f, mp);
+        } {
+        a_.parallel_for_each(key, pool, fn, min_par_size);
+        b_.parallel_for_each(key, pool, fn, min_par_size);
     }
 
     [[nodiscard]] auto get(const key_type& key) const {
@@ -583,10 +660,72 @@ inline void parallel_for_view(const View& view, Fn&& fn) {
         std::vector<typename View::tuple_type> vec;
         vec.reserve(view.len_estimate());
         view.for_each_tuple([&](const auto& t) { vec.push_back(t); });
-        ::lattix::ThreadPool::global().parallel_for(
+        auto& pool = ::lattix::ThreadPool::global();
+        if (vec.size() < 128 || pool.num_threads() <= 1) {
+            const std::size_t wid = ::lattix::ThreadPool::is_parallel_context()
+                                        ? ::lattix::ThreadPool::current_worker_id()
+                                        : ::lattix::kSerialWorkerId;
+            for (const auto& t : vec) fn(wid, t);
+            return;
+        }
+        pool.parallel_for(
             0, vec.size(),
             [&](std::size_t wid, std::size_t idx) { fn(wid, vec[idx]); },
             64);
+    }
+}
+
+// Parallel hot-bucket sub-slicing helper for bound-key lookups: delegates directly to
+// view.parallel_for_each(key, fn, min_par_size) when available (default_ds, CombinedView),
+// falling back to vector materialization for other providers.
+template <typename View, typename Key, typename Fn>
+inline void parallel_for_view_key(
+    const View& view, const Key& key, Fn&& fn, std::size_t min_par_size = 256) {
+    if constexpr (requires { view.parallel_for_each(key, fn, min_par_size); }) {
+        view.parallel_for_each(key, std::forward<Fn>(fn), min_par_size);
+    } else {
+        std::vector<typename View::value_type> vec;
+        view.for_each(key, [&](const auto& v) { vec.push_back(v); });
+        auto& pool = ::lattix::ThreadPool::global();
+        if (vec.size() < min_par_size || pool.num_threads() <= 1) {
+            const std::size_t wid = ::lattix::ThreadPool::is_parallel_context()
+                                        ? ::lattix::ThreadPool::current_worker_id()
+                                        : ::lattix::kSerialWorkerId;
+            for (const auto& v : vec) fn(wid, v);
+            return;
+        }
+        const std::size_t grain = std::max<std::size_t>(1, vec.size() / (pool.num_threads() * 8));
+        pool.parallel_for(
+            0, vec.size(),
+            [&](std::size_t wid, std::size_t idx) { fn(wid, vec[idx]); },
+            grain);
+    }
+}
+
+// Early-exit semi-join helpers: stop iterating as soon as `fn` returns true.
+template <typename View, typename Key, typename Fn>
+LATTIX_FORCE_INLINE bool for_each_until_view(const View& view, const Key& key, Fn&& fn) {
+    if constexpr (requires { { view.for_each_until(key, fn) } -> std::convertible_to<bool>; }) {
+        return view.for_each_until(key, std::forward<Fn>(fn));
+    } else {
+        bool stop = false;
+        view.for_each(key, [&](const auto& v) {
+            if (!stop && fn(v)) stop = true;
+        });
+        return stop;
+    }
+}
+
+template <typename View, typename Fn>
+LATTIX_FORCE_INLINE bool for_each_tuple_until_view(const View& view, Fn&& fn) {
+    if constexpr (requires { { view.for_each_tuple_until(fn) } -> std::convertible_to<bool>; }) {
+        return view.for_each_tuple_until(std::forward<Fn>(fn));
+    } else {
+        bool stop = false;
+        view.for_each_tuple([&](const auto& t) {
+            if (!stop && fn(t)) stop = true;
+        });
+        return stop;
     }
 }
 
@@ -730,17 +869,20 @@ struct ProviderBase {
 // ---------------------------------------------------------------------------
 // default_ds<Tuple, Parallel, Params...>
 // Standard FlatHashSet + ChunkedMultiMap relation provider matching the BYODS
-// contract. Accepts `lattix::byods::index_cols<C0, ...>` tags in `Params...`
-// to materialize O(1) hash indices for requested partial column subsets.
+// contract. Accepts `index_cols<C0, ...>`, `delta_only_index_cols<C0, ...>`,
+// `filtered_index_cols<index_cols<C0, ...>, KeyPos, V0, ...>`, `direct_dedup`,
+// `no_total_vec`, `direct_total`, and `shards<N>` tags in `Params...`.
 // ---------------------------------------------------------------------------
 namespace detail {
 
-template <typename Tuple, typename IndexTag>
+template <typename Tuple, typename IndexTag, bool IsTotal>
 struct DefaultIndexSlot;
 
-template <typename Tuple, std::size_t... Cs>
-struct DefaultIndexSlot<Tuple, index_cols<Cs...>> {
+template <typename Tuple, std::size_t... Cs, bool IsTotal>
+struct DefaultIndexSlot<Tuple, index_cols<Cs...>, IsTotal> {
     static constexpr uint64_t mask = col_mask<Cs...>();
+    static constexpr bool materialized = true;
+    static constexpr bool is_filtered_total = false;
     using tag_type = index_cols<Cs...>;
     using key_type = key_tuple_t<Tuple, Cs...>;
     using val_type = val_tuple_t<Tuple, Cs...>;
@@ -758,7 +900,12 @@ struct DefaultIndexSlot<Tuple, index_cols<Cs...>> {
             [&](std::size_t i) { return project_val<Cs...>(vec[i]); });
     }
 
+    void merge_from_delta(DefaultIndexSlot<Tuple, index_cols<Cs...>, false>& src) {
+        map.merge_from(src.map);
+    }
+
     void clear() noexcept { map.clear(); }
+    void clear_keep_capacity() noexcept { map.clear_keep_capacity(); }
 
     template <std::size_t... QueryCols>
     [[nodiscard]] key_type reorder_query_key(const key_tuple_t<Tuple, QueryCols...>& qk) const {
@@ -767,13 +914,146 @@ struct DefaultIndexSlot<Tuple, index_cols<Cs...>> {
     }
 };
 
-template <typename Tuple, typename List>
+// Delta-only index slot: materialized in `delta_` (`IsTotal == false`), empty no-op in `total_`.
+template <typename Tuple, std::size_t... Cs>
+struct DefaultIndexSlot<Tuple, delta_only_index_cols<Cs...>, false> {
+    static constexpr uint64_t mask = col_mask<Cs...>();
+    static constexpr bool materialized = true;
+    static constexpr bool is_filtered_total = false;
+    using tag_type = delta_only_index_cols<Cs...>;
+    using key_type = key_tuple_t<Tuple, Cs...>;
+    using val_type = val_tuple_t<Tuple, Cs...>;
+
+    ByodsMultiMap<key_type, val_type> map;
+
+    void insert_tuple(const Tuple& t) {
+        map.insert(project_key<Cs...>(t), project_val<Cs...>(t));
+    }
+
+    void build_from_vec(const std::vector<Tuple>& vec) {
+        map.build_bulk(
+            vec.size(),
+            [&](std::size_t i) { return project_key<Cs...>(vec[i]); },
+            [&](std::size_t i) { return project_val<Cs...>(vec[i]); });
+    }
+
+    void clear() noexcept { map.clear(); }
+    void clear_keep_capacity() noexcept { map.clear_keep_capacity(); }
+
+    template <std::size_t... QueryCols>
+    [[nodiscard]] key_type reorder_query_key(const key_tuple_t<Tuple, QueryCols...>& qk) const {
+        return reorder_key_seq<Tuple>(
+            qk, std::index_sequence<Cs...>{}, std::index_sequence<QueryCols...>{});
+    }
+};
+
+template <typename Tuple, std::size_t... Cs>
+struct DefaultIndexSlot<Tuple, delta_only_index_cols<Cs...>, true> {
+    static constexpr uint64_t mask = col_mask<Cs...>();
+    static constexpr bool materialized = false;
+    static constexpr bool is_filtered_total = true;
+    using tag_type = delta_only_index_cols<Cs...>;
+    using key_type = key_tuple_t<Tuple, Cs...>;
+    using val_type = val_tuple_t<Tuple, Cs...>;
+
+    void insert_tuple(const Tuple&) noexcept {}
+    void build_from_vec(const std::vector<Tuple>&) noexcept {}
+    void merge_from_delta(DefaultIndexSlot<Tuple, delta_only_index_cols<Cs...>, false>& src) noexcept {
+        src.clear_keep_capacity();
+    }
+    void clear() noexcept {}
+    void clear_keep_capacity() noexcept {}
+};
+
+// Constant-key-filtered Total index slot: full in `delta_`, filtered by AllowedVals in `total_`.
+template <typename Tuple, std::size_t... Cs, std::size_t KeyPos, int64_t... AllowedVals>
+struct DefaultIndexSlot<Tuple, filtered_index_cols<index_cols<Cs...>, KeyPos, AllowedVals...>, false> {
+    static constexpr uint64_t mask = col_mask<Cs...>();
+    static constexpr bool materialized = true;
+    static constexpr bool is_filtered_total = false;
+    using tag_type = filtered_index_cols<index_cols<Cs...>, KeyPos, AllowedVals...>;
+    using key_type = key_tuple_t<Tuple, Cs...>;
+    using val_type = val_tuple_t<Tuple, Cs...>;
+
+    ByodsMultiMap<key_type, val_type> map;
+
+    void insert_tuple(const Tuple& t) {
+        map.insert(project_key<Cs...>(t), project_val<Cs...>(t));
+    }
+
+    void build_from_vec(const std::vector<Tuple>& vec) {
+        map.build_bulk(
+            vec.size(),
+            [&](std::size_t i) { return project_key<Cs...>(vec[i]); },
+            [&](std::size_t i) { return project_val<Cs...>(vec[i]); });
+    }
+
+    void clear() noexcept { map.clear(); }
+    void clear_keep_capacity() noexcept { map.clear_keep_capacity(); }
+
+    template <std::size_t... QueryCols>
+    [[nodiscard]] key_type reorder_query_key(const key_tuple_t<Tuple, QueryCols...>& qk) const {
+        return reorder_key_seq<Tuple>(
+            qk, std::index_sequence<Cs...>{}, std::index_sequence<QueryCols...>{});
+    }
+};
+
+template <typename Tuple, std::size_t... Cs, std::size_t KeyPos, int64_t... AllowedVals>
+struct DefaultIndexSlot<Tuple, filtered_index_cols<index_cols<Cs...>, KeyPos, AllowedVals...>, true> {
+    static constexpr uint64_t mask = col_mask<Cs...>();
+    static constexpr bool materialized = true;
+    static constexpr bool is_filtered_total = true;
+    using tag_type = filtered_index_cols<index_cols<Cs...>, KeyPos, AllowedVals...>;
+    using key_type = key_tuple_t<Tuple, Cs...>;
+    using val_type = val_tuple_t<Tuple, Cs...>;
+
+    ByodsMultiMap<key_type, val_type> map;
+
+    void insert_tuple(const Tuple& t) {
+        key_type k = project_key<Cs...>(t);
+        if (tag_type::matches(k)) {
+            map.insert(std::move(k), project_val<Cs...>(t));
+        }
+    }
+
+    void build_from_vec(const std::vector<Tuple>& vec) {
+        std::vector<std::size_t> matched;
+        for (std::size_t i = 0; i < vec.size(); ++i) {
+            if (tag_type::matches(project_key<Cs...>(vec[i]))) {
+                matched.push_back(i);
+            }
+        }
+        map.build_bulk(
+            matched.size(),
+            [&](std::size_t j) { return project_key<Cs...>(vec[matched[j]]); },
+            [&](std::size_t j) { return project_val<Cs...>(vec[matched[j]]); });
+    }
+
+    void merge_from_delta(
+        DefaultIndexSlot<Tuple, tag_type, false>& src) {
+        map.merge_from_filtered(
+            src.map, [](const key_type& k) noexcept { return tag_type::matches(k); });
+    }
+
+    void clear() noexcept { map.clear(); }
+    void clear_keep_capacity() noexcept { map.clear_keep_capacity(); }
+
+    template <std::size_t... QueryCols>
+    [[nodiscard]] key_type reorder_query_key(const key_tuple_t<Tuple, QueryCols...>& qk) const {
+        return reorder_key_seq<Tuple>(
+            qk, std::index_sequence<Cs...>{}, std::index_sequence<QueryCols...>{});
+    }
+};
+
+template <typename Tuple, typename List, bool IsTotal>
 struct DefaultIndexStorage;
 
-template <typename Tuple, typename... Tags>
-struct DefaultIndexStorage<Tuple, TypeList<Tags...>> {
+template <typename Tuple, bool IsTotal, typename... Tags>
+struct DefaultIndexStorage<Tuple, TypeList<Tags...>, IsTotal> {
     static constexpr std::size_t count = sizeof...(Tags);
-    std::tuple<DefaultIndexSlot<Tuple, Tags>...> slots;
+    static constexpr bool any_filtered_total =
+        (DefaultIndexSlot<Tuple, Tags, true>::is_filtered_total || ...);
+    std::tuple<DefaultIndexSlot<Tuple, Tags, IsTotal>...> slots;
 
     void insert_tuple(const Tuple& t) {
         std::apply([&](auto&... s) { (s.insert_tuple(t), ...); }, slots);
@@ -798,8 +1078,38 @@ struct DefaultIndexStorage<Tuple, TypeList<Tags...>> {
         build_from_vec(vec);
     }
 
+    template <bool Par>
+    void merge_from_delta(
+        DefaultIndexStorage<Tuple, TypeList<Tags...>, false>& src,
+        std::size_t needed)
+        requires (IsTotal) {
+        if constexpr (count == 0) {
+            (void)src;
+            (void)needed;
+        } else {
+            if constexpr (Par && count >= 2) {
+                if (needed >= 1024) {
+                    [&]<std::size_t... Is>(std::index_sequence<Is...>) {
+                        ::lattix::ThreadPool::global().parallel_invoke(
+                            [&]() {
+                                std::get<Is>(slots).merge_from_delta(std::get<Is>(src.slots));
+                            }...);
+                    }(std::make_index_sequence<count>{});
+                    return;
+                }
+            }
+            [&]<std::size_t... Is>(std::index_sequence<Is...>) {
+                (std::get<Is>(slots).merge_from_delta(std::get<Is>(src.slots)), ...);
+            }(std::make_index_sequence<count>{});
+        }
+    }
+
     void clear() noexcept {
         std::apply([](auto&... s) { (s.clear(), ...); }, slots);
+    }
+
+    void clear_keep_capacity() noexcept {
+        std::apply([](auto&... s) { (s.clear_keep_capacity(), ...); }, slots);
     }
 
     template <uint64_t TargetMask>
@@ -807,12 +1117,22 @@ struct DefaultIndexStorage<Tuple, TypeList<Tags...>> {
         std::size_t idx = 0;
         std::size_t found = count;
         (([&] {
-            if (found == count && DefaultIndexSlot<Tuple, Tags>::mask == TargetMask) {
+            if (found == count && DefaultIndexSlot<Tuple, Tags, IsTotal>::mask == TargetMask) {
                 found = idx;
             }
             ++idx;
         }()), ...);
         return found;
+    }
+
+    template <uint64_t TargetMask>
+    static consteval bool has_materialized_slot() {
+        constexpr std::size_t idx = find_slot_index<TargetMask>();
+        if constexpr (idx >= count) {
+            return false;
+        } else {
+            return std::tuple_element_t<idx, decltype(slots)>::materialized;
+        }
     }
 };
 
@@ -822,9 +1142,16 @@ template <typename Tuple, bool Parallel = false, typename... Params>
 struct default_ds : ProviderBase<default_ds<Tuple, Parallel, Params...>, Tuple, Parallel> {
     static constexpr std::size_t arity = std::tuple_size_v<Tuple>;
     static constexpr std::size_t num_shards = detail::shards_v<64, Params...>;
-    static constexpr bool use_direct_dedup = detail::has_param_v<direct_dedup, Params...>;
+    static constexpr bool use_direct_total = detail::has_param_v<direct_total, Params...>;
+    static constexpr bool use_no_total_vec =
+        use_direct_total || detail::has_param_v<no_total_vec, Params...>;
+    static constexpr bool use_direct_dedup =
+        use_direct_total || detail::has_param_v<direct_dedup, Params...>;
     using IndexTagList = typename detail::FilterTypes<detail::is_index_cols_tag, Params...>::type;
-    using IndexStorage = detail::DefaultIndexStorage<Tuple, IndexTagList>;
+    using TotalIndexStorage = detail::DefaultIndexStorage<Tuple, IndexTagList, true>;
+    using DeltaIndexStorage = detail::DefaultIndexStorage<Tuple, IndexTagList, false>;
+    static constexpr bool is_direct_total_no_idx =
+        use_direct_total && (TotalIndexStorage::count == 0);
 
     struct SeenStorage {
         struct alignas(64) ShardSet {
@@ -838,8 +1165,18 @@ struct default_ds : ProviderBase<default_ds<Tuple, Parallel, Params...>, Tuple, 
         std::conditional_t<Parallel, std::array<ShardSet, num_shards>, detail::ByodsSet<Tuple>>
             store{};
 
-        [[nodiscard]] static std::size_t hash_key(const Tuple& t) noexcept {
+        [[nodiscard]] static LATTIX_FORCE_INLINE std::size_t hash_key(const Tuple& t) noexcept {
             return ::lattix::TupleHash{}(t);
+        }
+
+        [[nodiscard]] std::size_t size() const noexcept {
+            if constexpr (Parallel) {
+                std::size_t n = 0;
+                for (const auto& sh : store) n += sh.set.size();
+                return n;
+            } else {
+                return store.size();
+            }
         }
 
         [[nodiscard]] bool empty() const noexcept {
@@ -853,7 +1190,8 @@ struct default_ds : ProviderBase<default_ds<Tuple, Parallel, Params...>, Tuple, 
             }
         }
 
-        [[nodiscard]] bool contains_with_hash(const Tuple& t, std::size_t h) const noexcept {
+        [[nodiscard]] LATTIX_FORCE_INLINE bool contains_with_hash(
+            const Tuple& t, std::size_t h) const noexcept {
             if constexpr (Parallel) {
                 return store[part_of(h)].set.contains_with_hash(t, h);
             } else {
@@ -861,20 +1199,82 @@ struct default_ds : ProviderBase<default_ds<Tuple, Parallel, Params...>, Tuple, 
             }
         }
 
-        [[nodiscard]] bool contains(const Tuple& t) const noexcept {
+        [[nodiscard]] LATTIX_FORCE_INLINE bool contains(const Tuple& t) const noexcept {
             return contains_with_hash(t, hash_key(t));
         }
 
-        bool insert_with_hash(const Tuple& t, std::size_t h) {
+        LATTIX_FORCE_INLINE bool insert_with_hash(const Tuple& t, std::size_t h) {
             if constexpr (Parallel) {
-                return store[part_of(h)].set.insert_with_hash(t, h).second;
+                return store[part_of(h)].set.insert_bool_with_hash(t, h);
             } else {
-                return store.insert_with_hash(t, h).second;
+                return store.insert_bool_with_hash(t, h);
             }
         }
 
-        bool insert(const Tuple& t) {
+        LATTIX_FORCE_INLINE bool insert_with_hash(Tuple&& t, std::size_t h) {
+            if constexpr (Parallel) {
+                return store[part_of(h)].set.insert_bool_with_hash(std::move(t), h);
+            } else {
+                return store.insert_bool_with_hash(std::move(t), h);
+            }
+        }
+
+        LATTIX_FORCE_INLINE bool insert(const Tuple& t) {
             return insert_with_hash(t, hash_key(t));
+        }
+
+        LATTIX_FORCE_INLINE bool insert(Tuple&& t) {
+            const std::size_t h = hash_key(t);
+            return insert_with_hash(std::move(t), h);
+        }
+
+        template <typename Fn>
+        LATTIX_FORCE_INLINE void for_each_fast(Fn&& fn) const {
+            if constexpr (Parallel) {
+                for (const auto& sh : store) {
+                    sh.set.for_each_fast(fn);
+                }
+            } else {
+                store.for_each_fast(fn);
+            }
+        }
+
+        template <typename Fn>
+        LATTIX_FORCE_INLINE bool for_each_fast_until(Fn&& fn) const {
+            if constexpr (Parallel) {
+                for (const auto& sh : store) {
+                    if (sh.set.for_each_fast_until(fn)) return true;
+                }
+                return false;
+            } else {
+                return store.for_each_fast_until(fn);
+            }
+        }
+
+        template <typename Fn>
+        void parallel_for_each(
+            ::lattix::ThreadPool& pool, Fn&& fn, std::size_t min_par_size = 128) const {
+            if constexpr (Parallel) {
+                const std::size_t n = size();
+                if (n == 0) return;
+                if (n < min_par_size || pool.num_threads() <= 1) {
+                    const std::size_t wid = ::lattix::ThreadPool::is_parallel_context()
+                                                ? ::lattix::ThreadPool::current_worker_id()
+                                                : ::lattix::kSerialWorkerId;
+                    for (const auto& sh : store) {
+                        sh.set.for_each_fast([&](const Tuple& t) { fn(wid, t); });
+                    }
+                    return;
+                }
+                pool.parallel_for(
+                    0, num_shards,
+                    [&](std::size_t wid, std::size_t p) {
+                        store[p].set.for_each_fast([&](const Tuple& t) { fn(wid, t); });
+                    },
+                    1);
+            } else {
+                store.parallel_for_each(pool, std::forward<Fn>(fn), min_par_size);
+            }
         }
 
         void clear() noexcept {
@@ -896,9 +1296,9 @@ struct default_ds : ProviderBase<default_ds<Tuple, Parallel, Params...>, Tuple, 
         }
     };
 
-    struct TableState {
+    struct DeltaTableState {
         std::vector<Tuple> vec;
-        IndexStorage indices;
+        DeltaIndexStorage indices;
 
         void add_unique(const Tuple& t) {
             vec.push_back(t);
@@ -911,51 +1311,13 @@ struct default_ds : ProviderBase<default_ds<Tuple, Parallel, Params...>, Tuple, 
         }
 
         void rebuild_indices_from_vec() {
-            if constexpr (IndexStorage::count > 0) {
+            if constexpr (DeltaIndexStorage::count > 0) {
                 if constexpr (Parallel) {
                     indices.build_from_vec_par(vec);
                 } else {
                     indices.build_from_vec(vec);
                 }
             }
-        }
-
-        void merge_from_disjoint(TableState& src) {
-            if (src.vec.empty()) return;
-            if (vec.empty()) {
-                vec.swap(src.vec);
-                indices = std::move(src.indices);
-                src.clear();
-                return;
-            }
-            const std::size_t needed = vec.size() + src.vec.size();
-            if (vec.capacity() < needed) {
-                vec.reserve(std::max(needed, vec.capacity() * 2));
-            }
-            vec.insert(vec.end(),
-                       std::make_move_iterator(src.vec.begin()),
-                       std::make_move_iterator(src.vec.end()));
-            if constexpr (IndexStorage::count > 0) {
-                if constexpr (Parallel && IndexStorage::count >= 2) {
-                    if (needed >= 1024) {
-                        [&]<std::size_t... Is>(std::index_sequence<Is...>) {
-                            ::lattix::ThreadPool::global().parallel_invoke(
-                                [&]() {
-                                    std::get<Is>(indices.slots).map.merge_from(
-                                        std::get<Is>(src.indices.slots).map);
-                                }...);
-                        }(std::make_index_sequence<IndexStorage::count>{});
-                        src.clear();
-                        return;
-                    }
-                }
-                [&]<std::size_t... Is>(std::index_sequence<Is...>) {
-                    (std::get<Is>(indices.slots).map.merge_from(
-                         std::get<Is>(src.indices.slots).map),
-                     ...);
-                }(std::make_index_sequence<IndexStorage::count>{});
-            }
-            src.clear();
         }
 
         [[nodiscard]] std::size_t size() const noexcept { return vec.size(); }
@@ -965,15 +1327,102 @@ struct default_ds : ProviderBase<default_ds<Tuple, Parallel, Params...>, Tuple, 
             vec.clear();
             indices.clear();
         }
+
+        void clear_keep_capacity() noexcept {
+            if (vec.capacity() > 4096) {
+                std::vector<Tuple>{}.swap(vec);
+            } else {
+                vec.clear();
+            }
+            indices.clear_keep_capacity();
+        }
+    };
+
+    struct TotalTableState {
+        struct EmptyVec {};
+        [[no_unique_address]] std::conditional_t<use_no_total_vec, EmptyVec, std::vector<Tuple>>
+            vec{};
+        std::size_t count_ = 0;
+        TotalIndexStorage indices;
+
+        void add_unique(const Tuple& t) {
+            if constexpr (!use_no_total_vec) {
+                vec.push_back(t);
+            }
+            ++count_;
+            indices.insert_tuple(t);
+        }
+
+        void add_unique(Tuple&& t) {
+            indices.insert_tuple(t);
+            if constexpr (!use_no_total_vec) {
+                vec.push_back(std::move(t));
+            }
+            ++count_;
+        }
+
+        void inc_count(std::size_t delta) noexcept { count_ += delta; }
+        void set_count(std::size_t n) noexcept { count_ = n; }
+
+        void build_indices_from_vec(const std::vector<Tuple>& src_vec) {
+            if constexpr (TotalIndexStorage::count > 0) {
+                if constexpr (Parallel) {
+                    indices.build_from_vec_par(src_vec);
+                } else {
+                    indices.build_from_vec(src_vec);
+                }
+            }
+        }
+
+        void rebuild_indices_from_vec() {
+            if constexpr (!use_no_total_vec) {
+                build_indices_from_vec(vec);
+            }
+        }
+
+        void merge_from_disjoint(DeltaTableState& src) {
+            if (src.empty()) return;
+            const std::size_t src_sz = src.size();
+            const std::size_t needed = count_ + src_sz;
+            if constexpr (!use_no_total_vec) {
+                if (vec.empty()) {
+                    vec.swap(src.vec);
+                } else {
+                    if (vec.capacity() < needed) {
+                        vec.reserve(std::max(needed, vec.capacity() * 2));
+                    }
+                    vec.insert(vec.end(),
+                               std::make_move_iterator(src.vec.begin()),
+                               std::make_move_iterator(src.vec.end()));
+                }
+            }
+            count_ = needed;
+            indices.template merge_from_delta<Parallel>(src.indices, needed);
+            src.clear_keep_capacity();
+        }
+
+        [[nodiscard]] std::size_t size() const noexcept { return count_; }
+        [[nodiscard]] bool empty() const noexcept { return count_ == 0; }
+
+        void clear() noexcept {
+            if constexpr (!use_no_total_vec) {
+                vec.clear();
+            }
+            count_ = 0;
+            indices.clear();
+        }
     };
 
     template <RelVersion Ver, std::size_t... Cols>
     class VersionedIndexView {
         static_assert(detail::is_valid_col_subset<arity, Cols...>(), "Invalid column subset");
-        static constexpr uint64_t mask = detail::col_mask<Cols...>();
-        static constexpr std::size_t slot_idx = IndexStorage::template find_slot_index<mask>();
-        static constexpr bool has_materialized_slot = (slot_idx < IndexStorage::count);
         static constexpr bool is_delta_ver = (Ver == RelVersion::Delta);
+        using TableT = std::conditional_t<is_delta_ver, DeltaTableState, TotalTableState>;
+        using IdxStorageT = std::conditional_t<is_delta_ver, DeltaIndexStorage, TotalIndexStorage>;
+        static constexpr uint64_t mask = detail::col_mask<Cols...>();
+        static constexpr std::size_t slot_idx = IdxStorageT::template find_slot_index<mask>();
+        static constexpr bool has_materialized_slot =
+            IdxStorageT::template has_materialized_slot<mask>();
         static constexpr bool use_fast_probe =
             !Parallel && use_direct_dedup && !is_delta_ver && (sizeof...(Cols) == arity);
         static constexpr bool is_canonical_full = []() consteval {
@@ -993,7 +1442,7 @@ struct default_ds : ProviderBase<default_ds<Tuple, Parallel, Params...>, Tuple, 
         using key_type = detail::key_tuple_t<Tuple, Cols...>;
         using value_type = detail::val_tuple_t<Tuple, Cols...>;
 
-        VersionedIndexView(const TableState* tbl,
+        VersionedIndexView(const TableT* tbl,
                            const SeenStorage* all_seen,
                            const SeenStorage* delta_set) noexcept
             : tbl_(tbl), all_seen_(all_seen), delta_set_(delta_set) {
@@ -1014,9 +1463,7 @@ struct default_ds : ProviderBase<default_ds<Tuple, Parallel, Params...>, Tuple, 
             }
             if (!tbl_ || tbl_->empty()) return;
             if constexpr (sizeof...(Cols) == 0) {
-                for (const auto& t : tbl_->vec) {
-                    fn(t);
-                }
+                for_each_tuple(std::forward<Fn>(fn));
             } else if constexpr (sizeof...(Cols) == arity) {
                 if (contains_full_key(key)) {
                     fn(value_type{});
@@ -1026,46 +1473,145 @@ struct default_ds : ProviderBase<default_ds<Tuple, Parallel, Params...>, Tuple, 
                 auto norm_key = slot.template reorder_query_key<Cols...>(key);
                 slot.map.for_each(norm_key, fn);
             } else {
-                for (const auto& t : tbl_->vec) {
+                for_each_tuple([&](const Tuple& t) {
                     if (detail::project_key<Cols...>(t) == key) {
                         fn(detail::project_val<Cols...>(t));
                     }
-                }
+                });
             }
+        }
+
+        template <typename Fn>
+        LATTIX_FORCE_INLINE bool for_each_until(const key_type& key, Fn&& fn) const {
+            if constexpr (use_fast_probe) {
+                if (contains(key)) {
+                    return fn(value_type{});
+                }
+                return false;
+            }
+            if (!tbl_ || tbl_->empty()) return false;
+            if constexpr (sizeof...(Cols) == 0) {
+                return for_each_tuple_until(std::forward<Fn>(fn));
+            } else if constexpr (sizeof...(Cols) == arity) {
+                if (contains_full_key(key)) {
+                    return fn(value_type{});
+                }
+                return false;
+            } else if constexpr (has_materialized_slot) {
+                const auto& slot = std::get<slot_idx>(tbl_->indices.slots);
+                auto norm_key = slot.template reorder_query_key<Cols...>(key);
+                return slot.map.for_each_until(norm_key, fn);
+            } else {
+                return for_each_tuple_until([&](const Tuple& t) -> bool {
+                    if (detail::project_key<Cols...>(t) == key) {
+                        return fn(detail::project_val<Cols...>(t));
+                    }
+                    return false;
+                });
+            }
+        }
+
+        template <typename Fn>
+        void parallel_for_each(
+            const key_type& key,
+            ::lattix::ThreadPool& pool,
+            Fn&& fn,
+            std::size_t min_par_size = 256) const {
+            if (!tbl_ || tbl_->empty()) return;
+            const std::size_t serial_wid = ::lattix::ThreadPool::is_parallel_context()
+                                               ? ::lattix::ThreadPool::current_worker_id()
+                                               : ::lattix::kSerialWorkerId;
+            if constexpr (sizeof...(Cols) == 0) {
+                parallel_for_each_tuple(pool, std::forward<Fn>(fn));
+            } else if constexpr (sizeof...(Cols) == arity) {
+                if (contains(key)) {
+                    fn(serial_wid, value_type{});
+                }
+            } else if constexpr (has_materialized_slot) {
+                const auto& slot = std::get<slot_idx>(tbl_->indices.slots);
+                auto norm_key = slot.template reorder_query_key<Cols...>(key);
+                slot.map.parallel_for_key(norm_key, pool, std::forward<Fn>(fn), min_par_size);
+            } else {
+                for_each(key, [&](const value_type& v) { fn(serial_wid, v); });
+            }
+        }
+
+        template <typename Fn>
+        void parallel_for_each(
+            const key_type& key, Fn&& fn, std::size_t min_par_size = 256) const {
+            parallel_for_each(key, ::lattix::ThreadPool::global(), std::forward<Fn>(fn), min_par_size);
         }
 
         template <typename Fn>
         void for_each_all(Fn&& fn) const {
             if (!tbl_ || tbl_->empty()) return;
-            for (const auto& t : tbl_->vec) {
+            for_each_tuple([&](const Tuple& t) {
                 fn(detail::project_key<Cols...>(t), detail::project_val<Cols...>(t));
-            }
+            });
         }
 
         template <typename Fn>
         LATTIX_FORCE_INLINE void for_each_tuple(Fn&& fn) const {
             if (!tbl_ || tbl_->empty()) return;
-            const Tuple* ptr = tbl_->vec.data();
-            const std::size_t n = tbl_->vec.size();
-            for (std::size_t i = 0; i < n; ++i) {
-                fn(ptr[i]);
+            if constexpr (!is_delta_ver && use_no_total_vec) {
+                if (all_seen_) {
+                    all_seen_->for_each_fast(std::forward<Fn>(fn));
+                }
+            } else {
+                const Tuple* ptr = tbl_->vec.data();
+                const std::size_t n = tbl_->vec.size();
+                for (std::size_t i = 0; i < n; ++i) {
+                    fn(ptr[i]);
+                }
+            }
+        }
+
+        template <typename Fn>
+        LATTIX_FORCE_INLINE bool for_each_tuple_until(Fn&& fn) const {
+            if (!tbl_ || tbl_->empty()) return false;
+            if constexpr (!is_delta_ver && use_no_total_vec) {
+                if (all_seen_) {
+                    return all_seen_->for_each_fast_until(std::forward<Fn>(fn));
+                }
+                return false;
+            } else {
+                const Tuple* ptr = tbl_->vec.data();
+                const std::size_t n = tbl_->vec.size();
+                for (std::size_t i = 0; i < n; ++i) {
+                    if (fn(ptr[i])) return true;
+                }
+                return false;
+            }
+        }
+
+        template <typename Fn>
+        void parallel_for_each_tuple(::lattix::ThreadPool& pool, Fn&& fn) const {
+            if (!tbl_ || tbl_->empty()) return;
+            if constexpr (!is_delta_ver && use_no_total_vec) {
+                if (all_seen_) {
+                    all_seen_->parallel_for_each(pool, std::forward<Fn>(fn), 128);
+                }
+            } else {
+                const auto& vec = tbl_->vec;
+                if (vec.size() < 128 || pool.num_threads() <= 1) {
+                    const std::size_t wid = ::lattix::ThreadPool::is_parallel_context()
+                                                ? ::lattix::ThreadPool::current_worker_id()
+                                                : ::lattix::kSerialWorkerId;
+                    for (const auto& t : vec) {
+                        fn(wid, t);
+                    }
+                    return;
+                }
+                pool.parallel_for(
+                    0, vec.size(),
+                    [&](std::size_t wid, std::size_t idx) { fn(wid, vec[idx]); },
+                    64);
             }
         }
 
         template <typename Fn>
         void parallel_for_each_tuple(Fn&& fn) const {
-            if (!tbl_ || tbl_->empty()) return;
-            const auto& vec = tbl_->vec;
-            if (vec.size() < 128) {
-                for (const auto& t : vec) {
-                    fn(static_cast<std::size_t>(0), t);
-                }
-                return;
-            }
-            ::lattix::ThreadPool::global().parallel_for(
-                0, vec.size(),
-                [&](std::size_t wid, std::size_t idx) { fn(wid, vec[idx]); },
-                64);
+            parallel_for_each_tuple(::lattix::ThreadPool::global(), std::forward<Fn>(fn));
         }
 
         [[nodiscard]] auto get(const key_type& key) const {
@@ -1106,10 +1652,11 @@ struct default_ds : ProviderBase<default_ds<Tuple, Parallel, Params...>, Tuple, 
                 const auto& slot = std::get<slot_idx>(tbl_->indices.slots);
                 return slot.map.contains_key(slot.template reorder_query_key<Cols...>(key));
             } else {
-                for (const auto& t : tbl_->vec) {
-                    if (detail::project_key<Cols...>(t) == key) return true;
-                }
-                return false;
+                bool found = false;
+                for_each_tuple([&](const Tuple& t) {
+                    if (!found && detail::project_key<Cols...>(t) == key) found = true;
+                });
+                return found;
             }
         }
 
@@ -1150,7 +1697,7 @@ struct default_ds : ProviderBase<default_ds<Tuple, Parallel, Params...>, Tuple, 
             }
         }
 
-        const TableState* tbl_ = nullptr;
+        const TableT* tbl_ = nullptr;
         const SeenStorage* all_seen_ = nullptr;
         const SeenStorage* delta_set_ = nullptr;
         [[no_unique_address]] ProbeField fast_probe_{};
@@ -1181,30 +1728,38 @@ struct default_ds : ProviderBase<default_ds<Tuple, Parallel, Params...>, Tuple, 
             }
         }
 
-        bool insert(const Tuple& t) {
-            if constexpr (use_direct_dedup) {
+        LATTIX_FORCE_INLINE bool insert(const Tuple& t) {
+            if constexpr (is_direct_total_no_idx) {
                 if (!all_seen_.insert(t)) return false;
-                new_vec_.push_back(t);
+                total_.inc_count(1);
+                return true;
+            } else if constexpr (use_direct_dedup) {
+                if (!all_seen_.insert(t)) return false;
+                push_new_fast(t);
                 return true;
             } else {
                 const std::size_t h = SeenStorage::hash_key(t);
                 if (all_seen_.contains_with_hash(t, h)) return false;
                 if (!new_set_.insert_with_hash(t, h)) return false;
-                new_vec_.push_back(t);
+                push_new_fast(t);
                 return true;
             }
         }
 
-        bool insert(Tuple&& t) {
-            if constexpr (use_direct_dedup) {
+        LATTIX_FORCE_INLINE bool insert(Tuple&& t) {
+            if constexpr (is_direct_total_no_idx) {
+                if (!all_seen_.insert(std::move(t))) return false;
+                total_.inc_count(1);
+                return true;
+            } else if constexpr (use_direct_dedup) {
                 if (!all_seen_.insert(t)) return false;
-                new_vec_.push_back(std::move(t));
+                push_new_fast(std::move(t));
                 return true;
             } else {
                 const std::size_t h = SeenStorage::hash_key(t);
                 if (all_seen_.contains_with_hash(t, h)) return false;
                 if (!new_set_.insert_with_hash(t, h)) return false;
-                new_vec_.push_back(std::move(t));
+                push_new_fast(std::move(t));
                 return true;
             }
         }
@@ -1219,13 +1774,16 @@ struct default_ds : ProviderBase<default_ds<Tuple, Parallel, Params...>, Tuple, 
         void push_back(Tuple&& t) { (void)insert(std::move(t)); }
 
         bool insert_parallel(std::size_t worker_id, const Tuple& t) {
-            const std::size_t h = SeenStorage::hash_key(t);
-            if (all_seen_.contains_with_hash(t, h)) return false;
             if constexpr (Parallel) {
+                if (worker_id == ::lattix::kSerialWorkerId) {
+                    return insert(t);
+                }
+                const std::size_t h = SeenStorage::hash_key(t);
+                if (all_seen_.contains_with_hash(t, h)) return false;
                 const std::size_t part = SeenStorage::part_of(h);
                 auto& s = shards_[part];
                 std::lock_guard<std::mutex> lk(s.mtx);
-                if (s.pending_set.insert_with_hash(t, h).second) {
+                if (s.pending_set.insert_bool_with_hash(t, h)) {
                     has_pending_set_.store(true, std::memory_order_relaxed);
                     return true;
                 }
@@ -1237,22 +1795,27 @@ struct default_ds : ProviderBase<default_ds<Tuple, Parallel, Params...>, Tuple, 
         }
 
         // 3-tier lock-free + bounded-batch parallel insert when caller guarantees `worker_id`
-        // is unique per active thread (e.g. inside ThreadPool::parallel_for):
+        // is unique per active thread (or `kSerialWorkerId` on guaranteed single-threaded fast path):
+        //   Tier 0: `kSerialWorkerId` direct serial insert (zero staging/barrier overhead).
         //   Tier 1: Read-only `all_seen_` filter (eliminates all cross-wave duplicates lock-free).
         //   Tier 2: Worker-local 4096-slot epoch-stamped direct-mapped cache (eliminates local
         //           within-wave duplicate storms in L1/L2 cache with 0 locks and 0 atomics).
         //   Tier 3: Bounded batch spill (1024 tuples/bucket -> deduplicate into per-shard
         //           `pending_set` under shard mutex `1/64`), capping pending buffer memory at
         //           <= ~8-16 MB even under O(N^3) duplicate storms!
-        void insert_lockfree(std::size_t worker_id, const Tuple& t) {
-            const std::size_t h = SeenStorage::hash_key(t);
-            if (all_seen_.contains_with_hash(t, h)) return;
+        LATTIX_FORCE_INLINE void insert_lockfree(std::size_t worker_id, const Tuple& t) {
             if constexpr (Parallel) {
+                if (worker_id == ::lattix::kSerialWorkerId) {
+                    (void)insert(t);
+                    return;
+                }
+                const std::size_t h = SeenStorage::hash_key(t);
+                if (all_seen_.contains_with_hash(t, h)) return;
                 const std::size_t part = SeenStorage::part_of(h);
-                if (worker_id < part_delta_.num_workers()) {
+                if (worker_id < part_delta_.num_workers()) [[likely]] {
                     if constexpr (std::is_default_constructible_v<Tuple>) {
                         auto& wc = worker_caches_[worker_id];
-                        if (!wc.slots) {
+                        if (!wc.slots) [[unlikely]] {
                             wc.slots = std::make_unique<CacheSlot[]>(kWorkerCacheSize);
                         }
                         auto& slot = wc.slots[h & (kWorkerCacheSize - 1)];
@@ -1269,7 +1832,7 @@ struct default_ds : ProviderBase<default_ds<Tuple, Parallel, Params...>, Tuple, 
                 } else {
                     auto& s = shards_[part];
                     std::lock_guard<std::mutex> lk(s.mtx);
-                    if (s.pending_set.insert_with_hash(t, h).second) {
+                    if (s.pending_set.insert_bool_with_hash(t, h)) {
                         has_pending_set_.store(true, std::memory_order_relaxed);
                     }
                 }
@@ -1290,27 +1853,35 @@ struct default_ds : ProviderBase<default_ds<Tuple, Parallel, Params...>, Tuple, 
 
         void prepare_scc() {
             drain_shards_to_new();
-            if (!delta_.empty()) {
-                total_.merge_from_disjoint(delta_);
-                delta_set_.clear();
-            }
-            if (!new_vec_.empty()) {
-                if constexpr (use_direct_dedup) {
-                    if (total_.empty()) {
-                        total_.vec.swap(new_vec_);
-                        new_vec_.clear();
-                        total_.rebuild_indices_from_vec();
-                    } else {
-                        total_.vec.reserve(total_.vec.size() + new_vec_.size());
-                        for (auto& t : new_vec_) {
-                            total_.add_unique(std::move(t));
-                        }
-                        new_vec_.clear();
-                    }
-                } else {
+            if constexpr (use_no_total_vec) {
+                if (!use_direct_dedup && !new_vec_.empty()) {
                     fold_new_set_into_all_seen(/*clear_new_set=*/true);
+                }
+                new_vec_.clear();
+                delta_.clear();
+                const std::size_t n = all_seen_.size();
+                if (n > 0) {
+                    delta_.vec.reserve(n);
+                    all_seen_.for_each_fast([&](const Tuple& t) { delta_.vec.push_back(t); });
+                    delta_.rebuild_indices_from_vec();
+                }
+                total_.clear();
+                if constexpr (!use_direct_dedup) {
+                    copy_all_seen_to_delta_set();
+                }
+                return;
+            } else {
+                if (!delta_.empty()) {
+                    total_.merge_from_disjoint(delta_);
+                    delta_set_.clear();
+                }
+                if (!new_vec_.empty()) {
+                    if constexpr (!use_direct_dedup) {
+                        fold_new_set_into_all_seen(/*clear_new_set=*/true);
+                    }
                     if (total_.empty()) {
                         total_.vec.swap(new_vec_);
+                        total_.set_count(total_.vec.size());
                         new_vec_.clear();
                         total_.rebuild_indices_from_vec();
                     } else {
@@ -1321,11 +1892,13 @@ struct default_ds : ProviderBase<default_ds<Tuple, Parallel, Params...>, Tuple, 
                         new_vec_.clear();
                     }
                 }
-            }
-            delta_ = std::move(total_);
-            total_.clear();
-            if constexpr (!use_direct_dedup) {
-                copy_all_seen_to_delta_set();
+                delta_.clear();
+                delta_.vec.swap(total_.vec);
+                total_.clear();
+                delta_.rebuild_indices_from_vec();
+                if constexpr (!use_direct_dedup) {
+                    copy_all_seen_to_delta_set();
+                }
             }
         }
 
@@ -1353,6 +1926,10 @@ struct default_ds : ProviderBase<default_ds<Tuple, Parallel, Params...>, Tuple, 
 
         void update_indices() {
             drain_shards_to_new();
+            if constexpr (is_direct_total_no_idx) {
+                total_.set_count(all_seen_.size());
+                return;
+            }
             if (!delta_.empty()) {
                 total_.merge_from_disjoint(delta_);
                 if constexpr (!use_direct_dedup) {
@@ -1363,16 +1940,30 @@ struct default_ds : ProviderBase<default_ds<Tuple, Parallel, Params...>, Tuple, 
                 if constexpr (!use_direct_dedup) {
                     fold_new_set_into_all_seen(/*clear_new_set=*/true);
                 }
-                if (total_.empty()) {
-                    total_.vec.swap(new_vec_);
-                    new_vec_.clear();
-                    total_.rebuild_indices_from_vec();
-                } else {
-                    total_.vec.reserve(total_.vec.size() + new_vec_.size());
-                    for (auto& t : new_vec_) {
-                        total_.add_unique(std::move(t));
+                if constexpr (use_no_total_vec) {
+                    if (total_.empty()) {
+                        total_.build_indices_from_vec(new_vec_);
+                        total_.set_count(new_vec_.size());
+                    } else {
+                        for (const auto& t : new_vec_) {
+                            total_.indices.insert_tuple(t);
+                        }
+                        total_.inc_count(new_vec_.size());
                     }
-                    new_vec_.clear();
+                    std::vector<Tuple>{}.swap(new_vec_);
+                } else {
+                    if (total_.empty()) {
+                        total_.vec.swap(new_vec_);
+                        total_.set_count(total_.vec.size());
+                        new_vec_.clear();
+                        total_.rebuild_indices_from_vec();
+                    } else {
+                        total_.vec.reserve(total_.vec.size() + new_vec_.size());
+                        for (auto& t : new_vec_) {
+                            total_.add_unique(std::move(t));
+                        }
+                        new_vec_.clear();
+                    }
                 }
             }
         }
@@ -1434,11 +2025,18 @@ struct default_ds : ProviderBase<default_ds<Tuple, Parallel, Params...>, Tuple, 
         }
 
         [[nodiscard]] std::vector<Tuple> to_vec() const {
-            std::vector<Tuple> out;
-            out.reserve(len());
-            out.insert(out.end(), total_.vec.begin(), total_.vec.end());
-            out.insert(out.end(), delta_.vec.begin(), delta_.vec.end());
-            return out;
+            if constexpr (use_no_total_vec) {
+                std::vector<Tuple> out;
+                out.reserve(all_seen_.size());
+                all_seen_.for_each_fast([&](const Tuple& t) { out.push_back(t); });
+                return out;
+            } else {
+                std::vector<Tuple> out;
+                out.reserve(len());
+                out.insert(out.end(), total_.vec.begin(), total_.vec.end());
+                out.insert(out.end(), delta_.vec.begin(), delta_.vec.end());
+                return out;
+            }
         }
 
     private:
@@ -1464,6 +2062,23 @@ struct default_ds : ProviderBase<default_ds<Tuple, Parallel, Params...>, Tuple, 
             std::vector<Tuple> vec;
         };
 
+        LATTIX_NOINLINE void push_new_vec_grow(const Tuple& t) {
+            new_vec_.push_back(t);
+        }
+
+        LATTIX_NOINLINE void push_new_vec_grow(Tuple&& t) {
+            new_vec_.push_back(std::move(t));
+        }
+
+        template <typename T>
+        LATTIX_FORCE_INLINE void push_new_fast(T&& t) {
+            if (new_vec_.size() < new_vec_.capacity()) [[likely]] {
+                new_vec_.push_back(std::forward<T>(t));
+            } else {
+                push_new_vec_grow(std::forward<T>(t));
+            }
+        }
+
         void advance_worker_cache_epoch() noexcept {
             if constexpr (Parallel && std::is_default_constructible_v<Tuple>) {
                 if (worker_cache_epoch_ == UINT32_MAX) {
@@ -1481,7 +2096,7 @@ struct default_ds : ProviderBase<default_ds<Tuple, Parallel, Params...>, Tuple, 
             }
         }
 
-        void spill_worker_bucket(std::size_t worker_id, std::size_t part) {
+        LATTIX_NOINLINE void spill_worker_bucket(std::size_t worker_id, std::size_t part) {
             if constexpr (Parallel) {
                 auto& vec = part_delta_.worker_bucket(worker_id, part);
                 if (vec.empty()) return;
@@ -1491,7 +2106,7 @@ struct default_ds : ProviderBase<default_ds<Tuple, Parallel, Params...>, Tuple, 
                     std::lock_guard<std::mutex> lk(s.mtx);
                     for (auto& elem : vec) {
                         const std::size_t eh = SeenStorage::hash_key(elem);
-                        if (s.pending_set.insert_with_hash(std::move(elem), eh).second) {
+                        if (s.pending_set.insert_bool_with_hash(std::move(elem), eh)) {
                             added_any = true;
                         }
                     }
@@ -1518,9 +2133,9 @@ struct default_ds : ProviderBase<default_ds<Tuple, Parallel, Params...>, Tuple, 
                         }
                     } else {
                         dst.reserve(dst.size() + src.size());
-                        for (const auto& t : src) {
+                        src.for_each_fast([&](const Tuple& t) {
                             dst.insert_unique_unchecked(t);
-                        }
+                        });
                         if (clear_new_set) src.clear();
                     }
                 };
@@ -1576,6 +2191,42 @@ struct default_ds : ProviderBase<default_ds<Tuple, Parallel, Params...>, Tuple, 
                     return;
                 }
 
+                // One-shot direct_total parallel turbo merge: fold all 64 shards directly
+                // into `all_seen_` in parallel with ZERO `par_new_bufs_` / `new_vec_` copies!
+                if constexpr (is_direct_total_no_idx) {
+                    auto merge_direct = [&](std::size_t p) {
+                        auto& seen_sh = all_seen_.store[p].set;
+                        if (any_spilled) {
+                            auto& pend = shards_[p].pending_set;
+                            if (!pend.empty()) {
+                                if (seen_sh.empty()) {
+                                    seen_sh = std::move(pend);
+                                } else {
+                                    seen_sh.reserve(seen_sh.size() + pend.size());
+                                    pend.for_each_fast([&](const Tuple& t) {
+                                        (void)seen_sh.insert_bool(t);
+                                    });
+                                }
+                                detail::ByodsSet<Tuple>{}.swap(pend);
+                            }
+                        }
+                        if (buffered_cnt > 0) {
+                            part_delta_.drain_partition(p, [&](Tuple& t) {
+                                const std::size_t h = SeenStorage::hash_key(t);
+                                (void)seen_sh.insert_bool_with_hash(std::move(t), h);
+                            });
+                        }
+                    };
+                    if (!any_spilled && buffered_cnt < kParBarrierThreshold) {
+                        for (std::size_t p = 0; p < num_shards; ++p) merge_direct(p);
+                    } else {
+                        ::lattix::ThreadPool::global().parallel_for(0, num_shards, merge_direct, 1);
+                    }
+                    part_delta_.mark_drained();
+                    advance_worker_cache_epoch();
+                    return;
+                }
+
                 auto process_shard = [&](std::size_t p) {
                     auto& seen_sh = all_seen_.store[p].set;
                     auto& out_vec = par_new_bufs_[p].vec;
@@ -1590,33 +2241,33 @@ struct default_ds : ProviderBase<default_ds<Tuple, Parallel, Params...>, Tuple, 
                                     // Fast O(1) ownership transfer: all tuples in `pend` are
                                     // already unique and unseen!
                                     seen_sh = std::move(pend);
-                                    for (const auto& t : seen_sh) {
+                                    seen_sh.for_each_fast([&](const Tuple& t) {
                                         out_vec.push_back(t);
-                                    }
+                                    });
                                 } else {
                                     seen_sh.reserve(seen_sh.size() + pend.size());
-                                    for (const auto& t : pend) {
-                                        if (seen_sh.insert(t).second) {
+                                    pend.for_each_fast([&](const Tuple& t) {
+                                        if (seen_sh.insert_bool(t)) {
                                             out_vec.push_back(t);
                                         }
-                                    }
+                                    });
                                 }
                             } else {
                                 auto& nset = new_set_.store[p].set;
                                 if (nset.empty() && seen_sh.empty()) {
                                     nset = std::move(pend);
-                                    for (const auto& t : nset) {
+                                    nset.for_each_fast([&](const Tuple& t) {
                                         out_vec.push_back(t);
-                                    }
+                                    });
                                 } else {
                                     nset.reserve(nset.size() + pend.size());
-                                    for (const auto& t : pend) {
+                                    pend.for_each_fast([&](const Tuple& t) {
                                         const std::size_t h = SeenStorage::hash_key(t);
                                         if (!seen_sh.contains_with_hash(t, h) &&
-                                            nset.insert_with_hash(t, h).second) {
+                                            nset.insert_bool_with_hash(t, h)) {
                                             out_vec.push_back(t);
                                         }
-                                    }
+                                    });
                                 }
                             }
                             detail::ByodsSet<Tuple>{}.swap(pend);
@@ -1627,12 +2278,12 @@ struct default_ds : ProviderBase<default_ds<Tuple, Parallel, Params...>, Tuple, 
                         part_delta_.drain_partition(p, [&](Tuple& t) {
                             const std::size_t h = SeenStorage::hash_key(t);
                             if constexpr (use_direct_dedup) {
-                                if (seen_sh.insert_with_hash(t, h).second) {
+                                if (seen_sh.insert_bool_with_hash(t, h)) {
                                     out_vec.push_back(std::move(t));
                                 }
                             } else {
                                 if (!seen_sh.contains_with_hash(t, h) &&
-                                    new_set_.store[p].set.insert_with_hash(t, h).second) {
+                                    new_set_.store[p].set.insert_bool_with_hash(t, h)) {
                                     out_vec.push_back(std::move(t));
                                 }
                             }
@@ -1648,6 +2299,7 @@ struct default_ds : ProviderBase<default_ds<Tuple, Parallel, Params...>, Tuple, 
                     ::lattix::ThreadPool::global().parallel_for(0, num_shards, process_shard, 1);
                 }
 
+                part_delta_.mark_drained();
                 advance_worker_cache_epoch();
 
                 std::size_t added = 0;
@@ -1673,8 +2325,8 @@ struct default_ds : ProviderBase<default_ds<Tuple, Parallel, Params...>, Tuple, 
             }
         }
 
-        TableState total_;
-        TableState delta_;
+        TotalTableState total_;
+        DeltaTableState delta_;
         SeenStorage all_seen_;
         SeenStorage delta_set_;
         SeenStorage new_set_;
