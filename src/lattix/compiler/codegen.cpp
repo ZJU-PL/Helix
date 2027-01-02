@@ -2308,6 +2308,10 @@ private:
 
             const bool direct_leaf = (idx + 1 >= rule.body.size()) && bc->cond_clauses.empty();
             if (bc->index.key_cols.empty()) {
+                if (direct_leaf) {
+                    os << ind << "if (!" << view_var << ".empty()) return true;\n";
+                    return;
+                }
                 const std::string tup_var = fresh("__tup_");
                 os << ind << "if (lattix::byods::for_each_tuple_until_view(" << view_var
                    << ", [&]([[maybe_unused]] const auto& " << tup_var << ") LATTIX_LAMBDA_INLINE -> bool {\n";
@@ -2322,9 +2326,7 @@ private:
                 emit_cond_clauses_chain(os, bc->cond_clauses, 0, indent + 1, [&]() {
                     emit_existential_items(os, rule, idx + 1, indent + 1, hoisted);
                 });
-                if (!direct_leaf) {
-                    os << ind << "    return false;\n";
-                }
+                os << ind << "    return false;\n";
                 os << ind << "})) return true;\n";
             } else {
                 std::vector<std::string> key_types;
@@ -2339,7 +2341,7 @@ private:
                 os << ind << "const " << tuple_type_str(key_types) << " " << key_var
                    << "(" << key_args.str() << ");\n";
 
-                if (bc->index.val_cols.empty()) {
+                if (bc->index.val_cols.empty() || direct_leaf) {
                     os << ind << "if (" << view_var << ".contains(" << key_var << ")) {\n";
                     emit_cond_clauses_chain(os, bc->cond_clauses, 0, indent + 1, [&]() {
                         emit_existential_items(os, rule, idx + 1, indent + 1, hoisted);
@@ -2361,9 +2363,7 @@ private:
                     emit_cond_clauses_chain(os, bc->cond_clauses, 0, indent + 1, [&]() {
                         emit_existential_items(os, rule, idx + 1, indent + 1, hoisted);
                     });
-                    if (!direct_leaf) {
-                        os << ind << "    return false;\n";
-                    }
+                    os << ind << "    return false;\n";
                     os << ind << "})) return true;\n";
                 }
             }
