@@ -1,0 +1,228 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Constrained Horn Clauses (CHC / Horn) &mdash; Helix 0.1.1 documentation</title>
+      <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../_static/documentation_options.js?v=a58bc63e"></script>
+      <script src="../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../genindex.html" />
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="Helix Architecture" href="../architecture.html" />
+    <link rel="prev" title="Optimization (MaxSMT &amp; OMT)" href="optimization.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../index.html" class="icon icon-home">
+            Helix
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../installation.html">Installation &amp; Building</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../binary/binary.html">Binary (CLI) Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../api/api.html">API Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../options.html">Options Reference</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proofs/proofs.html">Proof Production &amp; Verification</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../resource-limits.html">Resource Limits &amp; Interruption</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../statistics.html">Statistics &amp; Phase Timers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/examples.html">Examples</a></li>
+<li class="toctree-l1 current"><a class="reference internal" href="theories.html">Theories, Engines &amp; Frontends Overview</a><ul class="current">
+<li class="toctree-l2"><a class="reference internal" href="theories.html#logic-parsing-feature-flags">Logic Parsing &amp; Feature Flags</a></li>
+<li class="toctree-l2 current"><a class="reference internal" href="theories.html#engine-dispatch-overview">Engine Dispatch Overview</a><ul class="current">
+<li class="toctree-l3"><a class="reference internal" href="arithmetic.html">Arithmetic &amp; MCSAT</a></li>
+<li class="toctree-l3"><a class="reference internal" href="bitvectors.html">Bit-Vectors</a></li>
+<li class="toctree-l3"><a class="reference internal" href="floatingpoint.html">Floating-Point Arithmetic</a></li>
+<li class="toctree-l3"><a class="reference internal" href="strings.html">Strings &amp; Regular Languages</a></li>
+<li class="toctree-l3"><a class="reference internal" href="arrays-uf-datatypes.html">UF, Arrays, Datatypes &amp; Finite Fields</a></li>
+<li class="toctree-l3"><a class="reference internal" href="special-relations.html">Special Relations</a></li>
+<li class="toctree-l3"><a class="reference internal" href="quantifiers.html">Quantifiers, Exists-Forall, QSAT &amp; FO Engines</a></li>
+<li class="toctree-l3"><a class="reference internal" href="sygus.html">SyGuS, Abduction &amp; <code class="docutils literal notranslate"><span class="pre">find-synth</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="tptp.html">TPTP Frontend (CNF / FOF / TFF / TF1)</a></li>
+<li class="toctree-l3"><a class="reference internal" href="interpolation.html">Craig Interpolation</a></li>
+<li class="toctree-l3"><a class="reference internal" href="optimization.html">Optimization (MaxSMT &amp; OMT)</a></li>
+<li class="toctree-l3 current"><a class="current reference internal" href="#">Constrained Horn Clauses (CHC / Horn)</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="#running-chc-benchmarks">Running CHC Benchmarks</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#engines-techniques-src-chc">Engines &amp; Techniques (<code class="docutils literal notranslate"><span class="pre">src/chc/</span></code>)</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#polarity-convention-horn-vs-fixedpoint">Polarity Convention: <code class="docutils literal notranslate"><span class="pre">HORN</span></code> vs. <code class="docutils literal notranslate"><span class="pre">Fixedpoint</span></code></a></li>
+<li class="toctree-l4"><a class="reference internal" href="#smt-lib-2-extensions">SMT-LIB 2 Extensions</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#key-options">Key Options</a></li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Helix Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proof_milestones.html">Proof Milestones</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../references.html">References &amp; Acknowledgements</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../genindex.html">Index</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../index.html">Helix</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="theories.html">Theories, Engines &amp; Frontends Overview</a></li>
+      <li class="breadcrumb-item active">Constrained Horn Clauses (CHC / Horn)</li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="constrained-horn-clauses-chc-horn">
+<h1>Constrained Horn Clauses (CHC / Horn)<a class="headerlink" href="#constrained-horn-clauses-chc-horn" title="Link to this heading"></a></h1>
+<p>Helix includes a full multi-engine Constrained Horn Clause solver (<code class="docutils literal notranslate"><span class="pre">src/chc/</span></code>, <code class="docutils literal notranslate"><span class="pre">namespace</span> <span class="pre">helix::chc</span></code>) supporting <code class="docutils literal notranslate"><span class="pre">(set-logic</span> <span class="pre">HORN)</span></code>, the <code class="docutils literal notranslate"><span class="pre">-horn</span></code> CLI mode, and Z3-compatible <code class="docutils literal notranslate"><span class="pre">Fixedpoint</span></code> APIs across C, C++, and Python.</p>
+<section id="running-chc-benchmarks">
+<h2>Running CHC Benchmarks<a class="headerlink" href="#running-chc-benchmarks" title="Link to this heading"></a></h2>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="c1"># Standard SMT-LIB 2 HORN script</span>
+./build/release/src/helix<span class="w"> </span>input.smt2
+
+<span class="c1"># CHC/Horn mode (implicit HORN logic + implicit (check-sat) at EOF)</span>
+./build/release/src/helix<span class="w"> </span>-horn<span class="w"> </span>input.smt2
+</pre></div>
+</div>
+<p>Select an engine explicitly with <code class="docutils literal notranslate"><span class="pre">-o</span> <span class="pre">chc.engine=&lt;engine&gt;</span></code> or <code class="docutils literal notranslate"><span class="pre">(set-option</span> <span class="pre">:chc.engine</span> <span class="pre">&lt;engine&gt;)</span></code>:
+<code class="docutils literal notranslate"><span class="pre">auto</span></code> (default), <code class="docutils literal notranslate"><span class="pre">portfolio</span></code>, <code class="docutils literal notranslate"><span class="pre">cegar</span></code>, <code class="docutils literal notranslate"><span class="pre">spacer</span></code>, <code class="docutils literal notranslate"><span class="pre">symex</span></code>, <code class="docutils literal notranslate"><span class="pre">kind</span></code>, <code class="docutils literal notranslate"><span class="pre">tpa</span></code>, <code class="docutils literal notranslate"><span class="pre">bit-ic3</span></code> (alias: <code class="docutils literal notranslate"><span class="pre">bit_ic3</span></code>), <code class="docutils literal notranslate"><span class="pre">quic3</span></code>, <code class="docutils literal notranslate"><span class="pre">ice</span></code>, <code class="docutils literal notranslate"><span class="pre">symabs</span></code>.</p>
+</section>
+<section id="engines-techniques-src-chc">
+<h2>Engines &amp; Techniques (<code class="docutils literal notranslate"><span class="pre">src/chc/</span></code>)<a class="headerlink" href="#engines-techniques-src-chc" title="Link to this heading"></a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">src/chc/</span></code> is organized into four clean layers:</p>
+<ul class="simple">
+<li><p><strong>Core</strong> (<code class="docutils literal notranslate"><span class="pre">src/chc/</span></code>): <code class="docutils literal notranslate"><span class="pre">chc_clause</span></code> (IR, worker solver, back-translators), <code class="docutils literal notranslate"><span class="pre">chc_parser</span></code>, <code class="docutils literal notranslate"><span class="pre">chc_preprocessor</span></code> (<code class="docutils literal notranslate"><span class="pre">:chc.preprocess</span></code>), <code class="docutils literal notranslate"><span class="pre">chc_verifier</span></code> (<code class="docutils literal notranslate"><span class="pre">:chc.verify-solution</span></code>), and <code class="docutils literal notranslate"><span class="pre">chc_solver</span></code> (portfolio orchestrator).</p></li>
+<li><p><strong>Shared Analyses</strong> (<code class="docutils literal notranslate"><span class="pre">src/chc/analysis/</span></code>): <code class="docutils literal notranslate"><span class="pre">chc_karr</span></code> (Karr affine subspace analysis &amp; affine transfer helpers), <code class="docutils literal notranslate"><span class="pre">chc_pred_store</span></code> (predicate store &amp; interval mining), <code class="docutils literal notranslate"><span class="pre">chc_accel</span></code> (loop acceleration, <code class="docutils literal notranslate"><span class="pre">:chc.accel</span></code>), and <code class="docutils literal notranslate"><span class="pre">chc_tree_interp</span></code> (tree Craig interpolation).</p></li>
+<li><p><strong>Theory Encodings</strong> (<code class="docutils literal notranslate"><span class="pre">src/chc/encoding/</span></code>): <code class="docutils literal notranslate"><span class="pre">chc_bv_encoding</span></code> / <code class="docutils literal notranslate"><span class="pre">chc_bv_signed</span></code> (word-level unsigned and signed BV-to-Int encodings with refinement, <code class="docutils literal notranslate"><span class="pre">:chc.bv-encoding</span></code>).</p></li>
+<li><p><strong>Engines</strong> (<code class="docutils literal notranslate"><span class="pre">src/chc/engines/</span></code>, 1-to-1 with <code class="docutils literal notranslate"><span class="pre">:chc.engine</span></code> modes, plus internal <code class="docutils literal notranslate"><span class="pre">engines/ts_common/</span></code> for linear transition-system reduction &amp; bounded PDR shared exclusively by <code class="docutils literal notranslate"><span class="pre">kind</span></code> and <code class="docutils literal notranslate"><span class="pre">tpa</span></code>):</p></li>
+</ul>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Engine Directory</p></th>
+<th class="head"><p>Role</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">engines/spacer/</span></code></p></td>
+<td><p>Spacer-style IC3/PDR with MBP, Inductive Unsat Cores, convex closure, and Global Guidance (<code class="docutils literal notranslate"><span class="pre">:chc.global-guidance</span></code>)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">engines/cegar/</span></code></p></td>
+<td><p>Bottom-up CEGAR with loop template abstraction (<code class="docutils literal notranslate"><span class="pre">chc_loop_templates</span></code>) and template interpolation (<code class="docutils literal notranslate"><span class="pre">:chc.template-interp</span></code>)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">engines/kind/</span></code></p></td>
+<td><p>k-Induction engine over linear transition systems (<code class="docutils literal notranslate"><span class="pre">:chc.kind</span></code>)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">engines/tpa/</span></code></p></td>
+<td><p>Binary Transition Power Abstraction engine (<code class="docutils literal notranslate"><span class="pre">:chc.tpa</span></code>)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">engines/bit_ic3/</span></code></p></td>
+<td><p>Bit-vector IC3 with Houdini/encoding/reconstruction (<code class="docutils literal notranslate"><span class="pre">:chc.bit-ic3</span></code>, <code class="docutils literal notranslate"><span class="pre">:chc.bv-encoding</span></code>)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">engines/quic3/</span></code></p></td>
+<td><p>QuIC3 quantified array IC3 (<code class="docutils literal notranslate"><span class="pre">:chc.quic3</span></code>, <code class="docutils literal notranslate"><span class="pre">:chc.array-split</span></code>)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">engines/ice/</span></code></p></td>
+<td><p>HoIce-style ICE-DT learning engine for linear/non-linear CHCs over Int, Real, Bool, ADTs, and Strings (including JointSFA-ICE, exact automata teacher, word-equation disequality, PCP suffix-closure, Lyndon, and KMP substring-count provers; <code class="docutils literal notranslate"><span class="pre">:chc.ice</span></code>)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">engines/symabs/</span></code></p></td>
+<td><p>Symbolic abstraction engine using cutpoint LBE, Bourdoncle WTO widening/narrowing, SymBA/OMT abstraction over Interval/Zone/Octagon/Poly domains, demand-driven guard partitioning, and bidirectional concrete witness <code class="docutils literal notranslate"><span class="pre">unsat</span></code> probing (<code class="docutils literal notranslate"><span class="pre">:chc.symabs</span></code>, default <code class="docutils literal notranslate"><span class="pre">false</span></code> in portfolio; <code class="docutils literal notranslate"><span class="pre">:chc.symabs-domain</span></code>, <code class="docutils literal notranslate"><span class="pre">:chc.symabs-lbe</span></code>, <code class="docutils literal notranslate"><span class="pre">:chc.symabs-widening-delay</span></code>, <code class="docutils literal notranslate"><span class="pre">:chc.symabs-narrowing-iters</span></code>, <code class="docutils literal notranslate"><span class="pre">:chc.symabs-max-oct-cluster</span></code>, <code class="docutils literal notranslate"><span class="pre">:chc.symabs-partition-bits</span></code>)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">engines/symex/</span></code></p></td>
+<td><p>Bounded forward symbolic execution / BMC for fast counterexamples (<code class="docutils literal notranslate"><span class="pre">:chc.symex-max-depth</span></code>, <code class="docutils literal notranslate"><span class="pre">:chc.symex-timeout-ms</span></code>)</p></td>
+</tr>
+</tbody>
+</table>
+<p>The portfolio orchestrator (<code class="docutils literal notranslate"><span class="pre">ChcSolver</span></code>) runs geometric escalation rounds controlled by <code class="docutils literal notranslate"><span class="pre">:chc.portfolio-max-rounds</span></code> (default <code class="docutils literal notranslate"><span class="pre">6</span></code>; <code class="docutils literal notranslate"><span class="pre">0</span></code> = single round only).</p>
+</section>
+<section id="polarity-convention-horn-vs-fixedpoint">
+<h2>Polarity Convention: <code class="docutils literal notranslate"><span class="pre">HORN</span></code> vs. <code class="docutils literal notranslate"><span class="pre">Fixedpoint</span></code><a class="headerlink" href="#polarity-convention-horn-vs-fixedpoint" title="Link to this heading"></a></h2>
+<div class="admonition important">
+<p class="admonition-title">Important</p>
+<p>Match Z3’s standard polarity difference between the two interfaces:</p>
+<ul class="simple">
+<li><p><strong>SMT-LIB 2</strong> <code class="docutils literal notranslate"><span class="pre">(set-logic</span> <span class="pre">HORN)</span></code> / <code class="docutils literal notranslate"><span class="pre">solve_problem</span></code>: <code class="docutils literal notranslate"><span class="pre">sat</span></code> means inductive invariants exist (<strong>safe</strong>); <code class="docutils literal notranslate"><span class="pre">unsat</span></code> means a counterexample derivation exists (<strong>unsafe</strong>).</p></li>
+<li><p><strong>Z3-style</strong> <code class="docutils literal notranslate"><span class="pre">Fixedpoint::query(...)</span></code>: <code class="docutils literal notranslate"><span class="pre">sat</span></code> means the query IS derivable (<strong>counterexample / unsafe</strong>); <code class="docutils literal notranslate"><span class="pre">unsat</span></code> means the query is NOT derivable (<strong>safe</strong>, inductive invariants exist).</p></li>
+</ul>
+</div>
+</section>
+<section id="smt-lib-2-extensions">
+<h2>SMT-LIB 2 Extensions<a class="headerlink" href="#smt-lib-2-extensions" title="Link to this heading"></a></h2>
+<p>Helix supports Z3/CHC-COMP commands:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">declare-rel</span></code>, <code class="docutils literal notranslate"><span class="pre">declare-var</span></code>, <code class="docutils literal notranslate"><span class="pre">rule</span></code>, <code class="docutils literal notranslate"><span class="pre">query</span></code></p></li>
+<li><p>Standard CHC-COMP quantified <code class="docutils literal notranslate"><span class="pre">(forall</span> <span class="pre">(...)</span> <span class="pre">(=&gt;</span> <span class="pre">...</span> <span class="pre">(Inv</span> <span class="pre">...)))</span></code> assertions under <code class="docutils literal notranslate"><span class="pre">(set-logic</span> <span class="pre">HORN)</span></code></p></li>
+</ul>
+</section>
+<section id="key-options">
+<h2>Key Options<a class="headerlink" href="#key-options" title="Link to this heading"></a></h2>
+<p>See <a class="reference internal" href="../options.html"><span class="doc">Options Reference</span></a> for all 26 <code class="docutils literal notranslate"><span class="pre">:chc.*</span></code> options.</p>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="optimization.html" class="btn btn-neutral float-left" title="Optimization (MaxSMT &amp; OMT)" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="../architecture.html" class="btn btn-neutral float-right" title="Helix Architecture" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2027, the authors of Helix.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

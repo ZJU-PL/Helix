@@ -1,0 +1,231 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="./">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Proof Milestones &mdash; Helix 0.1.1 documentation</title>
+      <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="_static/jquery.js?v=5d32c60e"></script>
+      <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="_static/documentation_options.js?v=a58bc63e"></script>
+      <script src="_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="genindex.html" />
+    <link rel="search" title="Search" href="search.html" />
+    <link rel="next" title="References &amp; Acknowledgements" href="references.html" />
+    <link rel="prev" title="Helix Architecture" href="architecture.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="index.html" class="icon icon-home">
+            Helix
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="installation.html">Installation &amp; Building</a></li>
+<li class="toctree-l1"><a class="reference internal" href="binary/binary.html">Binary (CLI) Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="api/api.html">API Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="options.html">Options Reference</a></li>
+<li class="toctree-l1"><a class="reference internal" href="proofs/proofs.html">Proof Production &amp; Verification</a></li>
+<li class="toctree-l1"><a class="reference internal" href="resource-limits.html">Resource Limits &amp; Interruption</a></li>
+<li class="toctree-l1"><a class="reference internal" href="statistics.html">Statistics &amp; Phase Timers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="examples/examples.html">Examples</a></li>
+<li class="toctree-l1"><a class="reference internal" href="theories/theories.html">Theories, Engines &amp; Frontends Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="architecture.html">Helix Architecture</a></li>
+<li class="toctree-l1 current"><a class="current reference internal" href="#">Proof Milestones</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="#m0-non-bv-native-resolute-parity-with-smtinterpol-done">M0. Non-BV native Resolute parity with SMTInterpol (done)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#m1-remaining-non-bv-native-gaps">M1. Remaining non-BV native gaps</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#m2-hole-free-non-bv-alethe-export">M2. Hole-free non-BV Alethe export</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#m3-external-checking-carcara-lean-isabelle">M3. External checking (Carcara, Lean/Isabelle)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#m4-bit-vector-proof-backend-qf-bv-lrat-done-abv-ufbv-open">M4. Bit-vector proof backend (<code class="docutils literal notranslate"><span class="pre">QF_BV</span></code> LRAT done; <code class="docutils literal notranslate"><span class="pre">ABV</span></code>/<code class="docutils literal notranslate"><span class="pre">UFBV</span></code> open)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#m5-other-theories-long-term">M5. Other theories (long-term)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#m6-checker-tcb-size-and-ci">M6. Checker TCB, size, and CI</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#summary">Summary</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="references.html">References &amp; Acknowledgements</a></li>
+<li class="toctree-l1"><a class="reference internal" href="genindex.html">Index</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="index.html">Helix</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="index.html" class="icon icon-home" aria-label="Home"></a></li>
+      <li class="breadcrumb-item active">Proof Milestones</li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="proof-milestones">
+<h1>Proof Milestones<a class="headerlink" href="#proof-milestones" title="Link to this heading"></a></h1>
+<p>Scope: proof generation and checking only. Reference points are Java SMTInterpol (native Resolute proofs) and cvc5 (Alethe / multi-backend proofs for external checkers).</p>
+<p>Out of scope for now: NLA/FP/Strings/FF proofs, and known limitations in external checkers such as Carcara.</p>
+<section id="m0-non-bv-native-resolute-parity-with-smtinterpol-done">
+<h2>M0. Non-BV native Resolute parity with SMTInterpol (done)<a class="headerlink" href="#m0-non-bv-native-resolute-parity-with-smtinterpol-done" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p>Strict <code class="docutils literal notranslate"><span class="pre">ResoluteChecker</span></code> with asserted/assumption provenance checks.</p></li>
+<li><p>Iterative <code class="docutils literal notranslate"><span class="pre">ProofTracker</span></code> (no recursion depth cutoff), native <code class="docutils literal notranslate"><span class="pre">:total-int</span></code> + Farkas Gomory cuts, <code class="docutils literal notranslate"><span class="pre">Trichotomy</span></code>, <code class="docutils literal notranslate"><span class="pre">quant_cong</span></code>, <code class="docutils literal notranslate"><span class="pre">dt-match</span></code>, negative-divisor <code class="docutils literal notranslate"><span class="pre">mod</span></code>, <code class="docutils literal notranslate"><span class="pre">assumptionPreproc</span></code>, duplicate-arg <code class="docutils literal notranslate"><span class="pre">congruence</span></code> dedup, integer min-slack clause bridging, and <code class="docutils literal notranslate"><span class="pre">RecyclePivots</span></code> <code class="docutils literal notranslate"><span class="pre">quant</span></code> leaf handling.</p></li>
+</ul>
+</section>
+<section id="m1-remaining-non-bv-native-gaps">
+<h2>M1. Remaining non-BV native gaps<a class="headerlink" href="#m1-remaining-non-bv-native-gaps" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p>Produce proofs across incremental <code class="docutils literal notranslate"><span class="pre">(push)</span></code>/<code class="docutils literal notranslate"><span class="pre">(pop)</span></code> scopes.</p></li>
+<li><p>Remove remaining loose checks: <code class="docutils literal notranslate"><span class="pre">:farkas</span></code> without explicit multipliers, <code class="docutils literal notranslate"><span class="pre">leaf_raw</span></code> unit fallback in <code class="docutils literal notranslate"><span class="pre">res</span></code>, and align <code class="docutils literal notranslate"><span class="pre">proof_engine.cpp::check_farkas_lemma</span></code> with <code class="docutils literal notranslate"><span class="pre">ResoluteChecker</span></code>.</p></li>
+<li><p>Expand SMT-COMP 2025 benchmarks (<code class="docutils literal notranslate"><span class="pre">single_query</span></code> with longer timeouts and <code class="docutils literal notranslate"><span class="pre">incremental</span></code>) and add proof-checking fuzzing against cvc5/Z3.</p></li>
+</ul>
+</section>
+<section id="m2-hole-free-non-bv-alethe-export">
+<h2>M2. Hole-free non-BV Alethe export<a class="headerlink" href="#m2-hole-free-non-bv-alethe-export" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p>Eliminate remaining Alethe holes across non-BV categories (primarily <code class="docutils literal notranslate"><span class="pre">datatypes</span></code>, <code class="docutils literal notranslate"><span class="pre">quant</span></code>, and non-NLA <code class="docutils literal notranslate"><span class="pre">arith</span></code>, plus smaller gaps in <code class="docutils literal notranslate"><span class="pre">uf_core</span></code>, <code class="docutils literal notranslate"><span class="pre">arrays</span></code>, and <code class="docutils literal notranslate"><span class="pre">backtrack</span></code>).</p></li>
+<li><p>Over time, thin out <code class="docutils literal notranslate"><span class="pre">src/proof/alethe_proof*.cpp</span></code> so more translation lives in the native proof producer instead of the exporter.</p></li>
+</ul>
+</section>
+<section id="m3-external-checking-carcara-lean-isabelle">
+<h2>M3. External checking (Carcara, Lean/Isabelle)<a class="headerlink" href="#m3-external-checking-carcara-lean-isabelle" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p>Eliminate avoidable <code class="docutils literal notranslate"><span class="pre">assume</span></code>/preprocessing mismatches when checking Alethe proofs against original <code class="docutils literal notranslate"><span class="pre">.smt2</span></code> problems in Carcara, and extend Carcara coverage to <code class="docutils literal notranslate"><span class="pre">arrays</span></code>, <code class="docutils literal notranslate"><span class="pre">datatypes</span></code>, and <code class="docutils literal notranslate"><span class="pre">quant</span></code>.</p></li>
+<li><p>Replay Alethe proofs end-to-end without <code class="docutils literal notranslate"><span class="pre">sorry</span></code> or oracles in Lean 4 (<code class="docutils literal notranslate"><span class="pre">lean-smt</span></code>) or Isabelle on core non-BV logics (<code class="docutils literal notranslate"><span class="pre">QF_UF</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_AX</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_LIA</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_LRA</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_UFLIA</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_UFLRA</span></code>).</p></li>
+<li><p>Track external checker limitations separately from Helix bugs.</p></li>
+</ul>
+</section>
+<section id="m4-bit-vector-proof-backend-qf-bv-lrat-done-abv-ufbv-open">
+<h2>M4. Bit-vector proof backend (<code class="docutils literal notranslate"><span class="pre">QF_BV</span></code> LRAT done; <code class="docutils literal notranslate"><span class="pre">ABV</span></code>/<code class="docutils literal notranslate"><span class="pre">UFBV</span></code> open)<a class="headerlink" href="#m4-bit-vector-proof-backend-qf-bv-lrat-done-abv-ufbv-open" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">QF_BV</span></code> runs on CaDiCaL bit-blasting with ASCII LRAT tracing and exact RUP/RAT verification (<code class="docutils literal notranslate"><span class="pre">helix_proofcheck</span> <span class="pre">--lrat</span></code>).</p></li>
+<li><p>Extending end-to-end checkable proof coverage to <code class="docutils literal notranslate"><span class="pre">QF_ABV</span></code> / <code class="docutils literal notranslate"><span class="pre">QF_UFBV</span></code> / <code class="docutils literal notranslate"><span class="pre">QF_AUFBV</span></code> remains open.</p></li>
+</ul>
+</section>
+<section id="m5-other-theories-long-term">
+<h2>M5. Other theories (long-term)<a class="headerlink" href="#m5-other-theories-long-term" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p>Add checkable rules for NLA (<code class="docutils literal notranslate"><span class="pre">QF_NIA</span></code>/<code class="docutils literal notranslate"><span class="pre">QF_NRA</span></code>), and for any future theories (Strings, FP) as they are enabled.</p></li>
+</ul>
+</section>
+<section id="m6-checker-tcb-size-and-ci">
+<h2>M6. Checker TCB, size, and CI<a class="headerlink" href="#m6-checker-tcb-size-and-ci" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p>Keep an independent minimal checker path (analogous to SMTInterpol’s <code class="docutils literal notranslate"><span class="pre">MinimalProofChecker</span></code>).</p></li>
+<li><p>Manage proof size, DAG/<code class="docutils literal notranslate"><span class="pre">let</span></code> sharing, and checking time/memory (avoid unbounded printing on shared DAGs).</p></li>
+<li><p>Gate CI on strict native Resolute checking, Alethe checking, and Carcara verification.</p></li>
+</ul>
+</section>
+<section id="summary">
+<h2>Summary<a class="headerlink" href="#summary" title="Link to this heading"></a></h2>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Milestone</p></th>
+<th class="head"><p>vs. SMTInterpol</p></th>
+<th class="head"><p>vs. cvc5</p></th>
+<th class="head"><p>Status</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>M0 Native Resolute (non-BV/non-NLA)</p></td>
+<td><p>On par</p></td>
+<td><p>Strict on core fragments</p></td>
+<td><p>Done</p></td>
+</tr>
+<tr class="row-odd"><td><p>M1 <code class="docutils literal notranslate"><span class="pre">(pop)</span></code>, strictness, more testing</p></td>
+<td><p>Closes last small gaps</p></td>
+<td><p>Narrows robustness gap</p></td>
+<td><p>Open</p></td>
+</tr>
+<tr class="row-even"><td><p>M2 Non-BV Alethe hole elimination</p></td>
+<td><p>Beyond main focus</p></td>
+<td><p>Closes export gap</p></td>
+<td><p>Open</p></td>
+</tr>
+<tr class="row-odd"><td><p>M3 Carcara original-input + Lean/Isabelle</p></td>
+<td><p>Beyond main focus</p></td>
+<td><p>Usability bar for ITPs</p></td>
+<td><p>Open</p></td>
+</tr>
+<tr class="row-even"><td><p>M4 BV via CaDiCaL / LRAT</p></td>
+<td><p>Beyond main focus</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">QF_BV</span></code> done; <code class="docutils literal notranslate"><span class="pre">ABV</span></code>/<code class="docutils literal notranslate"><span class="pre">UFBV</span></code> open</p></td>
+<td><p>Partial</p></td>
+</tr>
+<tr class="row-odd"><td><p>M5 NLA / other theories</p></td>
+<td><p>Beyond main focus</p></td>
+<td><p>Long-tail theories</p></td>
+<td><p>Planned</p></td>
+</tr>
+<tr class="row-even"><td><p>M6 Minimal TCB, size, CI gates</p></td>
+<td><p>On par</p></td>
+<td><p>SMT-COMP maturity</p></td>
+<td><p>Ongoing</p></td>
+</tr>
+</tbody>
+</table>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="architecture.html" class="btn btn-neutral float-left" title="Helix Architecture" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="references.html" class="btn btn-neutral float-right" title="References &amp; Acknowledgements" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2027, the authors of Helix.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

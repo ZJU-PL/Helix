@@ -1,0 +1,163 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Floating-Point Arithmetic &mdash; Helix 0.1.1 documentation</title>
+      <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../_static/documentation_options.js?v=a58bc63e"></script>
+      <script src="../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../genindex.html" />
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="Strings &amp; Regular Languages" href="strings.html" />
+    <link rel="prev" title="Bit-Vectors" href="bitvectors.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../index.html" class="icon icon-home">
+            Helix
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../installation.html">Installation &amp; Building</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../binary/binary.html">Binary (CLI) Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../api/api.html">API Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../options.html">Options Reference</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proofs/proofs.html">Proof Production &amp; Verification</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../resource-limits.html">Resource Limits &amp; Interruption</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../statistics.html">Statistics &amp; Phase Timers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/examples.html">Examples</a></li>
+<li class="toctree-l1 current"><a class="reference internal" href="theories.html">Theories, Engines &amp; Frontends Overview</a><ul class="current">
+<li class="toctree-l2"><a class="reference internal" href="theories.html#logic-parsing-feature-flags">Logic Parsing &amp; Feature Flags</a></li>
+<li class="toctree-l2 current"><a class="reference internal" href="theories.html#engine-dispatch-overview">Engine Dispatch Overview</a><ul class="current">
+<li class="toctree-l3"><a class="reference internal" href="arithmetic.html">Arithmetic &amp; MCSAT</a></li>
+<li class="toctree-l3"><a class="reference internal" href="bitvectors.html">Bit-Vectors</a></li>
+<li class="toctree-l3 current"><a class="current reference internal" href="#">Floating-Point Arithmetic</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="#components">Components</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#supported-sorts-rounding-modes-operators">Supported Sorts, Rounding Modes &amp; Operators</a></li>
+</ul>
+</li>
+<li class="toctree-l3"><a class="reference internal" href="strings.html">Strings &amp; Regular Languages</a></li>
+<li class="toctree-l3"><a class="reference internal" href="arrays-uf-datatypes.html">UF, Arrays, Datatypes &amp; Finite Fields</a></li>
+<li class="toctree-l3"><a class="reference internal" href="special-relations.html">Special Relations</a></li>
+<li class="toctree-l3"><a class="reference internal" href="quantifiers.html">Quantifiers, Exists-Forall, QSAT &amp; FO Engines</a></li>
+<li class="toctree-l3"><a class="reference internal" href="sygus.html">SyGuS, Abduction &amp; <code class="docutils literal notranslate"><span class="pre">find-synth</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="tptp.html">TPTP Frontend (CNF / FOF / TFF / TF1)</a></li>
+<li class="toctree-l3"><a class="reference internal" href="interpolation.html">Craig Interpolation</a></li>
+<li class="toctree-l3"><a class="reference internal" href="optimization.html">Optimization (MaxSMT &amp; OMT)</a></li>
+<li class="toctree-l3"><a class="reference internal" href="chc.html">Constrained Horn Clauses (CHC / Horn)</a></li>
+</ul>
+</li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Helix Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proof_milestones.html">Proof Milestones</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../references.html">References &amp; Acknowledgements</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../genindex.html">Index</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../index.html">Helix</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="theories.html">Theories, Engines &amp; Frontends Overview</a></li>
+      <li class="breadcrumb-item active">Floating-Point Arithmetic</li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="floating-point-arithmetic">
+<h1>Floating-Point Arithmetic<a class="headerlink" href="#floating-point-arithmetic" title="Link to this heading"></a></h1>
+<p>Helix supports IEEE-754 floating-point arithmetic (<code class="docutils literal notranslate"><span class="pre">FloatingPoint</span></code>, <code class="docutils literal notranslate"><span class="pre">RoundingMode</span></code>) via bit-accurate <strong>SymFPU</strong> word-blasting into its bit-vector stack (<code class="docutils literal notranslate"><span class="pre">src/theory/fp/</span></code>), plus optional <strong>MPFR</strong> acceleration for concrete floating-point evaluation.</p>
+<section id="components">
+<h2>Components<a class="headerlink" href="#components" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">fp_word_blaster.{hpp,cpp}</span></code>: Modeled on Bitwuzla’s <code class="docutils literal notranslate"><span class="pre">fp::WordBlaster</span></code>. Unpacks IEEE-754 format <code class="docutils literal notranslate"><span class="pre">(eb,</span> <span class="pre">sb)</span></code> terms into <code class="docutils literal notranslate"><span class="pre">BitVec</span></code> fields (<code class="docutils literal notranslate"><span class="pre">nan</span></code>, <code class="docutils literal notranslate"><span class="pre">inf</span></code>, <code class="docutils literal notranslate"><span class="pre">zero</span></code>, <code class="docutils literal notranslate"><span class="pre">sign</span></code>, <code class="docutils literal notranslate"><span class="pre">exp</span></code>, <code class="docutils literal notranslate"><span class="pre">sig</span></code>), tracks leaf validity axioms, and introduces internal UF helpers for partial operators (<code class="docutils literal notranslate"><span class="pre">fp.min</span></code>, <code class="docutils literal notranslate"><span class="pre">fp.max</span></code>, <code class="docutils literal notranslate"><span class="pre">fp.to_sbv</span></code>, <code class="docutils literal notranslate"><span class="pre">fp.to_ubv</span></code>).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">fp_rewriter.{hpp,cpp}</span></code>: Floating-point simplification and rewriting rules.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">symfpu_wrapper.{hpp,cpp}</span></code> &amp; <code class="docutils literal notranslate"><span class="pre">symfpu_concrete.hpp</span></code>: Wraps vendored SymFPU (<code class="docutils literal notranslate"><span class="pre">third_party/symfpu/</span></code>, including experimental-format patches).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">fp_value.{hpp,cpp}</span></code> &amp; <code class="docutils literal notranslate"><span class="pre">rounding_mode.hpp</span></code>: Concrete IEEE-754 values using MPFR when built with <code class="docutils literal notranslate"><span class="pre">HELIX_USE_MPFR=ON</span></code> and MPFR is found; automatically falls back to SymFPU+GMP otherwise.</p></li>
+</ul>
+</section>
+<section id="supported-sorts-rounding-modes-operators">
+<h2>Supported Sorts, Rounding Modes &amp; Operators<a class="headerlink" href="#supported-sorts-rounding-modes-operators" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p><strong>Sorts</strong>: <code class="docutils literal notranslate"><span class="pre">(_</span> <span class="pre">FloatingPoint</span> <span class="pre">eb</span> <span class="pre">sb)</span></code>, <code class="docutils literal notranslate"><span class="pre">Float16</span></code>, <code class="docutils literal notranslate"><span class="pre">Float32</span></code>, <code class="docutils literal notranslate"><span class="pre">Float64</span></code>, <code class="docutils literal notranslate"><span class="pre">Float128</span></code>, <code class="docutils literal notranslate"><span class="pre">RoundingMode</span></code></p></li>
+<li><p><strong>Rounding modes</strong>: <code class="docutils literal notranslate"><span class="pre">RNE</span></code> / <code class="docutils literal notranslate"><span class="pre">roundNearestTiesToEven</span></code>, <code class="docutils literal notranslate"><span class="pre">RNA</span></code> / <code class="docutils literal notranslate"><span class="pre">roundNearestTiesToAway</span></code>, <code class="docutils literal notranslate"><span class="pre">RTP</span></code> / <code class="docutils literal notranslate"><span class="pre">roundTowardPositive</span></code>, <code class="docutils literal notranslate"><span class="pre">RTN</span></code> / <code class="docutils literal notranslate"><span class="pre">roundTowardNegative</span></code>, <code class="docutils literal notranslate"><span class="pre">RTZ</span></code> / <code class="docutils literal notranslate"><span class="pre">roundTowardZero</span></code></p></li>
+<li><p><strong>Constants</strong>: <code class="docutils literal notranslate"><span class="pre">+zero</span></code>, <code class="docutils literal notranslate"><span class="pre">-zero</span></code>, <code class="docutils literal notranslate"><span class="pre">+oo</span></code>, <code class="docutils literal notranslate"><span class="pre">-oo</span></code>, <code class="docutils literal notranslate"><span class="pre">NaN</span></code>, <code class="docutils literal notranslate"><span class="pre">(fp</span> <span class="pre">sign</span> <span class="pre">exp</span> <span class="pre">sig)</span></code></p></li>
+<li><p><strong>Arithmetic</strong>: <code class="docutils literal notranslate"><span class="pre">fp.abs</span></code>, <code class="docutils literal notranslate"><span class="pre">fp.neg</span></code>, <code class="docutils literal notranslate"><span class="pre">fp.add</span></code>, <code class="docutils literal notranslate"><span class="pre">fp.sub</span></code>, <code class="docutils literal notranslate"><span class="pre">fp.mul</span></code>, <code class="docutils literal notranslate"><span class="pre">fp.div</span></code>, <code class="docutils literal notranslate"><span class="pre">fp.fma</span></code>, <code class="docutils literal notranslate"><span class="pre">fp.sqrt</span></code>, <code class="docutils literal notranslate"><span class="pre">fp.rem</span></code>, <code class="docutils literal notranslate"><span class="pre">fp.roundToIntegral</span></code>, <code class="docutils literal notranslate"><span class="pre">fp.min</span></code>, <code class="docutils literal notranslate"><span class="pre">fp.max</span></code></p></li>
+<li><p><strong>Predicates</strong>: <code class="docutils literal notranslate"><span class="pre">fp.leq</span></code>, <code class="docutils literal notranslate"><span class="pre">fp.lt</span></code>, <code class="docutils literal notranslate"><span class="pre">fp.geq</span></code>, <code class="docutils literal notranslate"><span class="pre">fp.gt</span></code>, <code class="docutils literal notranslate"><span class="pre">fp.eq</span></code>, <code class="docutils literal notranslate"><span class="pre">fp.isNormal</span></code>, <code class="docutils literal notranslate"><span class="pre">fp.isSubnormal</span></code>, <code class="docutils literal notranslate"><span class="pre">fp.isZero</span></code>, <code class="docutils literal notranslate"><span class="pre">fp.isInfinite</span></code>, <code class="docutils literal notranslate"><span class="pre">fp.isNaN</span></code>, <code class="docutils literal notranslate"><span class="pre">fp.isNegative</span></code>, <code class="docutils literal notranslate"><span class="pre">fp.isPositive</span></code></p></li>
+<li><p><strong>Conversions</strong>: <code class="docutils literal notranslate"><span class="pre">to_fp</span></code>, <code class="docutils literal notranslate"><span class="pre">to_fp_unsigned</span></code>, <code class="docutils literal notranslate"><span class="pre">fp.to_ubv</span></code>, <code class="docutils literal notranslate"><span class="pre">fp.to_sbv</span></code>, <code class="docutils literal notranslate"><span class="pre">fp.to_real</span></code></p></li>
+</ul>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="bitvectors.html" class="btn btn-neutral float-left" title="Bit-Vectors" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="strings.html" class="btn btn-neutral float-right" title="Strings &amp; Regular Languages" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2027, the authors of Helix.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

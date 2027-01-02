@@ -1,0 +1,446 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Binary (CLI) Documentation &mdash; Helix 0.1.1 documentation</title>
+      <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../_static/documentation_options.js?v=a58bc63e"></script>
+      <script src="../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../genindex.html" />
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="SMT-LIB 2 Quickstart" href="quickstart.html" />
+    <link rel="prev" title="Installation &amp; Building" href="../installation.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../index.html" class="icon icon-home">
+            Helix
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../installation.html">Installation &amp; Building</a></li>
+<li class="toctree-l1 current"><a class="current reference internal" href="#">Binary (CLI) Documentation</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="#invocation">Invocation</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#supported-input-languages-formats">Supported Input Languages &amp; Formats</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#command-line-options">Command-Line Options</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#supported-smt-lib-2-commands">Supported SMT-LIB 2 Commands</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#supported-get-info-keys">Supported <code class="docutils literal notranslate"><span class="pre">get-info</span></code> Keys</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#staged-portfolio-driver-use-portfolio">Staged Portfolio Driver (<code class="docutils literal notranslate"><span class="pre">--use-portfolio</span></code>)</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="#built-in-logic-strategies">Built-in Logic Strategies</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="quickstart.html">SMT-LIB 2 Quickstart</a></li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="../api/api.html">API Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../options.html">Options Reference</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proofs/proofs.html">Proof Production &amp; Verification</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../resource-limits.html">Resource Limits &amp; Interruption</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../statistics.html">Statistics &amp; Phase Timers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/examples.html">Examples</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../theories/theories.html">Theories, Engines &amp; Frontends Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Helix Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proof_milestones.html">Proof Milestones</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../references.html">References &amp; Acknowledgements</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../genindex.html">Index</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../index.html">Helix</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../index.html" class="icon icon-home" aria-label="Home"></a></li>
+      <li class="breadcrumb-item active">Binary (CLI) Documentation</li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="binary-cli-documentation">
+<h1>Binary (CLI) Documentation<a class="headerlink" href="#binary-cli-documentation" title="Link to this heading"></a></h1>
+<p>The <code class="docutils literal notranslate"><span class="pre">helix</span></code> command-line executable provides direct access to Helix’s SMT-LIB 2.6, SyGuS-IF 2.1, TPTP (CNF/FOF/TFF/TF1), DIMACS, WCNF, OPB, and LP frontends, standalone quantified/ATP side engines, and the staged C++ <code class="docutils literal notranslate"><span class="pre">PortfolioDriver</span></code>.</p>
+<p>If you are new to SMT-LIB 2, start with the <a class="reference internal" href="quickstart.html"><span class="doc">SMT-LIB 2 Quickstart</span></a>. For embedding Helix in your application, see the <a class="reference internal" href="../api/api.html"><span class="doc">API Documentation</span></a>.</p>
+<section id="invocation">
+<h2>Invocation<a class="headerlink" href="#invocation" title="Link to this heading"></a></h2>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>helix [options] [param=value ...] [module.param=value ...] [file]
+</pre></div>
+</div>
+<p>Options, parameter assignments, and the input filename may appear in <strong>any order</strong> (e.g., <code class="docutils literal notranslate"><span class="pre">helix</span> <span class="pre">test.smt2</span> <span class="pre">--stats</span></code> or <code class="docutils literal notranslate"><span class="pre">helix</span> <span class="pre">test.smt2</span> <span class="pre">opt.priority=box</span> <span class="pre">opt.bv_box_engine=bit_level</span> <span class="pre">opt.bv_box_threads=4</span> <span class="pre">-st</span></code>). If no input file is given (or <code class="docutils literal notranslate"><span class="pre">-in</span></code> / <code class="docutils literal notranslate"><span class="pre">-</span></code> is passed), Helix reads from <code class="docutils literal notranslate"><span class="pre">stdin</span></code>. Use <code class="docutils literal notranslate"><span class="pre">--</span></code> to end option parsing before a filename that begins with <code class="docutils literal notranslate"><span class="pre">-</span></code>.</p>
+<p>Input file formats are auto-detected from file extensions (<code class="docutils literal notranslate"><span class="pre">.smt2</span></code>, <code class="docutils literal notranslate"><span class="pre">.sl</span></code>/<code class="docutils literal notranslate"><span class="pre">.sy</span></code>, <code class="docutils literal notranslate"><span class="pre">.p</span></code>/<code class="docutils literal notranslate"><span class="pre">.tptp</span></code>/<code class="docutils literal notranslate"><span class="pre">.fof</span></code>/<code class="docutils literal notranslate"><span class="pre">.tff</span></code>, <code class="docutils literal notranslate"><span class="pre">.dimacs</span></code>/<code class="docutils literal notranslate"><span class="pre">.cnf</span></code>, <code class="docutils literal notranslate"><span class="pre">.wcnf</span></code>, <code class="docutils literal notranslate"><span class="pre">.opb</span></code>, <code class="docutils literal notranslate"><span class="pre">.lp</span></code>) unless overridden with a format flag.</p>
+</section>
+<section id="supported-input-languages-formats">
+<h2>Supported Input Languages &amp; Formats<a class="headerlink" href="#supported-input-languages-formats" title="Link to this heading"></a></h2>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Flag</p></th>
+<th class="head"><p>Format</p></th>
+<th class="head"><p>Description</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">-smt2</span></code></p></td>
+<td><p>SMT-LIB 2.6 (default)</p></td>
+<td><p>Full SMT-LIB 2.6 scripts plus Helix extensions (<code class="docutils literal notranslate"><span class="pre">check-allsat</span></code>, <code class="docutils literal notranslate"><span class="pre">find-implied-equality</span></code>, <code class="docutils literal notranslate"><span class="pre">block-model</span></code>, <code class="docutils literal notranslate"><span class="pre">block-model-values</span></code>, <code class="docutils literal notranslate"><span class="pre">get-model-core</span></code>, <code class="docutils literal notranslate"><span class="pre">get-timeout-core</span></code>, <code class="docutils literal notranslate"><span class="pre">get-timeout-core-assuming</span></code>, <code class="docutils literal notranslate"><span class="pre">include</span></code>, <code class="docutils literal notranslate"><span class="pre">simplify</span></code>, <code class="docutils literal notranslate"><span class="pre">timed</span></code>, interpolation, optimization, abduction, <code class="docutils literal notranslate"><span class="pre">find-synth</span></code>, and Horn commands).</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">-horn</span></code> / <code class="docutils literal notranslate"><span class="pre">--horn</span></code> / <code class="docutils literal notranslate"><span class="pre">--chc</span></code></p></td>
+<td><p>CHC / Horn SMT-LIB 2</p></td>
+<td><p>Implicitly sets logic <code class="docutils literal notranslate"><span class="pre">HORN</span></code> and issues an implicit <code class="docutils literal notranslate"><span class="pre">(check-sat)</span></code> at EOF. See <a class="reference internal" href="../theories/chc.html"><span class="doc">Constrained Horn Clauses</span></a>.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">-sygus</span></code> / <code class="docutils literal notranslate"><span class="pre">--sygus</span></code></p></td>
+<td><p>SyGuS-IF 2.1 / 1.0</p></td>
+<td><p>Parse input as a SyGuS synthesis script (auto-enabled for <code class="docutils literal notranslate"><span class="pre">.sl</span></code> / <code class="docutils literal notranslate"><span class="pre">.sy</span></code> files). See <a class="reference internal" href="../theories/sygus.html"><span class="doc">SyGuS &amp; Abduction</span></a>.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">-tptp</span></code> / <code class="docutils literal notranslate"><span class="pre">--tptp</span></code></p></td>
+<td><p>TPTP (CNF / FOF / TFF / TF1)</p></td>
+<td><p>Parse input as a TPTP benchmark and emit SZS status output (auto-enabled for <code class="docutils literal notranslate"><span class="pre">.p</span></code> / <code class="docutils literal notranslate"><span class="pre">.tptp</span></code> files). See <a class="reference internal" href="../theories/tptp.html"><span class="doc">TPTP Frontend</span></a>.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">-d</span></code></p></td>
+<td><p>DIMACS CNF</p></td>
+<td><p>Propositional SAT benchmarks parsed by <code class="docutils literal notranslate"><span class="pre">DIMACSParser</span></code>.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">-wcnf</span></code></p></td>
+<td><p>MaxSAT WCNF</p></td>
+<td><p>Weighted CNF MaxSAT benchmarks (enables <code class="docutils literal notranslate"><span class="pre">:produce-models</span></code> automatically). See <a class="reference internal" href="../theories/optimization.html"><span class="doc">Optimization</span></a>.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">-opb</span></code></p></td>
+<td><p>Pseudo-Boolean OPB</p></td>
+<td><p>Pseudo-Boolean optimization benchmarks (enables <code class="docutils literal notranslate"><span class="pre">:produce-models</span></code> automatically).</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">-lp</span></code></p></td>
+<td><p>CPLEX LP</p></td>
+<td><p>Linear programming optimization benchmarks (enables <code class="docutils literal notranslate"><span class="pre">:produce-models</span></code> automatically).</p></td>
+</tr>
+</tbody>
+</table>
+</section>
+<section id="command-line-options">
+<h2>Command-Line Options<a class="headerlink" href="#command-line-options" title="Link to this heading"></a></h2>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Flag</p></th>
+<th class="head"><p>Effect</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">-no-success</span></code></p></td>
+<td><p>Suppress <code class="docutils literal notranslate"><span class="pre">success</span></code> responses (sets <code class="docutils literal notranslate"><span class="pre">:print-success</span> <span class="pre">false</span></code>).</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">param=value</span></code> / <code class="docutils literal notranslate"><span class="pre">module.param=value</span></code></p></td>
+<td><p>Z3-style global or module parameter assignment (case-insensitive, <code class="docutils literal notranslate"><span class="pre">-</span></code> and <code class="docutils literal notranslate"><span class="pre">_</span></code> interchangeable; e.g., <code class="docutils literal notranslate"><span class="pre">opt.priority=box</span></code>, <code class="docutils literal notranslate"><span class="pre">opt.bv_box_engine=bit_level</span></code>, <code class="docutils literal notranslate"><span class="pre">opt.bv_box_threads=4</span></code>, <code class="docutils literal notranslate"><span class="pre">chc.engine=spacer</span></code>, <code class="docutils literal notranslate"><span class="pre">sat.solver=cadical</span></code>). GNU-style <code class="docutils literal notranslate"><span class="pre">--module.param=value</span></code> is also accepted.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">-o</span> <span class="pre">&lt;opt&gt;[=&lt;value&gt;]</span></code></p></td>
+<td><p>Set SMT-LIB or module option <code class="docutils literal notranslate"><span class="pre">&lt;opt&gt;</span></code> to <code class="docutils literal notranslate"><span class="pre">&lt;value&gt;</span></code> (default <code class="docutils literal notranslate"><span class="pre">true</span></code> when <code class="docutils literal notranslate"><span class="pre">=&lt;value&gt;</span></code> is omitted). See <a class="reference internal" href="../options.html"><span class="doc">Options Reference</span></a>.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">-p</span></code> / <code class="docutils literal notranslate"><span class="pre">-pd</span></code></p></td>
+<td><p>Display all global and module parameters with current values (<code class="docutils literal notranslate"><span class="pre">-p</span></code>) or full descriptions (<code class="docutils literal notranslate"><span class="pre">-pd</span></code>).</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">-pm[:&lt;module&gt;]</span></code> / <code class="docutils literal notranslate"><span class="pre">-pmmd:&lt;module&gt;</span></code></p></td>
+<td><p>List available parameter modules (bare <code class="docutils literal notranslate"><span class="pre">-pm</span></code>), display all parameters in <code class="docutils literal notranslate"><span class="pre">&lt;module&gt;</span></code> (e.g., <code class="docutils literal notranslate"><span class="pre">-pm:opt</span></code>, <code class="docutils literal notranslate"><span class="pre">-pm:chc</span></code>), or emit a Markdown table (<code class="docutils literal notranslate"><span class="pre">-pmmd:&lt;module&gt;</span></code>).</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">-pp:&lt;name&gt;</span></code></p></td>
+<td><p>Display full description, type, default, current value, and aliases of a parameter or module.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">-h</span></code> / <code class="docutils literal notranslate"><span class="pre">--help</span></code> / <code class="docutils literal notranslate"><span class="pre">-?</span></code></p></td>
+<td><p>Print command-line usage summary to <code class="docutils literal notranslate"><span class="pre">stdout</span></code> and exit.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">-in</span></code> / <code class="docutils literal notranslate"><span class="pre">--stdin</span></code> / <code class="docutils literal notranslate"><span class="pre">-</span></code></p></td>
+<td><p>Read input explicitly from <code class="docutils literal notranslate"><span class="pre">stdin</span></code>.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">-file:&lt;path&gt;</span></code></p></td>
+<td><p>Specify the input filename explicitly.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">-q</span></code> / <code class="docutils literal notranslate"><span class="pre">--quiet</span></code></p></td>
+<td><p>Quiet mode: sets <code class="docutils literal notranslate"><span class="pre">:verbosity</span></code> to error-only and <code class="docutils literal notranslate"><span class="pre">:print-success</span> <span class="pre">false</span></code>.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">-nw</span></code></p></td>
+<td><p>Disable warning messages (error-only verbosity).</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">-w</span></code></p></td>
+<td><p>Warning verbosity level (<code class="docutils literal notranslate"><span class="pre">:verbosity</span></code> = warn).</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">-v[:&lt;level&gt;]</span></code></p></td>
+<td><p>Bare <code class="docutils literal notranslate"><span class="pre">-v</span></code> sets debug verbosity; <code class="docutils literal notranslate"><span class="pre">-v:&lt;level&gt;</span></code> sets an explicit numeric level (<code class="docutils literal notranslate"><span class="pre">0</span></code>..``6``).</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">-trace</span></code></p></td>
+<td><p>Trace verbosity level (<code class="docutils literal notranslate"><span class="pre">:verbosity</span></code> = trace).</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">-T:&lt;sec&gt;</span></code></p></td>
+<td><p>Per-<code class="docutils literal notranslate"><span class="pre">check-sat</span></code> wall-clock timeout in seconds (sets <code class="docutils literal notranslate"><span class="pre">:timeout</span></code> to <code class="docutils literal notranslate"><span class="pre">sec</span> <span class="pre">*</span> <span class="pre">1000</span></code>).</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">-t:&lt;ms&gt;</span></code> / <code class="docutils literal notranslate"><span class="pre">-t</span> <span class="pre">&lt;ms&gt;</span></code></p></td>
+<td><p>Per-<code class="docutils literal notranslate"><span class="pre">check-sat</span></code> wall-clock timeout in milliseconds (<code class="docutils literal notranslate"><span class="pre">:timeout</span></code>).</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">-l</span> <span class="pre">&lt;num&gt;</span></code> / <code class="docutils literal notranslate"><span class="pre">--rlimit=&lt;num&gt;</span></code></p></td>
+<td><p>Per-<code class="docutils literal notranslate"><span class="pre">check-sat</span></code> reproducible resource limit (<code class="docutils literal notranslate"><span class="pre">:reproducible-resource-limit</span></code>).</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">-r</span> <span class="pre">&lt;num&gt;</span></code> / <code class="docutils literal notranslate"><span class="pre">--seed=&lt;num&gt;</span></code></p></td>
+<td><p>Random seed (<code class="docutils literal notranslate"><span class="pre">:random-seed</span></code>).</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">-ddfriendly</span></code></p></td>
+<td><p>Accepted for compatibility with delta-debugging harnesses.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">-model</span></code> / <code class="docutils literal notranslate"><span class="pre">--produce-models</span></code></p></td>
+<td><p>Enables <code class="docutils literal notranslate"><span class="pre">:produce-models</span> <span class="pre">true</span></code>.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--check-models</span></code></p></td>
+<td><p>Enables <code class="docutils literal notranslate"><span class="pre">:produce-models</span> <span class="pre">true</span></code> and <code class="docutils literal notranslate"><span class="pre">:model-check-mode</span> <span class="pre">true</span></code> (internal assertion verification on <code class="docutils literal notranslate"><span class="pre">sat</span></code>).</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--model-cores[=]&lt;m&gt;</span></code></p></td>
+<td><p>Restrict <code class="docutils literal notranslate"><span class="pre">get-model</span></code> output to a model core (<code class="docutils literal notranslate"><span class="pre">none</span></code>, <code class="docutils literal notranslate"><span class="pre">simple</span></code>, or <code class="docutils literal notranslate"><span class="pre">non-implied</span></code>).</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--timeout-core-timeout[=]&lt;ms&gt;</span></code></p></td>
+<td><p>Per-subsolver timeout in ms for <code class="docutils literal notranslate"><span class="pre">get-timeout-core</span></code> (default: <code class="docutils literal notranslate"><span class="pre">1000</span></code>).</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--print-cores-full</span></code></p></td>
+<td><p>Print full assertion terms instead of <code class="docutils literal notranslate"><span class="pre">:named</span></code> labels in timeout cores.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--strings-fmf</span></code></p></td>
+<td><p>Enables finite model finding for strings (<code class="docutils literal notranslate"><span class="pre">:strings-fmf</span> <span class="pre">true</span></code>).</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--strings-sat-bmc</span></code></p></td>
+<td><p>Enables CaDiCaL bounded SAT solving for word equations (<code class="docutils literal notranslate"><span class="pre">:strings-sat-bmc</span> <span class="pre">true</span></code>).</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--check-synth-sol</span></code></p></td>
+<td><p>Independently verify every synthesized SyGuS solution (<code class="docutils literal notranslate"><span class="pre">:check-synth-sol</span> <span class="pre">true</span></code>).</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--produce-abducts</span></code></p></td>
+<td><p>Enable abduction generation (<code class="docutils literal notranslate"><span class="pre">get-abduct</span></code> / <code class="docutils literal notranslate"><span class="pre">get-abduct-next</span></code>).</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--check-abducts</span></code></p></td>
+<td><p>Enable and independently verify every produced abduct.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--sygus-inst[=mode]</span></code></p></td>
+<td><p>Set SyGuS quantifier instantiation mode (<code class="docutils literal notranslate"><span class="pre">off|auto|on|only</span></code>; bare flag sets <code class="docutils literal notranslate"><span class="pre">on</span></code>).</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--sygus-inference[=mode]</span></code></p></td>
+<td><p>Set SyGuS function inference mode (<code class="docutils literal notranslate"><span class="pre">off|try|on</span></code>; bare flag sets <code class="docutils literal notranslate"><span class="pre">on</span></code>).</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--sygus-enum[=]&lt;mode&gt;</span></code></p></td>
+<td><p>Set SyGuS AST enumerator mode (<code class="docutils literal notranslate"><span class="pre">auto|fast|smart</span></code>; default: <code class="docutils literal notranslate"><span class="pre">auto</span></code>).</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--sygus-stream</span></code></p></td>
+<td><p>Stream multiple SyGuS solutions (<code class="docutils literal notranslate"><span class="pre">:sygus-stream</span> <span class="pre">true</span></code>).</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--induct[=mode]</span></code></p></td>
+<td><p>Enable black-box structural/functional/integer induction (<code class="docutils literal notranslate"><span class="pre">off|try|only</span></code>; bare flag sets <code class="docutils literal notranslate"><span class="pre">try</span></code>).</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--fmb[=mode]</span></code></p></td>
+<td><p>Enable standalone Finite Model Builder (<code class="docutils literal notranslate"><span class="pre">off|try|only</span></code>; bare flag sets <code class="docutils literal notranslate"><span class="pre">try</span></code>).</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--fo-sup[=mode]</span></code></p></td>
+<td><p>Enable standalone Superposition + AVATAR engine (<code class="docutils literal notranslate"><span class="pre">off|try|only</span></code>; bare flag sets <code class="docutils literal notranslate"><span class="pre">try</span></code>).</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--fo-sine</span></code></p></td>
+<td><p>Enable SInE premise filtering inside <code class="docutils literal notranslate"><span class="pre">--fo-sup</span></code>.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--tptp-print-model</span></code></p></td>
+<td><p>Print SZS <code class="docutils literal notranslate"><span class="pre">FiniteModel</span></code> output for <code class="docutils literal notranslate"><span class="pre">Satisfiable</span></code> / <code class="docutils literal notranslate"><span class="pre">CounterSatisfiable</span></code> TPTP benchmarks.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--tptp-print-proof</span></code></p></td>
+<td><p>Print SZS <code class="docutils literal notranslate"><span class="pre">Proof</span></code> (TSTP) output for <code class="docutils literal notranslate"><span class="pre">Theorem</span></code> / <code class="docutils literal notranslate"><span class="pre">Unsatisfiable</span></code> TPTP benchmarks.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--use-portfolio</span></code></p></td>
+<td><p>Enables the built-in staged C++ <code class="docutils literal notranslate"><span class="pre">PortfolioDriver</span></code>.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--portfolio-dry-run</span></code></p></td>
+<td><p>Prints the selected portfolio stages for the input logic and exits without solving.</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--portfolio-jobs</span> <span class="pre">&lt;N&gt;</span></code></p></td>
+<td><p>Maximum concurrent forked portfolio worker processes (default: <code class="docutils literal notranslate"><span class="pre">1</span></code>, must be ≥ 1).</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--incremental</span></code></p></td>
+<td><p>Hints incremental mode to the portfolio driver (single-process, never forks).</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">-st</span></code> / <code class="docutils literal notranslate"><span class="pre">--stats</span></code> / <code class="docutils literal notranslate"><span class="pre">-stats</span></code></p></td>
+<td><p>Prints statistics and phase timings to <code class="docutils literal notranslate"><span class="pre">stderr</span></code> on exit. See <a class="reference internal" href="../statistics.html"><span class="doc">Statistics</span></a>.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">-version</span></code> / <code class="docutils literal notranslate"><span class="pre">--version</span></code></p></td>
+<td><p>Prints version information to <code class="docutils literal notranslate"><span class="pre">stdout</span></code> and exits.</p></td>
+</tr>
+</tbody>
+</table>
+</section>
+<section id="supported-smt-lib-2-commands">
+<h2>Supported SMT-LIB 2 Commands<a class="headerlink" href="#supported-smt-lib-2-commands" title="Link to this heading"></a></h2>
+<p>Helix supports standard SMT-LIB 2.6 commands plus CHC, optimization, SyGuS, abduction, model-blocking, and diagnostic extensions:</p>
+<ul class="simple">
+<li><p><strong>Script / Options / Info</strong>: <code class="docutils literal notranslate"><span class="pre">set-logic</span></code>, <code class="docutils literal notranslate"><span class="pre">set-option</span></code>, <code class="docutils literal notranslate"><span class="pre">get-option</span></code>, <code class="docutils literal notranslate"><span class="pre">set-info</span></code>, <code class="docutils literal notranslate"><span class="pre">get-info</span></code>, <code class="docutils literal notranslate"><span class="pre">echo</span></code>, <code class="docutils literal notranslate"><span class="pre">exit</span></code>, <code class="docutils literal notranslate"><span class="pre">include</span></code>, <code class="docutils literal notranslate"><span class="pre">timed</span></code>, <code class="docutils literal notranslate"><span class="pre">set-feature</span></code></p></li>
+<li><p><strong>Declarations &amp; Definitions</strong>: <code class="docutils literal notranslate"><span class="pre">declare-sort</span></code>, <code class="docutils literal notranslate"><span class="pre">define-sort</span></code>, <code class="docutils literal notranslate"><span class="pre">declare-datatype</span></code>, <code class="docutils literal notranslate"><span class="pre">declare-datatypes</span></code>, <code class="docutils literal notranslate"><span class="pre">declare-const</span></code>, <code class="docutils literal notranslate"><span class="pre">define-const</span></code>, <code class="docutils literal notranslate"><span class="pre">declare-fun</span></code>, <code class="docutils literal notranslate"><span class="pre">define-fun</span></code>, <code class="docutils literal notranslate"><span class="pre">define-fun-rec</span></code>, <code class="docutils literal notranslate"><span class="pre">define-funs-rec</span></code></p></li>
+<li><p><strong>Assertions &amp; Scopes</strong>: <code class="docutils literal notranslate"><span class="pre">assert</span></code>, <code class="docutils literal notranslate"><span class="pre">push</span></code>, <code class="docutils literal notranslate"><span class="pre">pop</span></code>, <code class="docutils literal notranslate"><span class="pre">reset</span></code>, <code class="docutils literal notranslate"><span class="pre">reset-assertions</span></code>, <code class="docutils literal notranslate"><span class="pre">get-assertions</span></code>, <code class="docutils literal notranslate"><span class="pre">set-initial-value</span></code>, <code class="docutils literal notranslate"><span class="pre">prefer</span></code>, <code class="docutils literal notranslate"><span class="pre">reset-preferences</span></code></p></li>
+<li><p><strong>Checking</strong>: <code class="docutils literal notranslate"><span class="pre">check-sat</span></code>, <code class="docutils literal notranslate"><span class="pre">check-sat-assuming</span></code>, <code class="docutils literal notranslate"><span class="pre">check-allsat</span></code></p></li>
+<li><p><strong>Queries &amp; Artifacts</strong>: <code class="docutils literal notranslate"><span class="pre">get-model</span></code>, <code class="docutils literal notranslate"><span class="pre">get-model-core</span></code>, <code class="docutils literal notranslate"><span class="pre">get-value</span></code>, <code class="docutils literal notranslate"><span class="pre">get-assignment</span></code>, <code class="docutils literal notranslate"><span class="pre">get-proof</span></code>, <code class="docutils literal notranslate"><span class="pre">get-interpolants</span></code>, <code class="docutils literal notranslate"><span class="pre">get-unsat-core</span></code>, <code class="docutils literal notranslate"><span class="pre">get-unsat-assumptions</span></code>, <code class="docutils literal notranslate"><span class="pre">get-consequences</span></code>, <code class="docutils literal notranslate"><span class="pre">get-timeout-core</span></code>, <code class="docutils literal notranslate"><span class="pre">get-timeout-core-assuming</span></code>, <code class="docutils literal notranslate"><span class="pre">block-model</span></code>, <code class="docutils literal notranslate"><span class="pre">block-model-values</span></code>, <code class="docutils literal notranslate"><span class="pre">simplify</span></code>, <code class="docutils literal notranslate"><span class="pre">find-implied-equality</span></code></p></li>
+<li><p><strong>SyGuS, Abduction &amp; ``find-synth``</strong>: <code class="docutils literal notranslate"><span class="pre">declare-var</span></code>, <code class="docutils literal notranslate"><span class="pre">synth-fun</span></code>, <code class="docutils literal notranslate"><span class="pre">synth-inv</span></code>, <code class="docutils literal notranslate"><span class="pre">constraint</span></code>, <code class="docutils literal notranslate"><span class="pre">assume</span></code>, <code class="docutils literal notranslate"><span class="pre">inv-constraint</span></code>, <code class="docutils literal notranslate"><span class="pre">check-synth</span></code>, <code class="docutils literal notranslate"><span class="pre">check-synth-next</span></code>, <code class="docutils literal notranslate"><span class="pre">get-abduct</span></code>, <code class="docutils literal notranslate"><span class="pre">get-abduct-next</span></code>, <code class="docutils literal notranslate"><span class="pre">find-synth</span></code>, <code class="docutils literal notranslate"><span class="pre">find-synth-next</span></code></p></li>
+<li><p><strong>Optimization</strong>: <code class="docutils literal notranslate"><span class="pre">assert-soft</span></code>, <code class="docutils literal notranslate"><span class="pre">maximize</span></code>, <code class="docutils literal notranslate"><span class="pre">minimize</span></code>, <code class="docutils literal notranslate"><span class="pre">get-objectives</span></code></p></li>
+<li><p><strong>CHC / Horn</strong>: <code class="docutils literal notranslate"><span class="pre">declare-rel</span></code>, <code class="docutils literal notranslate"><span class="pre">declare-var</span></code>, <code class="docutils literal notranslate"><span class="pre">rule</span></code>, <code class="docutils literal notranslate"><span class="pre">query</span></code></p></li>
+</ul>
+</section>
+<section id="supported-get-info-keys">
+<h2>Supported <code class="docutils literal notranslate"><span class="pre">get-info</span></code> Keys<a class="headerlink" href="#supported-get-info-keys" title="Link to this heading"></a></h2>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Key</p></th>
+<th class="head"><p>Description</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:smt-lib-version</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;2.6&quot;</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:name</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;Helix&quot;</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:version</span></code></p></td>
+<td><p>Current solver version string</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:authors</span></code></p></td>
+<td><p>Author attribution string</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:assertion-stack-levels</span></code></p></td>
+<td><p>Current <code class="docutils literal notranslate"><span class="pre">(push)</span></code> nesting depth</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:reason-unknown</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">timeout</span></code>, <code class="docutils literal notranslate"><span class="pre">memout</span></code>, <code class="docutils literal notranslate"><span class="pre">incomplete</span></code>, <code class="docutils literal notranslate"><span class="pre">cancelled</span></code>, <code class="docutils literal notranslate"><span class="pre">crashed</span></code>, or <code class="docutils literal notranslate"><span class="pre">resource-out</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:all-statistics</span></code></p></td>
+<td><p>S-expression snapshot of engine counters, timers, and phase timings</p></td>
+</tr>
+</tbody>
+</table>
+<p>Any custom info set via <code class="docutils literal notranslate"><span class="pre">(set-info</span> <span class="pre">:key</span> <span class="pre">value)</span></code> can also be queried back with <code class="docutils literal notranslate"><span class="pre">(get-info</span> <span class="pre">:key)</span></code>.</p>
+</section>
+<section id="staged-portfolio-driver-use-portfolio">
+<h2>Staged Portfolio Driver (<code class="docutils literal notranslate"><span class="pre">--use-portfolio</span></code>)<a class="headerlink" href="#staged-portfolio-driver-use-portfolio" title="Link to this heading"></a></h2>
+<p>Modeled after cvc5’s <code class="docutils literal notranslate"><span class="pre">PortfolioDriver</span></code>, Helix includes a native C++ staged portfolio driver (<code class="docutils literal notranslate"><span class="pre">src/smtlib2/portfolio_driver.{hpp,cpp}</span></code>):</p>
+<ul class="simple">
+<li><p>Parses the SMT-LIB 2 script <strong>once</strong> into memory up to the first <code class="docutils literal notranslate"><span class="pre">(check-sat)</span></code>.</p></li>
+<li><p>Automatically falls back to single-process execution for incremental scripts (containing <code class="docutils literal notranslate"><span class="pre">push</span></code>, <code class="docutils literal notranslate"><span class="pre">pop</span></code>, <code class="docutils literal notranslate"><span class="pre">reset</span></code>, <code class="docutils literal notranslate"><span class="pre">reset-assertions</span></code>, <code class="docutils literal notranslate"><span class="pre">check-sat-assuming</span></code>, or more than one <code class="docutils literal notranslate"><span class="pre">check-sat</span></code>), SyGuS/abduction/<code class="docutils literal notranslate"><span class="pre">find-synth</span></code> scripts, <code class="docutils literal notranslate"><span class="pre">--horn</span></code>, <code class="docutils literal notranslate"><span class="pre">--sygus</span></code>, <code class="docutils literal notranslate"><span class="pre">--incremental</span></code>, optimization objectives, special-relations formulas, or explicit user side-engine flags.</p></li>
+<li><p>When <code class="docutils literal notranslate"><span class="pre">--portfolio-jobs</span> <span class="pre">&gt;</span> <span class="pre">1</span></code> on a clean single-query script (≤ 256 KB, budget ≥ 300 ms), performs a lightweight <strong>zero-fork in-process fast probe</strong> before spawning copy-on-write worker processes.</p></li>
+<li><p>On POSIX systems, forks copy-on-write workers with non-blocking pipe draining (avoiding 64 KB pipe deadlocks on large models/cores) and strict <code class="docutils literal notranslate"><span class="pre">SIGKILL</span></code> deadlines.</p></li>
+<li><p>Single-stage logics run directly in-process with zero fork overhead.</p></li>
+<li><p>If <code class="docutils literal notranslate"><span class="pre">:timeout</span></code> is not set, checks <code class="docutils literal notranslate"><span class="pre">STAREXEC_WALLCLOCK_LIMIT</span></code> (seconds, reserving 2s margin) before defaulting to 1200 s.</p></li>
+</ul>
+<section id="built-in-logic-strategies">
+<h3>Built-in Logic Strategies<a class="headerlink" href="#built-in-logic-strategies" title="Link to this heading"></a></h3>
+<p>When the total timeout exceeds 10 s, quantified and string logics use a <strong>two-round geometric schedule</strong> (fast probe round followed by a deep-dive round so 1200 s budgets never starve later engines):</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Logic</p></th>
+<th class="head"><p>Stages (timeout fraction / cap)</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">QF_S</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_SLIA</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_SNIA</span></code> (or QF <code class="docutils literal notranslate"><span class="pre">ALL</span></code> with strings)</p></td>
+<td><p>Round 1: <code class="docutils literal notranslate"><span class="pre">strings-default-fast</span></code> (<code class="docutils literal notranslate"><span class="pre">0.10</span></code> / 15 s) → <code class="docutils literal notranslate"><span class="pre">strings-fmf-fast</span></code> (<code class="docutils literal notranslate"><span class="pre">0.10</span></code> / 15 s) → <code class="docutils literal notranslate"><span class="pre">strings-sat-bmc-fast</span></code> (<code class="docutils literal notranslate"><span class="pre">0.10</span></code> / 10 s). Round 2: <code class="docutils literal notranslate"><span class="pre">strings-fmf-deep</span></code> (<code class="docutils literal notranslate"><span class="pre">0.32</span></code> / 300 s) → <code class="docutils literal notranslate"><span class="pre">strings-sat-bmc-deep</span></code> (<code class="docutils literal notranslate"><span class="pre">0.12</span></code> / 120 s) → <code class="docutils literal notranslate"><span class="pre">strings-default-deep</span></code> (remaining, <code class="docutils literal notranslate"><span class="pre">:strings-split-limit=100000</span></code>).</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">QF_NIA</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_NRA</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_NIRA</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">nl-default</span></code> (<code class="docutils literal notranslate"><span class="pre">0.40</span></code>) → <code class="docutils literal notranslate"><span class="pre">nl-tab-seed7</span></code> (<code class="docutils literal notranslate"><span class="pre">0.30</span></code>, <code class="docutils literal notranslate"><span class="pre">:theory-aware-branching=true</span></code>, seed 7) → <code class="docutils literal notranslate"><span class="pre">nl-nodioph</span></code> (remaining, <code class="docutils literal notranslate"><span class="pre">:la-diophantine=false</span></code>, seed 19)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">QF_LIA</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">lia-default</span></code> (<code class="docutils literal notranslate"><span class="pre">0.50</span></code>) → <code class="docutils literal notranslate"><span class="pre">lia-tab-seed11</span></code> (remaining, <code class="docutils literal notranslate"><span class="pre">:theory-aware-branching=true</span></code>, seed 11)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UFDT</span></code> / <code class="docutils literal notranslate"><span class="pre">UFDTLIA</span></code> / <code class="docutils literal notranslate"><span class="pre">AUFDT*</span></code> / <code class="docutils literal notranslate"><span class="pre">DT</span></code></p></td>
+<td><p>Large/VC problems prioritize CDCL(T) + <code class="docutils literal notranslate"><span class="pre">fo-sine</span></code> + <code class="docutils literal notranslate"><span class="pre">fo-sup</span></code> + <code class="docutils literal notranslate"><span class="pre">induct</span></code>; small inductive/enum-DT problems also schedule <code class="docutils literal notranslate"><span class="pre">fmb</span></code> and give stronger <code class="docutils literal notranslate"><span class="pre">induct</span></code> slices.</p></td>
+</tr>
+<tr class="row-even"><td><p>Pure quantified <code class="docutils literal notranslate"><span class="pre">UF</span></code></p></td>
+<td><p>CDCL(T) + <code class="docutils literal notranslate"><span class="pre">fmb</span></code> (SAT) + <code class="docutils literal notranslate"><span class="pre">fo-sup</span></code> (UNSAT) + <code class="docutils literal notranslate"><span class="pre">fo-sine</span></code> (on large inputs)</p></td>
+</tr>
+<tr class="row-odd"><td><p>Quantified BV (<code class="docutils literal notranslate"><span class="pre">UFBV</span></code>, <code class="docutils literal notranslate"><span class="pre">AUFBV</span></code>, <code class="docutils literal notranslate"><span class="pre">BV</span></code>, <code class="docutils literal notranslate"><span class="pre">ABV</span></code>)</p></td>
+<td><p>CDCL(T) (<code class="docutils literal notranslate"><span class="pre">BvQuant</span></code>) + <code class="docutils literal notranslate"><span class="pre">fmb</span></code> (small-width UFBV) + <code class="docutils literal notranslate"><span class="pre">fo-sup</span></code> (AVATAR) + diversified CDCL(T)</p></td>
+</tr>
+<tr class="row-even"><td><p>Quantified Arith / Arrays (<code class="docutils literal notranslate"><span class="pre">UFLIA</span></code>, <code class="docutils literal notranslate"><span class="pre">AUFLIA</span></code>, <code class="docutils literal notranslate"><span class="pre">UFLRA</span></code>, …)</p></td>
+<td><p>CDCL(T) + <code class="docutils literal notranslate"><span class="pre">induct</span></code> (for Int) + <code class="docutils literal notranslate"><span class="pre">fo-sup</span></code> (AVATAR-modulo-Helix) + diversified CDCL(T)</p></td>
+</tr>
+<tr class="row-odd"><td><p>Proof/interpolant/FP quantified logics</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">quant-default</span></code> (<code class="docutils literal notranslate"><span class="pre">0.40</span></code>) → <code class="docutils literal notranslate"><span class="pre">quant-tab-seed13</span></code> (<code class="docutils literal notranslate"><span class="pre">0.30</span></code>) → <code class="docutils literal notranslate"><span class="pre">quant-prop-unknown</span></code> (remaining, <code class="docutils literal notranslate"><span class="pre">:propagate-unknown-terms=true</span></code>)</p></td>
+</tr>
+<tr class="row-even"><td><p>All other logics (<code class="docutils literal notranslate"><span class="pre">QF_BV</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_FP</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_LRA</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_ABV</span></code>, <code class="docutils literal notranslate"><span class="pre">HORN</span></code>, etc.)</p></td>
+<td><p>Single <code class="docutils literal notranslate"><span class="pre">default</span></code> stage (zero fork overhead)</p></td>
+</tr>
+</tbody>
+</table>
+<p>Standalone side engines are automatically skipped when proofs/interpolants are requested, and <code class="docutils literal notranslate"><span class="pre">fo-sup</span></code>/<code class="docutils literal notranslate"><span class="pre">induct</span></code> are skipped if unsat cores are requested without support.</p>
+<p>Inspect the selected strategy for any benchmark without solving:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>./build/release/src/helix<span class="w"> </span>--use-portfolio<span class="w"> </span>--portfolio-dry-run<span class="w"> </span>-t<span class="w"> </span><span class="m">60000</span><span class="w"> </span>input.smt2
+</pre></div>
+</div>
+<div class="admonition note">
+<p class="admonition-title">Note</p>
+<p>The standalone proof checker <code class="docutils literal notranslate"><span class="pre">helix_proofcheck</span></code> is documented separately under <a class="reference internal" href="../proofs/proofs.html"><span class="doc">Proofs Overview</span></a>.</p>
+</div>
+<div class="toctree-wrapper compound">
+</div>
+</section>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="../installation.html" class="btn btn-neutral float-left" title="Installation &amp; Building" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="quickstart.html" class="btn btn-neutral float-right" title="SMT-LIB 2 Quickstart" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2027, the authors of Helix.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

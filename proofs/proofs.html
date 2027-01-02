@@ -1,0 +1,235 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Proof Production &amp; Verification &mdash; Helix 0.1.1 documentation</title>
+      <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../_static/documentation_options.js?v=a58bc63e"></script>
+      <script src="../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../genindex.html" />
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="Native Resolute Proofs" href="resolute.html" />
+    <link rel="prev" title="Options Reference" href="../options.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../index.html" class="icon icon-home">
+            Helix
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../installation.html">Installation &amp; Building</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../binary/binary.html">Binary (CLI) Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../api/api.html">API Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../options.html">Options Reference</a></li>
+<li class="toctree-l1 current"><a class="current reference internal" href="#">Proof Production &amp; Verification</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="#proof-modes-simplification">Proof Modes &amp; Simplification</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#standalone-proof-checker-helix-proofcheck">Standalone Proof Checker (<code class="docutils literal notranslate"><span class="pre">helix_proofcheck</span></code>)</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="resolute.html">Native Resolute Proofs</a></li>
+<li class="toctree-l3"><a class="reference internal" href="alethe.html">Proof Format: Alethe</a></li>
+<li class="toctree-l3"><a class="reference internal" href="lrat.html">Proof Format: LRAT (Bit-Vectors)</a></li>
+</ul>
+</li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="../resource-limits.html">Resource Limits &amp; Interruption</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../statistics.html">Statistics &amp; Phase Timers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/examples.html">Examples</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../theories/theories.html">Theories, Engines &amp; Frontends Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Helix Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proof_milestones.html">Proof Milestones</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../references.html">References &amp; Acknowledgements</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../genindex.html">Index</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../index.html">Helix</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../index.html" class="icon icon-home" aria-label="Home"></a></li>
+      <li class="breadcrumb-item active">Proof Production &amp; Verification</li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="proof-production-verification">
+<h1>Proof Production &amp; Verification<a class="headerlink" href="#proof-production-verification" title="Link to this heading"></a></h1>
+<p>Helix produces independently checkable proofs for unsatisfiable queries in three formats, controlled by <code class="docutils literal notranslate"><span class="pre">:produce-proofs</span></code> and <code class="docutils literal notranslate"><span class="pre">:proof-format</span></code>:</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Format</p></th>
+<th class="head"><p>Option</p></th>
+<th class="head"><p>Best For</p></th>
+<th class="head"><p>Checker</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><a class="reference internal" href="resolute.html"><span class="doc">Resolute</span></a></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">:proof-format</span> <span class="pre">resolute</span></code> (default)</p></td>
+<td><p>Native SMTInterpol-style proofs for <code class="docutils literal notranslate"><span class="pre">UF</span></code>, <code class="docutils literal notranslate"><span class="pre">LIA</span></code>/<code class="docutils literal notranslate"><span class="pre">LRA</span></code>/<code class="docutils literal notranslate"><span class="pre">LIRA</span></code>, <code class="docutils literal notranslate"><span class="pre">Array</span></code>, <code class="docutils literal notranslate"><span class="pre">DataType</span></code>, and quantifiers</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ResoluteChecker</span></code> / <code class="docutils literal notranslate"><span class="pre">helix_proofcheck</span> <span class="pre">--resolute</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><a class="reference internal" href="alethe.html"><span class="doc">Alethe</span></a></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">:proof-format</span> <span class="pre">alethe</span></code></p></td>
+<td><p>Interoperable proofs for Carcara, Lean 4 (<code class="docutils literal notranslate"><span class="pre">lean-smt</span></code>), Isabelle/HOL, SMTCoq</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">AletheProof::check</span></code> / <code class="docutils literal notranslate"><span class="pre">helix_proofcheck</span> <span class="pre">--alethe</span></code> / external checkers</p></td>
+</tr>
+<tr class="row-even"><td><p><a class="reference internal" href="lrat.html"><span class="doc">LRAT</span></a></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">:proof-format</span> <span class="pre">lrat</span></code></p></td>
+<td><p>Exact RUP/RAT bit-vector proofs for <code class="docutils literal notranslate"><span class="pre">QF_BV</span></code> with CaDiCaL</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">verify_lrat_indexed</span></code> / <code class="docutils literal notranslate"><span class="pre">helix_proofcheck</span> <span class="pre">--lrat</span></code></p></td>
+</tr>
+</tbody>
+</table>
+<section id="proof-modes-simplification">
+<h2>Proof Modes &amp; Simplification<a class="headerlink" href="#proof-modes-simplification" title="Link to this heading"></a></h2>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Option</p></th>
+<th class="head"><p>Values</p></th>
+<th class="head"><p>Default</p></th>
+<th class="head"><p>Notes</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:produce-proofs</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code> / <code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Enables proof recording and <code class="docutils literal notranslate"><span class="pre">(get-proof)</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:proof-check-mode</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code> / <code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Runs internal proof checking after <code class="docutils literal notranslate"><span class="pre">unsat</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:proof-format</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">resolute</span></code>, <code class="docutils literal notranslate"><span class="pre">alethe</span></code>, <code class="docutils literal notranslate"><span class="pre">lrat</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">resolute</span></code></p></td>
+<td><p>Selects proof representation</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:proof-level</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">NONE</span></code>, <code class="docutils literal notranslate"><span class="pre">CLAUSES</span></code>, <code class="docutils literal notranslate"><span class="pre">FULL</span></code>, <code class="docutils literal notranslate"><span class="pre">LOWLEVEL</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">NONE</span></code></p></td>
+<td><p>Auto-selected if <code class="docutils literal notranslate"><span class="pre">NONE</span></code>: <code class="docutils literal notranslate"><span class="pre">FULL</span></code> for <code class="docutils literal notranslate"><span class="pre">alethe</span></code>, <code class="docutils literal notranslate"><span class="pre">LOWLEVEL</span></code> for <code class="docutils literal notranslate"><span class="pre">resolute</span></code>/<code class="docutils literal notranslate"><span class="pre">lrat</span></code>, <code class="docutils literal notranslate"><span class="pre">CLAUSES</span></code> for interpolants</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:proof-transformation</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">NONE</span></code>, <code class="docutils literal notranslate"><span class="pre">LU</span></code>, <code class="docutils literal notranslate"><span class="pre">RPI</span></code>, <code class="docutils literal notranslate"><span class="pre">RPI_LU</span></code> (<code class="docutils literal notranslate"><span class="pre">RPILU</span></code>), <code class="docutils literal notranslate"><span class="pre">LU_RPI</span></code> (<code class="docutils literal notranslate"><span class="pre">LURPI</span></code>)</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">NONE</span></code></p></td>
+<td><p>Runs <code class="docutils literal notranslate"><span class="pre">ProofSimplifier</span></code> (<code class="docutils literal notranslate"><span class="pre">RecyclePivots</span></code> + LowerUnits + DAG CSE)</p></td>
+</tr>
+</tbody>
+</table>
+</section>
+<section id="standalone-proof-checker-helix-proofcheck">
+<h2>Standalone Proof Checker (<code class="docutils literal notranslate"><span class="pre">helix_proofcheck</span></code>)<a class="headerlink" href="#standalone-proof-checker-helix-proofcheck" title="Link to this heading"></a></h2>
+<p>Build target <code class="docutils literal notranslate"><span class="pre">helix_proofcheck</span></code> (<code class="docutils literal notranslate"><span class="pre">build/release/src/helix_proofcheck</span></code>) parses an <code class="docutils literal notranslate"><span class="pre">.smt2</span></code> problem, solves it with <code class="docutils literal notranslate"><span class="pre">:produce-proofs</span> <span class="pre">true</span></code> and <code class="docutils literal notranslate"><span class="pre">:proof-check-mode</span> <span class="pre">true</span></code>, and runs the selected verifier:</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>USAGE: helix_proofcheck [--resolute] [--alethe] [--legacy] [--lrat] [--no-oracle] &lt;input.smt2&gt;
+</pre></div>
+</div>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Flag</p></th>
+<th class="head"><p>Description</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--resolute</span></code></p></td>
+<td><p>Verify native Resolute proof (<code class="docutils literal notranslate"><span class="pre">ProofMode::FULL</span></code>) via <code class="docutils literal notranslate"><span class="pre">ResoluteChecker</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--alethe</span></code></p></td>
+<td><p>Export Resolute proof to Alethe and verify via <code class="docutils literal notranslate"><span class="pre">AletheProof::check</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--legacy</span></code></p></td>
+<td><p>Lightweight structural check for legacy proof trees (<code class="docutils literal notranslate"><span class="pre">&#64;res</span></code>, <code class="docutils literal notranslate"><span class="pre">&#64;lemma</span></code>, <code class="docutils literal notranslate"><span class="pre">&#64;asserted</span></code>)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">--lrat</span></code></p></td>
+<td><p>Verify CaDiCaL ASCII LRAT proof for <code class="docutils literal notranslate"><span class="pre">QF_BV</span></code> queries via <code class="docutils literal notranslate"><span class="pre">verify_lrat_indexed</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">--no-oracle</span></code></p></td>
+<td><p>Strict mode: reject any <code class="docutils literal notranslate"><span class="pre">:oracle</span></code> (Resolute) or <code class="docutils literal notranslate"><span class="pre">:rule</span> <span class="pre">hole</span></code> (Alethe) steps</p></td>
+</tr>
+</tbody>
+</table>
+<p>On success, <code class="docutils literal notranslate"><span class="pre">helix_proofcheck</span></code> prints a summary comment such as:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">;</span> <span class="pre">resolute-ok</span> <span class="pre">nodes=...</span> <span class="pre">assume=...</span> <span class="pre">res=...</span> <span class="pre">axioms=...</span> <span class="pre">oracle=...</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">;</span> <span class="pre">alethe-ok</span> <span class="pre">steps=...</span> <span class="pre">assume=...</span> <span class="pre">res=...</span> <span class="pre">rules=...</span> <span class="pre">hole=...</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">;</span> <span class="pre">lrat-ok</span> <span class="pre">orig=...</span> <span class="pre">added=...</span> <span class="pre">del=...</span> <span class="pre">rat=...</span> <span class="pre">empty=...</span> <span class="pre">assump=...</span></code></p></li>
+</ul>
+<p>On failure, it prints <code class="docutils literal notranslate"><span class="pre">(error</span> <span class="pre">&quot;...&quot;)</span></code> to <code class="docutils literal notranslate"><span class="pre">stderr</span></code> and exits with status <code class="docutils literal notranslate"><span class="pre">2</span></code>.</p>
+<p>See also <a class="reference internal" href="../proof_milestones.html"><span class="doc">Proof Milestones</span></a> for current coverage and roadmap.</p>
+<div class="toctree-wrapper compound">
+</div>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="../options.html" class="btn btn-neutral float-left" title="Options Reference" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="resolute.html" class="btn btn-neutral float-right" title="Native Resolute Proofs" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2027, the authors of Helix.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

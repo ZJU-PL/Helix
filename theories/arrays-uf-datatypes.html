@@ -1,0 +1,181 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>UF, Arrays, Datatypes &amp; Finite Fields &mdash; Helix 0.1.1 documentation</title>
+      <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../_static/documentation_options.js?v=a58bc63e"></script>
+      <script src="../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../genindex.html" />
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="Special Relations" href="special-relations.html" />
+    <link rel="prev" title="Strings &amp; Regular Languages" href="strings.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../index.html" class="icon icon-home">
+            Helix
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../installation.html">Installation &amp; Building</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../binary/binary.html">Binary (CLI) Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../api/api.html">API Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../options.html">Options Reference</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proofs/proofs.html">Proof Production &amp; Verification</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../resource-limits.html">Resource Limits &amp; Interruption</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../statistics.html">Statistics &amp; Phase Timers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/examples.html">Examples</a></li>
+<li class="toctree-l1 current"><a class="reference internal" href="theories.html">Theories, Engines &amp; Frontends Overview</a><ul class="current">
+<li class="toctree-l2"><a class="reference internal" href="theories.html#logic-parsing-feature-flags">Logic Parsing &amp; Feature Flags</a></li>
+<li class="toctree-l2 current"><a class="reference internal" href="theories.html#engine-dispatch-overview">Engine Dispatch Overview</a><ul class="current">
+<li class="toctree-l3"><a class="reference internal" href="arithmetic.html">Arithmetic &amp; MCSAT</a></li>
+<li class="toctree-l3"><a class="reference internal" href="bitvectors.html">Bit-Vectors</a></li>
+<li class="toctree-l3"><a class="reference internal" href="floatingpoint.html">Floating-Point Arithmetic</a></li>
+<li class="toctree-l3"><a class="reference internal" href="strings.html">Strings &amp; Regular Languages</a></li>
+<li class="toctree-l3 current"><a class="current reference internal" href="#">UF, Arrays, Datatypes &amp; Finite Fields</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="#uninterpreted-functions-uf">Uninterpreted Functions (<code class="docutils literal notranslate"><span class="pre">UF</span></code>)</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#arrays-ax-abv-auflia">Arrays (<code class="docutils literal notranslate"><span class="pre">AX</span></code>, <code class="docutils literal notranslate"><span class="pre">ABV</span></code>, <code class="docutils literal notranslate"><span class="pre">AUFLIA</span></code>, …)</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#algebraic-datatypes-dt">Algebraic Datatypes (<code class="docutils literal notranslate"><span class="pre">DT</span></code>)</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#finite-fields-ff">Finite Fields (<code class="docutils literal notranslate"><span class="pre">FF</span></code>)</a></li>
+</ul>
+</li>
+<li class="toctree-l3"><a class="reference internal" href="special-relations.html">Special Relations</a></li>
+<li class="toctree-l3"><a class="reference internal" href="quantifiers.html">Quantifiers, Exists-Forall, QSAT &amp; FO Engines</a></li>
+<li class="toctree-l3"><a class="reference internal" href="sygus.html">SyGuS, Abduction &amp; <code class="docutils literal notranslate"><span class="pre">find-synth</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="tptp.html">TPTP Frontend (CNF / FOF / TFF / TF1)</a></li>
+<li class="toctree-l3"><a class="reference internal" href="interpolation.html">Craig Interpolation</a></li>
+<li class="toctree-l3"><a class="reference internal" href="optimization.html">Optimization (MaxSMT &amp; OMT)</a></li>
+<li class="toctree-l3"><a class="reference internal" href="chc.html">Constrained Horn Clauses (CHC / Horn)</a></li>
+</ul>
+</li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Helix Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proof_milestones.html">Proof Milestones</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../references.html">References &amp; Acknowledgements</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../genindex.html">Index</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../index.html">Helix</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="theories.html">Theories, Engines &amp; Frontends Overview</a></li>
+      <li class="breadcrumb-item active">UF, Arrays, Datatypes &amp; Finite Fields</li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="uf-arrays-datatypes-finite-fields">
+<h1>UF, Arrays, Datatypes &amp; Finite Fields<a class="headerlink" href="#uf-arrays-datatypes-finite-fields" title="Link to this heading"></a></h1>
+<p>These theories are handled primarily by the core CDCL(T) congruence-closure subsystem (<code class="docutils literal notranslate"><span class="pre">src/theory/cclosure/</span></code>), with modular refinement solvers also provided in the standalone BV stack for <code class="docutils literal notranslate"><span class="pre">QF_ABV</span></code>/<code class="docutils literal notranslate"><span class="pre">QF_UFBV</span></code>/<code class="docutils literal notranslate"><span class="pre">QF_AUFBV</span></code>.</p>
+<section id="uninterpreted-functions-uf">
+<h2>Uninterpreted Functions (<code class="docutils literal notranslate"><span class="pre">UF</span></code>)<a class="headerlink" href="#uninterpreted-functions-uf" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p>Incremental congruence closure with POD arenas, incremental <code class="docutils literal notranslate"><span class="pre">FlatSigTable</span></code> backtracking, <code class="docutils literal notranslate"><span class="pre">DistinctGroup</span></code>, lazy explanation, and affine offset classes (<code class="docutils literal notranslate"><span class="pre">:offset-equalities</span></code>, default <code class="docutils literal notranslate"><span class="pre">true</span></code>).</p></li>
+<li><p>Lazy two-level trigger network (<code class="docutils literal notranslate"><span class="pre">cc_triggers</span></code>) for E-matching integration.</p></li>
+<li><p>Symmetry-breaking clauses for uninterpreted sorts (<code class="docutils literal notranslate"><span class="pre">:symmetry-breaking</span></code>, default <code class="docutils literal notranslate"><span class="pre">true</span></code>).</p></li>
+<li><p>Full proof support (<code class="docutils literal notranslate"><span class="pre">:refl</span></code>, <code class="docutils literal notranslate"><span class="pre">:symm</span></code>, <code class="docutils literal notranslate"><span class="pre">:trans</span></code>, <code class="docutils literal notranslate"><span class="pre">:cong</span></code>, <code class="docutils literal notranslate"><span class="pre">:distinct+</span></code>, <code class="docutils literal notranslate"><span class="pre">:distinct-</span></code>) and Craig interpolation (<code class="docutils literal notranslate"><span class="pre">cc_interpolator</span></code>, <code class="docutils literal notranslate"><span class="pre">eq_interpolator</span></code>).</p></li>
+<li><p>Supports <code class="docutils literal notranslate"><span class="pre">find-implied-equality</span></code> queries in SMT-LIB 2.</p></li>
+</ul>
+</section>
+<section id="arrays-ax-abv-auflia">
+<h2>Arrays (<code class="docutils literal notranslate"><span class="pre">AX</span></code>, <code class="docutils literal notranslate"><span class="pre">ABV</span></code>, <code class="docutils literal notranslate"><span class="pre">AUFLIA</span></code>, …)<a class="headerlink" href="#arrays-ax-abv-auflia" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p>Extensional array theory (<code class="docutils literal notranslate"><span class="pre">select</span></code>, <code class="docutils literal notranslate"><span class="pre">store</span></code>, constant arrays <code class="docutils literal notranslate"><span class="pre">((as</span> <span class="pre">const</span> <span class="pre">(Array</span> <span class="pre">I</span> <span class="pre">E))</span> <span class="pre">v)</span></code>).</p></li>
+<li><p>Weak-equivalence-path decision procedure (<code class="docutils literal notranslate"><span class="pre">array_theory</span></code>, <code class="docutils literal notranslate"><span class="pre">weak_congruence_path</span></code>) inside <code class="docutils literal notranslate"><span class="pre">src/theory/cclosure/</span></code>.</p></li>
+<li><p>Corresponding proof rules: <code class="docutils literal notranslate"><span class="pre">:selectstore1</span></code>, <code class="docutils literal notranslate"><span class="pre">:selectstore2</span></code>, <code class="docutils literal notranslate"><span class="pre">:extdiff</span></code>, <code class="docutils literal notranslate"><span class="pre">:const</span></code>, <code class="docutils literal notranslate"><span class="pre">:const-weakeq</span></code>, <code class="docutils literal notranslate"><span class="pre">:read-over-weakeq</span></code>, <code class="docutils literal notranslate"><span class="pre">:read-const-weakeq</span></code>, <code class="docutils literal notranslate"><span class="pre">:weakeq-ext</span></code>.</p></li>
+<li><p>Dedicated <code class="docutils literal notranslate"><span class="pre">array_interpolator</span></code> for Craig interpolation across arrays.</p></li>
+<li><p>For <code class="docutils literal notranslate"><span class="pre">QF_ABV</span></code> / <code class="docutils literal notranslate"><span class="pre">QF_AUFBV</span></code>, <code class="docutils literal notranslate"><span class="pre">BvArraySolver</span></code> provides modular lemmas-on-demand refinement with store-chain jumping and canonical deduplication.</p></li>
+</ul>
+</section>
+<section id="algebraic-datatypes-dt">
+<h2>Algebraic Datatypes (<code class="docutils literal notranslate"><span class="pre">DT</span></code>)<a class="headerlink" href="#algebraic-datatypes-dt" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p>Supports <code class="docutils literal notranslate"><span class="pre">declare-datatype</span></code>, <code class="docutils literal notranslate"><span class="pre">declare-datatypes</span></code> (including mutually recursive datatypes), testers (<code class="docutils literal notranslate"><span class="pre">is</span></code>), constructors, selectors, and <code class="docutils literal notranslate"><span class="pre">match</span></code> expressions.</p></li>
+<li><p>Also provides tuple and enumeration sort helpers in the C, C++, and Python APIs.</p></li>
+<li><p>Implemented in <code class="docutils literal notranslate"><span class="pre">datatype_theory</span></code> with proof rules (<code class="docutils literal notranslate"><span class="pre">:dt-project</span></code>, <code class="docutils literal notranslate"><span class="pre">:dt-cons</span></code>, <code class="docutils literal notranslate"><span class="pre">:dt-test+</span></code>, <code class="docutils literal notranslate"><span class="pre">:dt-test-</span></code>, <code class="docutils literal notranslate"><span class="pre">:dt-exhaust</span></code>, <code class="docutils literal notranslate"><span class="pre">:dt-acyclic</span></code>, <code class="docutils literal notranslate"><span class="pre">:dt-match</span></code>) and Craig interpolation (<code class="docutils literal notranslate"><span class="pre">datatype_interpolator</span></code>).</p></li>
+</ul>
+</section>
+<section id="finite-fields-ff">
+<h2>Finite Fields (<code class="docutils literal notranslate"><span class="pre">FF</span></code>)<a class="headerlink" href="#finite-fields-ff" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p>Supports <code class="docutils literal notranslate"><span class="pre">(_</span> <span class="pre">FiniteField</span> <span class="pre">p)</span></code> sorts and operators <code class="docutils literal notranslate"><span class="pre">ff.add</span></code>, <code class="docutils literal notranslate"><span class="pre">ff.mul</span></code>, <code class="docutils literal notranslate"><span class="pre">ff.neg</span></code>, <code class="docutils literal notranslate"><span class="pre">ff.sub</span></code>, <code class="docutils literal notranslate"><span class="pre">ff.bitsum</span></code> (see <code class="docutils literal notranslate"><span class="pre">src/logic/smtlib_constants.hpp</span></code> and <code class="docutils literal notranslate"><span class="pre">src/logic/logics.cpp</span></code>).</p></li>
+<li><p>Solved by the MCSAT <code class="docutils literal notranslate"><span class="pre">FfPlugin</span></code> (<code class="docutils literal notranslate"><span class="pre">src/mcsat/ff_plugin.{hpp,cpp}</span></code>, <code class="docutils literal notranslate"><span class="pre">ff_poly.{hpp,cpp}</span></code>, <code class="docutils literal notranslate"><span class="pre">ff_feasible_set_db.{hpp,cpp}</span></code>) supporting arbitrary prime fields (including multiple distinct prime moduli and UF/Array/ITE combinations), Cantor-Zassenhaus root finding (small-prime fast path + arbitrary-precision GMP primes), discrete feasible sets with QuickXplain core minimization, RegSer/Euclidean conflict explanation, and full GC integration.</p></li>
+<li><p>Full C, C++, and Python API support (<code class="docutils literal notranslate"><span class="pre">Helix_mk_finite_field_sort</span></code> / <code class="docutils literal notranslate"><span class="pre">ff_sort</span></code> / <code class="docutils literal notranslate"><span class="pre">FiniteFieldSort</span></code>, <code class="docutils literal notranslate"><span class="pre">FFNeg</span></code> / <code class="docutils literal notranslate"><span class="pre">FFAdd</span></code> / <code class="docutils literal notranslate"><span class="pre">FFSub</span></code> / <code class="docutils literal notranslate"><span class="pre">FFMul</span></code> / <code class="docutils literal notranslate"><span class="pre">FFBitsum</span></code>).</p></li>
+</ul>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="strings.html" class="btn btn-neutral float-left" title="Strings &amp; Regular Languages" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="special-relations.html" class="btn btn-neutral float-right" title="Special Relations" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2027, the authors of Helix.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

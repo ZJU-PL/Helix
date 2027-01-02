@@ -1,0 +1,214 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Optimization (MaxSMT &amp; OMT) &mdash; Helix 0.1.1 documentation</title>
+      <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../_static/documentation_options.js?v=a58bc63e"></script>
+      <script src="../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../genindex.html" />
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="Constrained Horn Clauses (CHC / Horn)" href="chc.html" />
+    <link rel="prev" title="Craig Interpolation" href="interpolation.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../index.html" class="icon icon-home">
+            Helix
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../installation.html">Installation &amp; Building</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../binary/binary.html">Binary (CLI) Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../api/api.html">API Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../options.html">Options Reference</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proofs/proofs.html">Proof Production &amp; Verification</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../resource-limits.html">Resource Limits &amp; Interruption</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../statistics.html">Statistics &amp; Phase Timers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/examples.html">Examples</a></li>
+<li class="toctree-l1 current"><a class="reference internal" href="theories.html">Theories, Engines &amp; Frontends Overview</a><ul class="current">
+<li class="toctree-l2"><a class="reference internal" href="theories.html#logic-parsing-feature-flags">Logic Parsing &amp; Feature Flags</a></li>
+<li class="toctree-l2 current"><a class="reference internal" href="theories.html#engine-dispatch-overview">Engine Dispatch Overview</a><ul class="current">
+<li class="toctree-l3"><a class="reference internal" href="arithmetic.html">Arithmetic &amp; MCSAT</a></li>
+<li class="toctree-l3"><a class="reference internal" href="bitvectors.html">Bit-Vectors</a></li>
+<li class="toctree-l3"><a class="reference internal" href="floatingpoint.html">Floating-Point Arithmetic</a></li>
+<li class="toctree-l3"><a class="reference internal" href="strings.html">Strings &amp; Regular Languages</a></li>
+<li class="toctree-l3"><a class="reference internal" href="arrays-uf-datatypes.html">UF, Arrays, Datatypes &amp; Finite Fields</a></li>
+<li class="toctree-l3"><a class="reference internal" href="special-relations.html">Special Relations</a></li>
+<li class="toctree-l3"><a class="reference internal" href="quantifiers.html">Quantifiers, Exists-Forall, QSAT &amp; FO Engines</a></li>
+<li class="toctree-l3"><a class="reference internal" href="sygus.html">SyGuS, Abduction &amp; <code class="docutils literal notranslate"><span class="pre">find-synth</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="tptp.html">TPTP Frontend (CNF / FOF / TFF / TF1)</a></li>
+<li class="toctree-l3"><a class="reference internal" href="interpolation.html">Craig Interpolation</a></li>
+<li class="toctree-l3 current"><a class="current reference internal" href="#">Optimization (MaxSMT &amp; OMT)</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="#supported-input-formats">Supported Input Formats</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#architecture-src-opt">Architecture (<code class="docutils literal notranslate"><span class="pre">src/opt/</span></code>)</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#smt-lib-2-example">SMT-LIB 2 Example</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#key-options">Key Options</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#apis">APIs</a></li>
+</ul>
+</li>
+<li class="toctree-l3"><a class="reference internal" href="chc.html">Constrained Horn Clauses (CHC / Horn)</a></li>
+</ul>
+</li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Helix Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proof_milestones.html">Proof Milestones</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../references.html">References &amp; Acknowledgements</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../genindex.html">Index</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../index.html">Helix</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="theories.html">Theories, Engines &amp; Frontends Overview</a></li>
+      <li class="breadcrumb-item active">Optimization (MaxSMT &amp; OMT)</li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="optimization-maxsmt-omt">
+<h1>Optimization (MaxSMT &amp; OMT)<a class="headerlink" href="#optimization-maxsmt-omt" title="Link to this heading"></a></h1>
+<p>Helix includes an Optimization Modulo Theories engine (<code class="docutils literal notranslate"><span class="pre">src/opt/</span></code>, <code class="docutils literal notranslate"><span class="pre">namespace</span> <span class="pre">helix::opt</span></code>) supporting weighted MaxSMT, arithmetic optimization (<code class="docutils literal notranslate"><span class="pre">maximize</span></code> / <code class="docutils literal notranslate"><span class="pre">minimize</span></code>), multi-objective priorities (<code class="docutils literal notranslate"><span class="pre">lex</span></code>, <code class="docutils literal notranslate"><span class="pre">box</span></code>, <code class="docutils literal notranslate"><span class="pre">pareto</span></code>), and dedicated CLI parsers for <strong>WCNF</strong>, <strong>OPB</strong>, and <strong>CPLEX LP</strong>.</p>
+<section id="supported-input-formats">
+<h2>Supported Input Formats<a class="headerlink" href="#supported-input-formats" title="Link to this heading"></a></h2>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Format</p></th>
+<th class="head"><p>CLI Flag</p></th>
+<th class="head"><p>Description</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>SMT-LIB 2 extensions</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">-smt2</span></code> (default)</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">assert-soft</span></code>, <code class="docutils literal notranslate"><span class="pre">maximize</span></code>, <code class="docutils literal notranslate"><span class="pre">minimize</span></code>, <code class="docutils literal notranslate"><span class="pre">get-objectives</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p>MaxSAT WCNF</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">-wcnf</span></code></p></td>
+<td><p>Weighted CNF MaxSAT benchmarks</p></td>
+</tr>
+<tr class="row-even"><td><p>Pseudo-Boolean OPB</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">-opb</span></code></p></td>
+<td><p>Pseudo-Boolean optimization benchmarks</p></td>
+</tr>
+<tr class="row-odd"><td><p>CPLEX LP</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">-lp</span></code></p></td>
+<td><p>Linear programming optimization benchmarks</p></td>
+</tr>
+</tbody>
+</table>
+</section>
+<section id="architecture-src-opt">
+<h2>Architecture (<code class="docutils literal notranslate"><span class="pre">src/opt/</span></code>)<a class="headerlink" href="#architecture-src-opt" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">opt_context.{hpp,cpp}</span></code>, <code class="docutils literal notranslate"><span class="pre">opt_exec.cpp</span></code>, <code class="docutils literal notranslate"><span class="pre">opt_model_eval.cpp</span></code>, <code class="docutils literal notranslate"><span class="pre">opt_preprocess.cpp</span></code>, <code class="docutils literal notranslate"><span class="pre">opt_translator.{hpp,cpp}</span></code>, <code class="docutils literal notranslate"><span class="pre">opt_value.{hpp,cpp}</span></code>: Manage hard constraints, tracked assertions (unsat cores), soft-constraint groups by ID, objectives, incremental <code class="docutils literal notranslate"><span class="pre">push</span></code>/<code class="docutils literal notranslate"><span class="pre">pop</span></code>, <code class="docutils literal notranslate"><span class="pre">on_model</span></code> callbacks, <code class="docutils literal notranslate"><span class="pre">lex</span></code>/<code class="docutils literal notranslate"><span class="pre">box</span></code>/<code class="docutils literal notranslate"><span class="pre">pareto</span></code> dispatch, and optional post-hoc verification (<code class="docutils literal notranslate"><span class="pre">:opt.validate</span></code>).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">maxsmt.{hpp,cpp}</span></code>, <code class="docutils literal notranslate"><span class="pre">maxsmt_common.{hpp,cpp}</span></code>, <code class="docutils literal notranslate"><span class="pre">sat_maxsat.{hpp,cpp}</span></code>, <code class="docutils literal notranslate"><span class="pre">sat_cnf_encoder.{hpp,cpp}</span></code>: Core-guided and linear MaxSAT/MaxSMT engines (<code class="docutils literal notranslate"><span class="pre">maxres</span></code>, <code class="docutils literal notranslate"><span class="pre">rc2</span></code>, <code class="docutils literal notranslate"><span class="pre">linear</span></code>, <code class="docutils literal notranslate"><span class="pre">maxresw</span></code>, <code class="docutils literal notranslate"><span class="pre">pd-maxres</span></code>, <code class="docutils literal notranslate"><span class="pre">maxres-bin</span></code>, <code class="docutils literal notranslate"><span class="pre">rc2bin</span></code>), core rotation, MaxLex, optional SLS/LNS, and fast pure-SAT MaxSAT path.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">optsmt.{hpp,cpp}</span></code>, <code class="docutils literal notranslate"><span class="pre">optsmt_symba.cpp</span></code>, <code class="docutils literal notranslate"><span class="pre">optsmt_lex_unbounded.cpp</span></code>, <code class="docutils literal notranslate"><span class="pre">bv_box_parallel.{hpp,cpp}</span></code>: Linear/arithmetic optimization (<code class="docutils literal notranslate"><span class="pre">basic</span></code>, <code class="docutils literal notranslate"><span class="pre">symba</span></code>), bisection rounding, unbounded-objective handling, and optional parallel bit-level <code class="docutils literal notranslate"><span class="pre">QF_BV</span></code> boxed optimization.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">lp_relaxation.{hpp,cpp}</span></code>: Optional LP relaxation bounds for MaxRes.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">opt_parse.{hpp,cpp}</span></code>: WCNF, OPB, and LP benchmark parsers.</p></li>
+</ul>
+</section>
+<section id="smt-lib-2-example">
+<h2>SMT-LIB 2 Example<a class="headerlink" href="#smt-lib-2-example" title="Link to this heading"></a></h2>
+<div class="highlight-lisp notranslate"><div class="highlight"><pre><span></span><span class="p">(</span><span class="nv">set-logic</span><span class="w"> </span><span class="nv">QF_LIA</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">set-option</span><span class="w"> </span><span class="ss">:produce-models</span><span class="w"> </span><span class="nv">true</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-const</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="nv">Int</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-const</span><span class="w"> </span><span class="nv">y</span><span class="w"> </span><span class="nv">Int</span><span class="p">)</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nb">&lt;=</span><span class="w"> </span><span class="p">(</span><span class="nb">+</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="nv">y</span><span class="p">)</span><span class="w"> </span><span class="mi">10</span><span class="p">))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nb">&gt;=</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="mi">0</span><span class="p">))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nb">&gt;=</span><span class="w"> </span><span class="nv">y</span><span class="w"> </span><span class="mi">0</span><span class="p">))</span>
+<span class="p">(</span><span class="nv">maximize</span><span class="w"> </span><span class="p">(</span><span class="nb">+</span><span class="w"> </span><span class="p">(</span><span class="nb">*</span><span class="w"> </span><span class="mi">2</span><span class="w"> </span><span class="nv">x</span><span class="p">)</span><span class="w"> </span><span class="nv">y</span><span class="p">))</span>
+<span class="p">(</span><span class="nv">check-sat</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">get-objectives</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">get-model</span><span class="p">)</span>
+</pre></div>
+</div>
+<p>Weighted soft constraints:</p>
+<div class="highlight-lisp notranslate"><div class="highlight"><pre><span></span><span class="p">(</span><span class="nv">assert-soft</span><span class="w"> </span><span class="p">(</span><span class="nb">&gt;</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="mi">5</span><span class="p">)</span><span class="w"> </span><span class="ss">:weight</span><span class="w"> </span><span class="mi">3</span><span class="w"> </span><span class="ss">:id</span><span class="w"> </span><span class="nv">cost</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">assert-soft</span><span class="w"> </span><span class="p">(</span><span class="nb">&gt;</span><span class="w"> </span><span class="nv">y</span><span class="w"> </span><span class="mi">5</span><span class="p">)</span><span class="w"> </span><span class="ss">:weight</span><span class="w"> </span><span class="mi">1</span><span class="w"> </span><span class="ss">:id</span><span class="w"> </span><span class="nv">cost</span><span class="p">)</span>
+</pre></div>
+</div>
+</section>
+<section id="key-options">
+<h2>Key Options<a class="headerlink" href="#key-options" title="Link to this heading"></a></h2>
+<p>See <a class="reference internal" href="../options.html"><span class="doc">Options Reference</span></a> for all <code class="docutils literal notranslate"><span class="pre">:opt.*</span></code> options, including <code class="docutils literal notranslate"><span class="pre">:opt.priority</span></code> (<code class="docutils literal notranslate"><span class="pre">lex</span></code>, <code class="docutils literal notranslate"><span class="pre">box</span></code>, <code class="docutils literal notranslate"><span class="pre">pareto</span></code>), <code class="docutils literal notranslate"><span class="pre">:opt.maxsat_engine</span></code>, <code class="docutils literal notranslate"><span class="pre">:opt.optsmt_engine</span></code> (<code class="docutils literal notranslate"><span class="pre">basic</span></code>, <code class="docutils literal notranslate"><span class="pre">symba</span></code>), <code class="docutils literal notranslate"><span class="pre">:opt.bv_box_engine</span></code> (<code class="docutils literal notranslate"><span class="pre">basic</span></code>, <code class="docutils literal notranslate"><span class="pre">bit_level</span></code>), <code class="docutils literal notranslate"><span class="pre">:opt.bv_box_threads</span></code>, <code class="docutils literal notranslate"><span class="pre">:opt.enable_lns</span></code>, <code class="docutils literal notranslate"><span class="pre">:opt.enable_sls</span></code>, <code class="docutils literal notranslate"><span class="pre">:opt.incremental</span></code>, <code class="docutils literal notranslate"><span class="pre">:opt.validate</span></code>, and <code class="docutils literal notranslate"><span class="pre">:core.minimize</span></code> (alias <code class="docutils literal notranslate"><span class="pre">opt.core_minimize</span></code>).</p>
+</section>
+<section id="apis">
+<h2>APIs<a class="headerlink" href="#apis" title="Link to this heading"></a></h2>
+<p>Available through <code class="docutils literal notranslate"><span class="pre">helix::optimize</span></code> (C++), <code class="docutils literal notranslate"><span class="pre">Helix_optimize_*</span></code> (C), and <code class="docutils literal notranslate"><span class="pre">hx.Optimize()</span></code> (Python). <code class="docutils literal notranslate"><span class="pre">Helix_optimize_set_params</span></code> / <code class="docutils literal notranslate"><span class="pre">Optimize.set(...)</span></code> accept bare, hyphenated, and <code class="docutils literal notranslate"><span class="pre">opt.*</span></code>-prefixed parameter names (e.g. <code class="docutils literal notranslate"><span class="pre">&quot;priority&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;opt.priority&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;opt.maxsat-engine&quot;</span></code>).</p>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="interpolation.html" class="btn btn-neutral float-left" title="Craig Interpolation" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="chc.html" class="btn btn-neutral float-right" title="Constrained Horn Clauses (CHC / Horn)" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2027, the authors of Helix.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

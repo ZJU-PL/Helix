@@ -1,0 +1,200 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Bit-Vectors &mdash; Helix 0.1.1 documentation</title>
+      <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../_static/documentation_options.js?v=a58bc63e"></script>
+      <script src="../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../genindex.html" />
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="Floating-Point Arithmetic" href="floatingpoint.html" />
+    <link rel="prev" title="Arithmetic &amp; MCSAT" href="arithmetic.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../index.html" class="icon icon-home">
+            Helix
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../installation.html">Installation &amp; Building</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../binary/binary.html">Binary (CLI) Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../api/api.html">API Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../options.html">Options Reference</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proofs/proofs.html">Proof Production &amp; Verification</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../resource-limits.html">Resource Limits &amp; Interruption</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../statistics.html">Statistics &amp; Phase Timers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/examples.html">Examples</a></li>
+<li class="toctree-l1 current"><a class="reference internal" href="theories.html">Theories, Engines &amp; Frontends Overview</a><ul class="current">
+<li class="toctree-l2"><a class="reference internal" href="theories.html#logic-parsing-feature-flags">Logic Parsing &amp; Feature Flags</a></li>
+<li class="toctree-l2 current"><a class="reference internal" href="theories.html#engine-dispatch-overview">Engine Dispatch Overview</a><ul class="current">
+<li class="toctree-l3"><a class="reference internal" href="arithmetic.html">Arithmetic &amp; MCSAT</a></li>
+<li class="toctree-l3 current"><a class="current reference internal" href="#">Bit-Vectors</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="#components">Components</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#supported-smt-lib-2-6-bit-vector-operators">Supported SMT-LIB 2.6 Bit-Vector Operators</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#pluggable-sat-backends-src-sat">Pluggable SAT Backends (<code class="docutils literal notranslate"><span class="pre">src/sat/</span></code>)</a></li>
+</ul>
+</li>
+<li class="toctree-l3"><a class="reference internal" href="floatingpoint.html">Floating-Point Arithmetic</a></li>
+<li class="toctree-l3"><a class="reference internal" href="strings.html">Strings &amp; Regular Languages</a></li>
+<li class="toctree-l3"><a class="reference internal" href="arrays-uf-datatypes.html">UF, Arrays, Datatypes &amp; Finite Fields</a></li>
+<li class="toctree-l3"><a class="reference internal" href="special-relations.html">Special Relations</a></li>
+<li class="toctree-l3"><a class="reference internal" href="quantifiers.html">Quantifiers, Exists-Forall, QSAT &amp; FO Engines</a></li>
+<li class="toctree-l3"><a class="reference internal" href="sygus.html">SyGuS, Abduction &amp; <code class="docutils literal notranslate"><span class="pre">find-synth</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="tptp.html">TPTP Frontend (CNF / FOF / TFF / TF1)</a></li>
+<li class="toctree-l3"><a class="reference internal" href="interpolation.html">Craig Interpolation</a></li>
+<li class="toctree-l3"><a class="reference internal" href="optimization.html">Optimization (MaxSMT &amp; OMT)</a></li>
+<li class="toctree-l3"><a class="reference internal" href="chc.html">Constrained Horn Clauses (CHC / Horn)</a></li>
+</ul>
+</li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Helix Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proof_milestones.html">Proof Milestones</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../references.html">References &amp; Acknowledgements</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../genindex.html">Index</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../index.html">Helix</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="theories.html">Theories, Engines &amp; Frontends Overview</a></li>
+      <li class="breadcrumb-item active">Bit-Vectors</li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="bit-vectors">
+<h1>Bit-Vectors<a class="headerlink" href="#bit-vectors" title="Link to this heading"></a></h1>
+<p>Helix includes an independent, high-performance bit-vector stack (<code class="docutils literal notranslate"><span class="pre">src/theory/bv/</span></code>), architecturally inspired by <a class="reference external" href="https://github.com/bitwuzla/bitwuzla">Bitwuzla</a>. It handles <code class="docutils literal notranslate"><span class="pre">BV</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_BV</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_ABV</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_UFBV</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_AUFBV</span></code>, and <code class="docutils literal notranslate"><span class="pre">UFBV</span></code> (for non-Resolute-proof / non-interpolant queries), including models, assignments, unsat cores, and unsat assumptions.</p>
+<section id="components">
+<h2>Components<a class="headerlink" href="#components" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">fast_bv.hpp</span></code>: Zero-heap-allocation 64-bit inline bit-vector representation with transparent GMP fallback for widths &gt; 64.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">bv_rewriter*.cpp</span></code> &amp; <code class="docutils literal notranslate"><span class="pre">bv_preproc.{hpp,cpp}</span></code>: Modular DAG-preserving BV/Core/Array rewriting (<code class="docutils literal notranslate"><span class="pre">core</span></code>, <code class="docutils literal notranslate"><span class="pre">arith</span></code>, <code class="docutils literal notranslate"><span class="pre">bitops</span></code>), native SMT-LIB 2.6 overflow predicates, <code class="docutils literal notranslate"><span class="pre">flatten_and</span></code>, embedded constraints, and propositional-skeleton preprocessing.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">bv_theory*.cpp</span></code>: Modular solver driver split across <code class="docutils literal notranslate"><span class="pre">bv_theory.cpp</span></code>, <code class="docutils literal notranslate"><span class="pre">bv_theory_encode.cpp</span></code>, <code class="docutils literal notranslate"><span class="pre">bv_theory_refine.cpp</span></code>, and <code class="docutils literal notranslate"><span class="pre">bv_theory_model.cpp</span></code> (sharing extensional value equality &amp; finite-domain enumeration via <code class="docutils literal notranslate"><span class="pre">src/logic/model_value_utils.{hpp,cpp}</span></code>).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">aig.{hpp,cpp}</span></code> &amp; <code class="docutils literal notranslate"><span class="pre">bitblaster.{hpp,cpp}</span></code>: Compact linear-probing AIG unique table, incremental <code class="docutils literal notranslate"><span class="pre">LevelMode</span></code> Tseitin CNF encoder, barrel shifters, shared restoring division circuits, and native overflow circuits.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">bv_fun_solver.{hpp,cpp}</span></code> &amp; <code class="docutils literal notranslate"><span class="pre">bv_array_solver.{hpp,cpp}</span></code>: Modular lemmas-on-demand UF and Array refinement with zero-string-alloc <code class="docutils literal notranslate"><span class="pre">BvValKey</span></code> hashing, store-chain jumping, and canonical lemma deduplication.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">bv_sls.{hpp,cpp}</span></code>: Verified propagation-based stochastic local search for pure <code class="docutils literal notranslate"><span class="pre">QF_BV</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">bv_inverter.{hpp,cpp}</span></code> &amp; <code class="docutils literal notranslate"><span class="pre">bv_quant.{hpp,cpp}</span></code>: Full BV invertibility rules, generalized DER + exact bijective inverse elimination, connected-component miniscoping, functional Skolemization, <code class="docutils literal notranslate"><span class="pre">&#64;bqsk_*</span></code> Skolem term reuse, UF macro templates, and recursive nested MBQI.</p></li>
+</ul>
+</section>
+<section id="supported-smt-lib-2-6-bit-vector-operators">
+<h2>Supported SMT-LIB 2.6 Bit-Vector Operators<a class="headerlink" href="#supported-smt-lib-2-6-bit-vector-operators" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p>Core &amp; slicing: <code class="docutils literal notranslate"><span class="pre">concat</span></code>, <code class="docutils literal notranslate"><span class="pre">extract</span></code>, <code class="docutils literal notranslate"><span class="pre">repeat</span></code>, <code class="docutils literal notranslate"><span class="pre">zero_extend</span></code>, <code class="docutils literal notranslate"><span class="pre">sign_extend</span></code>, <code class="docutils literal notranslate"><span class="pre">rotate_left</span></code>, <code class="docutils literal notranslate"><span class="pre">rotate_right</span></code></p></li>
+<li><p>Bitwise: <code class="docutils literal notranslate"><span class="pre">bvnot</span></code>, <code class="docutils literal notranslate"><span class="pre">bvand</span></code>, <code class="docutils literal notranslate"><span class="pre">bvor</span></code>, <code class="docutils literal notranslate"><span class="pre">bvnand</span></code>, <code class="docutils literal notranslate"><span class="pre">bvnor</span></code>, <code class="docutils literal notranslate"><span class="pre">bvxor</span></code>, <code class="docutils literal notranslate"><span class="pre">bvxnor</span></code>, <code class="docutils literal notranslate"><span class="pre">bvcomp</span></code></p></li>
+<li><p>Arithmetic: <code class="docutils literal notranslate"><span class="pre">bvneg</span></code>, <code class="docutils literal notranslate"><span class="pre">bvadd</span></code>, <code class="docutils literal notranslate"><span class="pre">bvsub</span></code>, <code class="docutils literal notranslate"><span class="pre">bvmul</span></code>, <code class="docutils literal notranslate"><span class="pre">bvudiv</span></code>, <code class="docutils literal notranslate"><span class="pre">bvurem</span></code>, <code class="docutils literal notranslate"><span class="pre">bvsdiv</span></code>, <code class="docutils literal notranslate"><span class="pre">bvsrem</span></code>, <code class="docutils literal notranslate"><span class="pre">bvsmod</span></code></p></li>
+<li><p>Shifts: <code class="docutils literal notranslate"><span class="pre">bvshl</span></code>, <code class="docutils literal notranslate"><span class="pre">bvlshr</span></code>, <code class="docutils literal notranslate"><span class="pre">bvashr</span></code></p></li>
+<li><p>Comparisons: <code class="docutils literal notranslate"><span class="pre">bvult</span></code>, <code class="docutils literal notranslate"><span class="pre">bvule</span></code>, <code class="docutils literal notranslate"><span class="pre">bvugt</span></code>, <code class="docutils literal notranslate"><span class="pre">bvuge</span></code>, <code class="docutils literal notranslate"><span class="pre">bvslt</span></code>, <code class="docutils literal notranslate"><span class="pre">bvsle</span></code>, <code class="docutils literal notranslate"><span class="pre">bvsgt</span></code>, <code class="docutils literal notranslate"><span class="pre">bvsge</span></code></p></li>
+<li><p>Overflow predicates (SMT-LIB 2.6): <code class="docutils literal notranslate"><span class="pre">bvnego</span></code>, <code class="docutils literal notranslate"><span class="pre">bvuaddo</span></code>, <code class="docutils literal notranslate"><span class="pre">bvsaddo</span></code>, <code class="docutils literal notranslate"><span class="pre">bvumulo</span></code>, <code class="docutils literal notranslate"><span class="pre">bvsmulo</span></code>, <code class="docutils literal notranslate"><span class="pre">bvusubo</span></code>, <code class="docutils literal notranslate"><span class="pre">bvssubo</span></code>, <code class="docutils literal notranslate"><span class="pre">bvsdivo</span></code></p></li>
+<li><p>BV–Int conversions: <code class="docutils literal notranslate"><span class="pre">ubv_to_int</span></code>, <code class="docutils literal notranslate"><span class="pre">sbv_to_int</span></code>, <code class="docutils literal notranslate"><span class="pre">int_to_bv</span></code>, <code class="docutils literal notranslate"><span class="pre">nat2bv</span></code>, <code class="docutils literal notranslate"><span class="pre">bv2nat</span></code></p></li>
+</ul>
+</section>
+<section id="pluggable-sat-backends-src-sat">
+<h2>Pluggable SAT Backends (<code class="docutils literal notranslate"><span class="pre">src/sat/</span></code>)<a class="headerlink" href="#pluggable-sat-backends-src-sat" title="Link to this heading"></a></h2>
+<p>Select the SAT backend at runtime via <code class="docutils literal notranslate"><span class="pre">:sat-solver</span></code>:</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Value</p></th>
+<th class="head"><p>Backend</p></th>
+<th class="head"><p>Notes</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">auto</span></code> (default)</p></td>
+<td><p>Best compiled backend</p></td>
+<td><p>Defaults to CaDiCaL when available</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">cadical</span></code></p></td>
+<td><p><a class="reference external" href="https://github.com/arminbiere/cadical">CaDiCaL</a> ≥ 3.0</p></td>
+<td><p>Required for <code class="docutils literal notranslate"><span class="pre">QF_BV</span></code> <a class="reference internal" href="../proofs/lrat.html"><span class="doc">LRAT proofs</span></a></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">kissat</span></code></p></td>
+<td><p><a class="reference external" href="https://github.com/arminbiere/kissat">Kissat</a></p></td>
+<td><p>Optional; auto-detected at configure time</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">cms</span></code> / <code class="docutils literal notranslate"><span class="pre">cryptominisat</span></code></p></td>
+<td><p><a class="reference external" href="https://github.com/msoos/cryptominisat">CryptoMiniSat</a></p></td>
+<td><p>Optional; auto-detected at configure time</p></td>
+</tr>
+</tbody>
+</table>
+<p>Tune SAT heuristics with <code class="docutils literal notranslate"><span class="pre">:sat-profile</span></code> (<code class="docutils literal notranslate"><span class="pre">default</span></code>, <code class="docutils literal notranslate"><span class="pre">sat</span></code>, <code class="docutils literal notranslate"><span class="pre">unsat</span></code>).</p>
+<p>Preprocessing option <code class="docutils literal notranslate"><span class="pre">:pp-elim-bvudiv</span></code> (default <code class="docutils literal notranslate"><span class="pre">false</span></code>) optionally eliminates <code class="docutils literal notranslate"><span class="pre">bvudiv</span></code> during preprocessing.</p>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="arithmetic.html" class="btn btn-neutral float-left" title="Arithmetic &amp; MCSAT" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="floatingpoint.html" class="btn btn-neutral float-right" title="Floating-Point Arithmetic" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2027, the authors of Helix.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

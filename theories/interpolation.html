@@ -1,0 +1,223 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Craig Interpolation &mdash; Helix 0.1.1 documentation</title>
+      <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../_static/documentation_options.js?v=a58bc63e"></script>
+      <script src="../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../genindex.html" />
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="Optimization (MaxSMT &amp; OMT)" href="optimization.html" />
+    <link rel="prev" title="TPTP Frontend (CNF / FOF / TFF / TF1)" href="tptp.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../index.html" class="icon icon-home">
+            Helix
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../installation.html">Installation &amp; Building</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../binary/binary.html">Binary (CLI) Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../api/api.html">API Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../options.html">Options Reference</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proofs/proofs.html">Proof Production &amp; Verification</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../resource-limits.html">Resource Limits &amp; Interruption</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../statistics.html">Statistics &amp; Phase Timers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/examples.html">Examples</a></li>
+<li class="toctree-l1 current"><a class="reference internal" href="theories.html">Theories, Engines &amp; Frontends Overview</a><ul class="current">
+<li class="toctree-l2"><a class="reference internal" href="theories.html#logic-parsing-feature-flags">Logic Parsing &amp; Feature Flags</a></li>
+<li class="toctree-l2 current"><a class="reference internal" href="theories.html#engine-dispatch-overview">Engine Dispatch Overview</a><ul class="current">
+<li class="toctree-l3"><a class="reference internal" href="arithmetic.html">Arithmetic &amp; MCSAT</a></li>
+<li class="toctree-l3"><a class="reference internal" href="bitvectors.html">Bit-Vectors</a></li>
+<li class="toctree-l3"><a class="reference internal" href="floatingpoint.html">Floating-Point Arithmetic</a></li>
+<li class="toctree-l3"><a class="reference internal" href="strings.html">Strings &amp; Regular Languages</a></li>
+<li class="toctree-l3"><a class="reference internal" href="arrays-uf-datatypes.html">UF, Arrays, Datatypes &amp; Finite Fields</a></li>
+<li class="toctree-l3"><a class="reference internal" href="special-relations.html">Special Relations</a></li>
+<li class="toctree-l3"><a class="reference internal" href="quantifiers.html">Quantifiers, Exists-Forall, QSAT &amp; FO Engines</a></li>
+<li class="toctree-l3"><a class="reference internal" href="sygus.html">SyGuS, Abduction &amp; <code class="docutils literal notranslate"><span class="pre">find-synth</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="tptp.html">TPTP Frontend (CNF / FOF / TFF / TF1)</a></li>
+<li class="toctree-l3 current"><a class="current reference internal" href="#">Craig Interpolation</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="#components">Components</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#options">Options</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#smt-lib-2-example-sequence-interpolation">SMT-LIB 2 Example (Sequence Interpolation)</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#api-example-python">API Example (Python)</a></li>
+</ul>
+</li>
+<li class="toctree-l3"><a class="reference internal" href="optimization.html">Optimization (MaxSMT &amp; OMT)</a></li>
+<li class="toctree-l3"><a class="reference internal" href="chc.html">Constrained Horn Clauses (CHC / Horn)</a></li>
+</ul>
+</li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Helix Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proof_milestones.html">Proof Milestones</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../references.html">References &amp; Acknowledgements</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../genindex.html">Index</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../index.html">Helix</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="theories.html">Theories, Engines &amp; Frontends Overview</a></li>
+      <li class="breadcrumb-item active">Craig Interpolation</li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="craig-interpolation">
+<h1>Craig Interpolation<a class="headerlink" href="#craig-interpolation" title="Link to this heading"></a></h1>
+<p>Helix provides proof-level <strong>Craig interpolation</strong> across <code class="docutils literal notranslate"><span class="pre">UF</span></code>, <code class="docutils literal notranslate"><span class="pre">LIA</span></code>/<code class="docutils literal notranslate"><span class="pre">LRA</span></code>/<code class="docutils literal notranslate"><span class="pre">LIRA</span></code>, <code class="docutils literal notranslate"><span class="pre">Array</span></code>, and <code class="docutils literal notranslate"><span class="pre">DataType</span></code> (<code class="docutils literal notranslate"><span class="pre">src/interpolate/</span></code>), supporting both <strong>sequence</strong> and <strong>tree</strong> interpolation with built-in symbol-locality and satisfiability self-checking.</p>
+<section id="components">
+<h2>Components<a class="headerlink" href="#components" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">la_interpolator.{hpp,cpp}</span></code> — Linear arithmetic interpolation</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">eq_interpolator.{hpp,cpp}</span></code> &amp; <code class="docutils literal notranslate"><span class="pre">cc_interpolator.{hpp,cpp}</span></code> — Equality and congruence-closure interpolation</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">array_interpolator.{hpp,cpp}</span></code> — Weak-equivalence array interpolation</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">datatype_interpolator.{hpp,cpp}</span></code> — Algebraic datatype interpolation</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">aux_function_remover.{hpp,cpp}</span></code> &amp; <code class="docutils literal notranslate"><span class="pre">interpolant_purifier.{hpp,cpp}</span></code> — Removes internal auxiliary symbols and ensures symbol locality</p></li>
+</ul>
+</section>
+<section id="options">
+<h2>Options<a class="headerlink" href="#options" title="Link to this heading"></a></h2>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Option</p></th>
+<th class="head"><p>Default</p></th>
+<th class="head"><p>Description</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:produce-interpolants</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Enables proof-clause recording (<code class="docutils literal notranslate"><span class="pre">ProofMode::CLAUSES</span></code> if <code class="docutils literal notranslate"><span class="pre">:proof-level</span></code> is <code class="docutils literal notranslate"><span class="pre">NONE</span></code>) and interpolation queries</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:interpolant-check-mode</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Self-checks that interpolants only contain shared symbols and satisfy <code class="docutils literal notranslate"><span class="pre">A</span> <span class="pre">⊨</span> <span class="pre">I</span></code> and <code class="docutils literal notranslate"><span class="pre">I</span> <span class="pre">∧</span> <span class="pre">B</span> <span class="pre">⊨</span> <span class="pre">false</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:simplify-interpolants</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Simplifies produced interpolants</p></td>
+</tr>
+</tbody>
+</table>
+</section>
+<section id="smt-lib-2-example-sequence-interpolation">
+<h2>SMT-LIB 2 Example (Sequence Interpolation)<a class="headerlink" href="#smt-lib-2-example-sequence-interpolation" title="Link to this heading"></a></h2>
+<div class="highlight-lisp notranslate"><div class="highlight"><pre><span></span><span class="p">(</span><span class="nv">set-logic</span><span class="w"> </span><span class="nv">QF_LIA</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">set-option</span><span class="w"> </span><span class="ss">:produce-interpolants</span><span class="w"> </span><span class="nv">true</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">set-option</span><span class="w"> </span><span class="ss">:interpolant-check-mode</span><span class="w"> </span><span class="nv">true</span><span class="p">)</span>
+
+<span class="p">(</span><span class="nv">declare-const</span><span class="w"> </span><span class="nv">a</span><span class="w"> </span><span class="nv">Int</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-const</span><span class="w"> </span><span class="nv">b</span><span class="w"> </span><span class="nv">Int</span><span class="p">)</span>
+
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nv">!</span><span class="w"> </span><span class="p">(</span><span class="nb">and</span><span class="w"> </span><span class="p">(</span><span class="nb">&gt;=</span><span class="w"> </span><span class="nv">a</span><span class="w"> </span><span class="mi">10</span><span class="p">)</span><span class="w"> </span><span class="p">(</span><span class="nb">=</span><span class="w"> </span><span class="nv">b</span><span class="w"> </span><span class="p">(</span><span class="nb">+</span><span class="w"> </span><span class="nv">a</span><span class="w"> </span><span class="mi">1</span><span class="p">)))</span><span class="w"> </span><span class="ss">:named</span><span class="w"> </span><span class="nv">p1</span><span class="p">))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nv">!</span><span class="w"> </span><span class="p">(</span><span class="nb">&lt;=</span><span class="w"> </span><span class="nv">b</span><span class="w"> </span><span class="mi">5</span><span class="p">)</span><span class="w"> </span><span class="ss">:named</span><span class="w"> </span><span class="nv">p2</span><span class="p">))</span>
+
+<span class="p">(</span><span class="nv">check-sat</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">get-interpolants</span><span class="w"> </span><span class="nv">p1</span><span class="w"> </span><span class="nv">p2</span><span class="p">)</span>
+</pre></div>
+</div>
+<p>For tree interpolation, nest partition names with parentheses following SMTInterpol’s <code class="docutils literal notranslate"><span class="pre">(get-interpolants</span> <span class="pre">...)</span></code> syntax.</p>
+</section>
+<section id="api-example-python">
+<h2>API Example (Python)<a class="headerlink" href="#api-example-python" title="Link to this heading"></a></h2>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">helix</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">hx</span>
+
+<span class="n">ctx</span> <span class="o">=</span> <span class="n">hx</span><span class="o">.</span><span class="n">Context</span><span class="p">(</span><span class="n">produce_interpolants</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+<span class="n">a</span><span class="p">,</span> <span class="n">b</span> <span class="o">=</span> <span class="n">hx</span><span class="o">.</span><span class="n">Ints</span><span class="p">(</span><span class="s2">"a b"</span><span class="p">,</span> <span class="n">ctx</span><span class="p">)</span>
+<span class="n">p1</span><span class="p">,</span> <span class="n">p2</span><span class="p">,</span> <span class="n">p3</span> <span class="o">=</span> <span class="n">hx</span><span class="o">.</span><span class="n">Bools</span><span class="p">(</span><span class="s2">"p1 p2 p3"</span><span class="p">,</span> <span class="n">ctx</span><span class="p">)</span>
+
+<span class="n">s</span> <span class="o">=</span> <span class="n">hx</span><span class="o">.</span><span class="n">Solver</span><span class="p">(</span><span class="n">ctx</span><span class="o">=</span><span class="n">ctx</span><span class="p">)</span>
+<span class="n">s</span><span class="o">.</span><span class="n">assert_and_track</span><span class="p">(</span><span class="n">hx</span><span class="o">.</span><span class="n">And</span><span class="p">(</span><span class="n">a</span> <span class="o">&gt;=</span> <span class="mi">10</span><span class="p">,</span> <span class="n">b</span> <span class="o">==</span> <span class="n">a</span> <span class="o">+</span> <span class="mi">1</span><span class="p">),</span> <span class="n">p1</span><span class="p">)</span>
+<span class="n">s</span><span class="o">.</span><span class="n">assert_and_track</span><span class="p">(</span><span class="n">b</span> <span class="o">&lt;=</span> <span class="mi">5</span><span class="p">,</span> <span class="n">p2</span><span class="p">)</span>
+<span class="k">assert</span> <span class="n">s</span><span class="o">.</span><span class="n">check</span><span class="p">()</span> <span class="o">==</span> <span class="n">hx</span><span class="o">.</span><span class="n">unsat</span>
+<span class="nb">print</span><span class="p">(</span><span class="n">s</span><span class="o">.</span><span class="n">interpolants</span><span class="p">([</span><span class="n">p1</span><span class="p">,</span> <span class="n">p2</span><span class="p">]))</span>
+
+<span class="c1"># Tree interpolation via start_of_subtree:</span>
+<span class="n">st</span> <span class="o">=</span> <span class="n">hx</span><span class="o">.</span><span class="n">Solver</span><span class="p">(</span><span class="n">ctx</span><span class="o">=</span><span class="n">ctx</span><span class="p">)</span>
+<span class="n">st</span><span class="o">.</span><span class="n">assert_and_track</span><span class="p">(</span><span class="n">a</span> <span class="o">&gt;=</span> <span class="mi">10</span><span class="p">,</span> <span class="n">p1</span><span class="p">)</span>
+<span class="n">st</span><span class="o">.</span><span class="n">assert_and_track</span><span class="p">(</span><span class="n">b</span> <span class="o">==</span> <span class="n">a</span> <span class="o">+</span> <span class="mi">1</span><span class="p">,</span> <span class="n">p2</span><span class="p">)</span>
+<span class="n">st</span><span class="o">.</span><span class="n">assert_and_track</span><span class="p">(</span><span class="n">b</span> <span class="o">&lt;=</span> <span class="mi">5</span><span class="p">,</span> <span class="n">p3</span><span class="p">)</span>
+<span class="k">assert</span> <span class="n">st</span><span class="o">.</span><span class="n">check</span><span class="p">()</span> <span class="o">==</span> <span class="n">hx</span><span class="o">.</span><span class="n">unsat</span>
+<span class="nb">print</span><span class="p">(</span><span class="n">st</span><span class="o">.</span><span class="n">interpolants</span><span class="p">([</span><span class="n">p1</span><span class="p">,</span> <span class="n">p2</span><span class="p">,</span> <span class="n">p3</span><span class="p">],</span> <span class="n">start_of_subtree</span><span class="o">=</span><span class="p">[</span><span class="mi">0</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="mi">0</span><span class="p">]))</span>
+</pre></div>
+</div>
+<p>In C++, use <code class="docutils literal notranslate"><span class="pre">solver::interpolants(partitions,</span> <span class="pre">start_of_subtree)</span></code> after configuring <code class="docutils literal notranslate"><span class="pre">cfg.set(&quot;produce_interpolants&quot;,</span> <span class="pre">&quot;true&quot;)</span></code>.</p>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="tptp.html" class="btn btn-neutral float-left" title="TPTP Frontend (CNF / FOF / TFF / TF1)" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="optimization.html" class="btn btn-neutral float-right" title="Optimization (MaxSMT &amp; OMT)" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2027, the authors of Helix.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

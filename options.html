@@ -1,0 +1,1067 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="./">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Options Reference &mdash; Helix 0.1.1 documentation</title>
+      <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="_static/jquery.js?v=5d32c60e"></script>
+      <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="_static/documentation_options.js?v=a58bc63e"></script>
+      <script src="_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="genindex.html" />
+    <link rel="search" title="Search" href="search.html" />
+    <link rel="next" title="Proof Production &amp; Verification" href="proofs/proofs.html" />
+    <link rel="prev" title="Python API" href="api/python.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="index.html" class="icon icon-home">
+            Helix
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="installation.html">Installation &amp; Building</a></li>
+<li class="toctree-l1"><a class="reference internal" href="binary/binary.html">Binary (CLI) Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="api/api.html">API Documentation</a></li>
+<li class="toctree-l1 current"><a class="current reference internal" href="#">Options Reference</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="#output-diagnostics-limits">Output, Diagnostics &amp; Limits</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#production-verification-interactive-modes">Production, Verification &amp; Interactive Modes</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#proofs">Proofs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#core-cdcl-t-preprocessing-logic">Core CDCL(T), Preprocessing &amp; Logic</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#sat-backends-bit-vector-stack">SAT Backends (Bit-Vector Stack)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#quantifiers-exists-forall-qsat">Quantifiers, Exists-Forall &amp; QSAT</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#mcsat-nonlinear-arithmetic">MCSAT (Nonlinear Arithmetic)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#strings-regular-languages">Strings &amp; Regular Languages</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#optimization-maxsmt-omt">Optimization (MaxSMT &amp; OMT)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#constrained-horn-clauses-chc-horn">Constrained Horn Clauses (CHC / Horn)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#sygus-abduction-sygus-inst">SyGuS, Abduction &amp; SyGuS-Inst</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#standalone-quantified-first-order-engines">Standalone Quantified &amp; First-Order Engines</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="proofs/proofs.html">Proof Production &amp; Verification</a></li>
+<li class="toctree-l1"><a class="reference internal" href="resource-limits.html">Resource Limits &amp; Interruption</a></li>
+<li class="toctree-l1"><a class="reference internal" href="statistics.html">Statistics &amp; Phase Timers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="examples/examples.html">Examples</a></li>
+<li class="toctree-l1"><a class="reference internal" href="theories/theories.html">Theories, Engines &amp; Frontends Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="architecture.html">Helix Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="proof_milestones.html">Proof Milestones</a></li>
+<li class="toctree-l1"><a class="reference internal" href="references.html">References &amp; Acknowledgements</a></li>
+<li class="toctree-l1"><a class="reference internal" href="genindex.html">Index</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="index.html">Helix</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="index.html" class="icon icon-home" aria-label="Home"></a></li>
+      <li class="breadcrumb-item active">Options Reference</li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="options-reference">
+<h1>Options Reference<a class="headerlink" href="#options-reference" title="Link to this heading"></a></h1>
+<p>Helix options are organized into global parameters and named modules (<code class="docutils literal notranslate"><span class="pre">core</span></code>, <code class="docutils literal notranslate"><span class="pre">arith</span></code>, <code class="docutils literal notranslate"><span class="pre">sat</span></code>, <code class="docutils literal notranslate"><span class="pre">proof</span></code>, <code class="docutils literal notranslate"><span class="pre">quant</span></code>, <code class="docutils literal notranslate"><span class="pre">ef</span></code>, <code class="docutils literal notranslate"><span class="pre">mcsat</span></code>, <code class="docutils literal notranslate"><span class="pre">strings</span></code>, <code class="docutils literal notranslate"><span class="pre">opt</span></code>, <code class="docutils literal notranslate"><span class="pre">chc</span></code>, <code class="docutils literal notranslate"><span class="pre">sygus</span></code>, <code class="docutils literal notranslate"><span class="pre">fo</span></code>). Parameter lookup is case-insensitive and treats <code class="docutils literal notranslate"><span class="pre">-</span></code> and <code class="docutils literal notranslate"><span class="pre">_</span></code> interchangeably. Options can be configured in three ways:</p>
+<ol class="arabic">
+<li><p><strong>CLI parameter assignment (in any argument order)</strong>:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>./build/release/src/helix<span class="w"> </span>input.smt2<span class="w"> </span>sat.solver<span class="o">=</span>cadical<span class="w"> </span>core.minimize<span class="o">=</span><span class="nb">true</span><span class="w"> </span>-st
+./build/release/src/helix<span class="w"> </span>input.smt2<span class="w"> </span>opt.priority<span class="o">=</span>box<span class="w"> </span>opt.bv_box_engine<span class="o">=</span>bit_level<span class="w"> </span>opt.bv_box_threads<span class="o">=</span><span class="m">4</span><span class="w"> </span>opt.bv_box_chunk_bits<span class="o">=</span><span class="m">2</span>
+./build/release/src/helix<span class="w"> </span>-o<span class="w"> </span>sat-solver<span class="o">=</span>cadical<span class="w"> </span>-o<span class="w"> </span>core.minimize<span class="o">=</span><span class="nb">true</span><span class="w"> </span>input.smt2
+</pre></div>
+</div>
+<p>Use <code class="docutils literal notranslate"><span class="pre">helix</span> <span class="pre">-p</span></code> / <code class="docutils literal notranslate"><span class="pre">helix</span> <span class="pre">-pd</span></code> to list all parameters, <code class="docutils literal notranslate"><span class="pre">helix</span> <span class="pre">-pm</span></code> to list modules, <code class="docutils literal notranslate"><span class="pre">helix</span> <span class="pre">-pm:&lt;module&gt;</span></code> to inspect a single module (e.g. <code class="docutils literal notranslate"><span class="pre">helix</span> <span class="pre">-pm:opt</span></code> or <code class="docutils literal notranslate"><span class="pre">helix</span> <span class="pre">-pm:chc</span></code>), and <code class="docutils literal notranslate"><span class="pre">helix</span> <span class="pre">-pp:&lt;name&gt;</span></code> for detailed parameter help.</p>
+<p>Shorthand flags also exist for common options (e.g. <code class="docutils literal notranslate"><span class="pre">-T:&lt;sec&gt;</span></code> / <code class="docutils literal notranslate"><span class="pre">-t:&lt;ms&gt;</span></code> / <code class="docutils literal notranslate"><span class="pre">-t</span> <span class="pre">&lt;ms&gt;</span></code> → <code class="docutils literal notranslate"><span class="pre">:timeout</span></code>, <code class="docutils literal notranslate"><span class="pre">-l</span></code> / <code class="docutils literal notranslate"><span class="pre">--rlimit</span></code> → <code class="docutils literal notranslate"><span class="pre">:reproducible-resource-limit</span></code>, <code class="docutils literal notranslate"><span class="pre">-r</span></code> / <code class="docutils literal notranslate"><span class="pre">--seed</span></code> → <code class="docutils literal notranslate"><span class="pre">:random-seed</span></code>, <code class="docutils literal notranslate"><span class="pre">-no-success</span></code> → <code class="docutils literal notranslate"><span class="pre">:print-success</span> <span class="pre">false</span></code>, <code class="docutils literal notranslate"><span class="pre">-model</span></code> / <code class="docutils literal notranslate"><span class="pre">--produce-models</span></code>, <code class="docutils literal notranslate"><span class="pre">--check-models</span></code>, <code class="docutils literal notranslate"><span class="pre">--model-cores</span></code>, <code class="docutils literal notranslate"><span class="pre">--strings-fmf</span></code>, <code class="docutils literal notranslate"><span class="pre">--strings-sat-bmc</span></code>, <code class="docutils literal notranslate"><span class="pre">--sygus-inst</span></code>, <code class="docutils literal notranslate"><span class="pre">--sygus-inference</span></code>, <code class="docutils literal notranslate"><span class="pre">--sygus-enum</span></code>, <code class="docutils literal notranslate"><span class="pre">--check-synth-sol</span></code>, <code class="docutils literal notranslate"><span class="pre">--produce-abducts</span></code>, <code class="docutils literal notranslate"><span class="pre">--check-abducts</span></code>, <code class="docutils literal notranslate"><span class="pre">--induct</span></code>, <code class="docutils literal notranslate"><span class="pre">--fmb</span></code>, <code class="docutils literal notranslate"><span class="pre">--fo-sup</span></code>, <code class="docutils literal notranslate"><span class="pre">--fo-sine</span></code>).</p>
+</li>
+<li><p><strong>SMT-LIB 2 command</strong>: <code class="docutils literal notranslate"><span class="pre">(set-option</span> <span class="pre">:&lt;name&gt;</span> <span class="pre">&lt;value&gt;)</span></code> and <code class="docutils literal notranslate"><span class="pre">(get-option</span> <span class="pre">:&lt;name&gt;)</span></code> (accepts both canonical SMT-LIB 2 keys such as <code class="docutils literal notranslate"><span class="pre">:sat-solver</span></code> and structured <code class="docutils literal notranslate"><span class="pre">:module.param</span></code> names such as <code class="docutils literal notranslate"><span class="pre">:sat.solver</span></code> or <code class="docutils literal notranslate"><span class="pre">:chc.max_iterations</span></code>).</p></li>
+<li><p><strong>C / C++ / Python APIs</strong>: via <code class="docutils literal notranslate"><span class="pre">Helix_set_param_value</span></code>, <code class="docutils literal notranslate"><span class="pre">context::set_param</span></code>, <code class="docutils literal notranslate"><span class="pre">solver::set_params</span></code>, <code class="docutils literal notranslate"><span class="pre">hx.set_param(...)</span></code>, or <code class="docutils literal notranslate"><span class="pre">hx.Context(...)</span></code>. Underscores are normalized to hyphens (e.g. <code class="docutils literal notranslate"><span class="pre">produce_interpolants</span></code> → <code class="docutils literal notranslate"><span class="pre">:produce-interpolants</span></code>), and Z3-style aliases are accepted:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">model</span></code> → <code class="docutils literal notranslate"><span class="pre">:produce-models</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">proof</span></code> → <code class="docutils literal notranslate"><span class="pre">:produce-proofs</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">unsat-core</span></code> → <code class="docutils literal notranslate"><span class="pre">:produce-unsat-cores</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">unsat-assumptions</span></code> → <code class="docutils literal notranslate"><span class="pre">:produce-unsat-assumptions</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">rlimit</span></code> → <code class="docutils literal notranslate"><span class="pre">:reproducible-resource-limit</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">interpolants</span></code> → <code class="docutils literal notranslate"><span class="pre">:produce-interpolants</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">model-validate</span></code> → <code class="docutils literal notranslate"><span class="pre">:model-check-mode</span></code></p></li>
+</ul>
+</li>
+</ol>
+<p>Boolean options accept <code class="docutils literal notranslate"><span class="pre">true</span></code>, <code class="docutils literal notranslate"><span class="pre">false</span></code>, <code class="docutils literal notranslate"><span class="pre">1</span></code>, or <code class="docutils literal notranslate"><span class="pre">0</span></code> (case-insensitive). Enum values are case-insensitive unless noted.</p>
+<p>Below is the exhaustive list of options registered in <code class="docutils literal notranslate"><span class="pre">src/option/option_map.cpp</span></code>.</p>
+<section id="output-diagnostics-limits">
+<h2>Output, Diagnostics &amp; Limits<a class="headerlink" href="#output-diagnostics-limits" title="Link to this heading"></a></h2>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Option</p></th>
+<th class="head"><p>Type</p></th>
+<th class="head"><p>Default</p></th>
+<th class="head"><p>Description</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:print-success</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Print <code class="docutils literal notranslate"><span class="pre">success</span></code> after SMT-LIB commands that succeed</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:print-terms-cse</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Share common subexpressions with <code class="docutils literal notranslate"><span class="pre">let</span></code> when printing terms</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:continue-on-error</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Continue executing script commands after an error</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:regular-output-channel</span></code></p></td>
+<td><p>string</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;stdout&quot;</span></code></p></td>
+<td><p>Output channel for normal responses</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:diagnostic-output-channel</span></code></p></td>
+<td><p>string</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;stderr&quot;</span></code></p></td>
+<td><p>Output channel for log and diagnostic messages</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:verbosity</span></code></p></td>
+<td><p>int</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">INFO</span></code></p></td>
+<td><p>Logger verbosity level (<code class="docutils literal notranslate"><span class="pre">-q</span></code> error, <code class="docutils literal notranslate"><span class="pre">-w</span></code> warn, <code class="docutils literal notranslate"><span class="pre">-v</span></code> debug, <code class="docutils literal notranslate"><span class="pre">-trace</span></code> trace)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:timeout</span></code></p></td>
+<td><p>int</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">0</span></code></p></td>
+<td><p>Per-<code class="docutils literal notranslate"><span class="pre">check-sat</span></code> wall-clock timeout in milliseconds (<code class="docutils literal notranslate"><span class="pre">0</span></code> = unlimited)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:reproducible-resource-limit</span></code></p></td>
+<td><p>int</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">0</span></code></p></td>
+<td><p>Per-<code class="docutils literal notranslate"><span class="pre">check-sat</span></code> deterministic resource limit (<code class="docutils literal notranslate"><span class="pre">0</span></code> = unlimited)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:random-seed</span></code></p></td>
+<td><p>int</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">11350294</span></code></p></td>
+<td><p>Random seed for search heuristics and SLS</p></td>
+</tr>
+</tbody>
+</table>
+</section>
+<section id="production-verification-interactive-modes">
+<h2>Production, Verification &amp; Interactive Modes<a class="headerlink" href="#production-verification-interactive-modes" title="Link to this heading"></a></h2>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Option</p></th>
+<th class="head"><p>Type</p></th>
+<th class="head"><p>Default</p></th>
+<th class="head"><p>Description</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:produce-assertions</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Track asserted formulas for <code class="docutils literal notranslate"><span class="pre">(get-assertions)</span></code> (alias: <code class="docutils literal notranslate"><span class="pre">:interactive-mode</span></code>)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:interactive-mode</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Alias for <code class="docutils literal notranslate"><span class="pre">:produce-assertions</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:global-declarations</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Keep declarations/definitions global across <code class="docutils literal notranslate"><span class="pre">(pop)</span></code> scopes</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:produce-models</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Enable <code class="docutils literal notranslate"><span class="pre">(get-model)</span></code> and <code class="docutils literal notranslate"><span class="pre">(get-value)</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:models-partial</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Allow partial models (omit unconstrained symbols)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:model-cores</span></code></p></td>
+<td><p>enum</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;none&quot;</span></code></p></td>
+<td><p>Restrict <code class="docutils literal notranslate"><span class="pre">(get-model)</span></code> output to a model core: <code class="docutils literal notranslate"><span class="pre">none</span></code>, <code class="docutils literal notranslate"><span class="pre">simple</span></code>, or <code class="docutils literal notranslate"><span class="pre">non-implied</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:timeout-core-timeout</span></code></p></td>
+<td><p>int</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">1000</span></code></p></td>
+<td><p>Per-subsolver timeout in ms for <code class="docutils literal notranslate"><span class="pre">(get-timeout-core)</span></code> (≥ 0)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:print-cores-full</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Print full assertion terms instead of <code class="docutils literal notranslate"><span class="pre">:named</span></code> labels in timeout cores</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:model-check-mode</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Internally evaluate and verify assertions against produced models on <code class="docutils literal notranslate"><span class="pre">sat</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:produce-assignments</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Enable <code class="docutils literal notranslate"><span class="pre">(get-assignment)</span></code> for <code class="docutils literal notranslate"><span class="pre">:named</span></code> Boolean assertions</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:produce-unsat-cores</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Enable <code class="docutils literal notranslate"><span class="pre">(get-unsat-core)</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:unsat-core-check-mode</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Internally re-check that returned unsat cores are indeed unsatisfiable</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:core.minimize</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Minimize returned unsat cores to subset-minimal cores (aliases: <code class="docutils literal notranslate"><span class="pre">core_minimize</span></code>, <code class="docutils literal notranslate"><span class="pre">core-minimize</span></code>, <code class="docutils literal notranslate"><span class="pre">opt.core_minimize</span></code>)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:produce-unsat-assumptions</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Enable <code class="docutils literal notranslate"><span class="pre">(get-unsat-assumptions)</span></code> after <code class="docutils literal notranslate"><span class="pre">(check-sat-assuming)</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:unsat-assumptions-check-mode</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Internally verify returned unsat assumptions</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:produce-interpolants</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Enable Craig interpolation (<code class="docutils literal notranslate"><span class="pre">(get-interpolants)</span></code> / <code class="docutils literal notranslate"><span class="pre">solver.interpolants()</span></code>)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:interpolant-check-mode</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Self-check symbol locality and semantic validity of interpolants</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:simplify-interpolants</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Apply simplification passes to produced interpolants</p></td>
+</tr>
+</tbody>
+</table>
+</section>
+<section id="proofs">
+<h2>Proofs<a class="headerlink" href="#proofs" title="Link to this heading"></a></h2>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Option</p></th>
+<th class="head"><p>Type</p></th>
+<th class="head"><p>Default</p></th>
+<th class="head"><p>Description</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:produce-proofs</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Enable proof production and <code class="docutils literal notranslate"><span class="pre">(get-proof)</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:proof-check-mode</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Internally check generated proofs</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:proof-format</span></code></p></td>
+<td><p>enum</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;resolute&quot;</span></code></p></td>
+<td><p>Proof output format: <code class="docutils literal notranslate"><span class="pre">resolute</span></code>, <code class="docutils literal notranslate"><span class="pre">alethe</span></code>, or <code class="docutils literal notranslate"><span class="pre">lrat</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:proof-level</span></code></p></td>
+<td><p>enum</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;NONE&quot;</span></code></p></td>
+<td><p>Override proof detail: <code class="docutils literal notranslate"><span class="pre">NONE</span></code>, <code class="docutils literal notranslate"><span class="pre">CLAUSES</span></code>, <code class="docutils literal notranslate"><span class="pre">FULL</span></code>, <code class="docutils literal notranslate"><span class="pre">LOWLEVEL</span></code> (auto-derived if <code class="docutils literal notranslate"><span class="pre">NONE</span></code>: <code class="docutils literal notranslate"><span class="pre">FULL</span></code> for <code class="docutils literal notranslate"><span class="pre">alethe</span></code>, <code class="docutils literal notranslate"><span class="pre">LOWLEVEL</span></code> for <code class="docutils literal notranslate"><span class="pre">resolute</span></code>/<code class="docutils literal notranslate"><span class="pre">lrat</span></code>, <code class="docutils literal notranslate"><span class="pre">CLAUSES</span></code> for interpolants)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:proof-transformation</span></code></p></td>
+<td><p>enum</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;NONE&quot;</span></code></p></td>
+<td><p>Proof simplification pipeline: <code class="docutils literal notranslate"><span class="pre">NONE</span></code>, <code class="docutils literal notranslate"><span class="pre">LU</span></code>, <code class="docutils literal notranslate"><span class="pre">RPI</span></code>, <code class="docutils literal notranslate"><span class="pre">RPI_LU</span></code> (<code class="docutils literal notranslate"><span class="pre">RPILU</span></code>), <code class="docutils literal notranslate"><span class="pre">LU_RPI</span></code> (<code class="docutils literal notranslate"><span class="pre">LURPI</span></code>)</p></td>
+</tr>
+</tbody>
+</table>
+</section>
+<section id="core-cdcl-t-preprocessing-logic">
+<h2>Core CDCL(T), Preprocessing &amp; Logic<a class="headerlink" href="#core-cdcl-t-preprocessing-logic" title="Link to this heading"></a></h2>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Option</p></th>
+<th class="head"><p>Type</p></th>
+<th class="head"><p>Default</p></th>
+<th class="head"><p>Description</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:check-type</span></code></p></td>
+<td><p>enum</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;FULL&quot;</span></code></p></td>
+<td><p>Theory check strength during solving: <code class="docutils literal notranslate"><span class="pre">FULL</span></code>, <code class="docutils literal notranslate"><span class="pre">PROPAGATION</span></code>, <code class="docutils literal notranslate"><span class="pre">QUICK</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:simplify-check-type</span></code></p></td>
+<td><p>enum</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;QUICK&quot;</span></code></p></td>
+<td><p>Theory check strength during <code class="docutils literal notranslate"><span class="pre">(simplify)</span></code>: <code class="docutils literal notranslate"><span class="pre">FULL</span></code>, <code class="docutils literal notranslate"><span class="pre">PROPAGATION</span></code>, <code class="docutils literal notranslate"><span class="pre">QUICK</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:simplify-repeatedly</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Iterate formula simplification until fixpoint</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:strict-logic-check</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Reject sorts/symbols outside the declared <code class="docutils literal notranslate"><span class="pre">(set-logic)</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:partial-restarts</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Enable partial trail restarts in CDCL(T)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:theory-aware-branching</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Bias branching decisions using theory hints</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:core-preproc</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Enable level-0 core preprocessing</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:ite-flattening</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Flatten nested <code class="docutils literal notranslate"><span class="pre">ite</span></code> terms during preprocessing</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:symmetry-breaking</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Emit symmetry-breaking clauses for uninterpreted sorts</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:offset-equalities</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Track affine offset equalities in congruence closure</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:la-transitive-prop</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Enable transitive bound propagation in linear arithmetic</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:la-diophantine</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Enable Diophantine / GCD reasoning in integer arithmetic</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:diff-logic-fast</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Use the dedicated difference-logic fast path (<code class="docutils literal notranslate"><span class="pre">QF_IDL</span></code>/<code class="docutils literal notranslate"><span class="pre">QF_RDL</span></code>)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:pp-elim-bvudiv</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Eliminate <code class="docutils literal notranslate"><span class="pre">bvudiv</span></code> during preprocessing</p></td>
+</tr>
+</tbody>
+</table>
+</section>
+<section id="sat-backends-bit-vector-stack">
+<h2>SAT Backends (Bit-Vector Stack)<a class="headerlink" href="#sat-backends-bit-vector-stack" title="Link to this heading"></a></h2>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Option</p></th>
+<th class="head"><p>Type</p></th>
+<th class="head"><p>Default</p></th>
+<th class="head"><p>Description</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:sat-solver</span></code></p></td>
+<td><p>enum</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;auto&quot;</span></code></p></td>
+<td><p>External SAT backend for BV: <code class="docutils literal notranslate"><span class="pre">auto</span></code>, <code class="docutils literal notranslate"><span class="pre">cadical</span></code>, <code class="docutils literal notranslate"><span class="pre">kissat</span></code>, <code class="docutils literal notranslate"><span class="pre">cms</span></code> (alias: <code class="docutils literal notranslate"><span class="pre">cryptominisat</span></code>)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:sat-profile</span></code></p></td>
+<td><p>enum</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;default&quot;</span></code></p></td>
+<td><p>Tuning profile for SAT backend: <code class="docutils literal notranslate"><span class="pre">default</span></code>, <code class="docutils literal notranslate"><span class="pre">sat</span></code>, <code class="docutils literal notranslate"><span class="pre">unsat</span></code></p></td>
+</tr>
+</tbody>
+</table>
+</section>
+<section id="quantifiers-exists-forall-qsat">
+<h2>Quantifiers, Exists-Forall &amp; QSAT<a class="headerlink" href="#quantifiers-exists-forall-qsat" title="Link to this heading"></a></h2>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Option</p></th>
+<th class="head"><p>Type</p></th>
+<th class="head"><p>Default</p></th>
+<th class="head"><p>Description</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:instantiation-method</span></code></p></td>
+<td><p>enum</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;E_MATCHING_CONFLICT&quot;</span></code></p></td>
+<td><p>Quantifier instantiation mode: <code class="docutils literal notranslate"><span class="pre">AUF_CONFLICT</span></code>, <code class="docutils literal notranslate"><span class="pre">E_MATCHING_CONFLICT</span></code>, <code class="docutils literal notranslate"><span class="pre">E_MATCHING_EAGER</span></code>, <code class="docutils literal notranslate"><span class="pre">E_MATCHING_LAZY</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:epr</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Enable Effectively Propositional (EPR) mode</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:unknown-term-dawgs</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Store unknown trigger matches in hash-consed DAWGs</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:propagate-unknown-terms</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Propagate unknown terms during E-matching</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:propagate-unknown-aux</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Propagate auxiliary unknown terms during E-matching</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:quant-rl-order</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Use RL-based quantifier ordering heuristic</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:quant-enum-inst</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Enable enumerative quantifier instantiation fallback</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:ef-solver</span></code></p></td>
+<td><p>enum</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;auto&quot;</span></code></p></td>
+<td><p>Exists-Forall CEGAR solver: <code class="docutils literal notranslate"><span class="pre">auto</span></code>, <code class="docutils literal notranslate"><span class="pre">on</span></code>, <code class="docutils literal notranslate"><span class="pre">off</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:ef-gen-mode</span></code></p></td>
+<td><p>enum</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;auto&quot;</span></code></p></td>
+<td><p>EF MBP generalization mode: <code class="docutils literal notranslate"><span class="pre">auto</span></code>, <code class="docutils literal notranslate"><span class="pre">subst</span></code>, <code class="docutils literal notranslate"><span class="pre">proj</span></code>, <code class="docutils literal notranslate"><span class="pre">proj-wide</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:qsat-solver</span></code></p></td>
+<td><p>enum</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;off&quot;</span></code></p></td>
+<td><p>Quantified linear arithmetic QSAT solver: <code class="docutils literal notranslate"><span class="pre">auto</span></code>, <code class="docutils literal notranslate"><span class="pre">on</span></code>, <code class="docutils literal notranslate"><span class="pre">off</span></code></p></td>
+</tr>
+</tbody>
+</table>
+</section>
+<section id="mcsat-nonlinear-arithmetic">
+<h2>MCSAT (Nonlinear Arithmetic)<a class="headerlink" href="#mcsat-nonlinear-arithmetic" title="Link to this heading"></a></h2>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Option</p></th>
+<th class="head"><p>Type</p></th>
+<th class="head"><p>Default</p></th>
+<th class="head"><p>Description</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:mcsat</span></code></p></td>
+<td><p>enum</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;auto&quot;</span></code></p></td>
+<td><p>Enable LibPoly-backed MCSAT engine: <code class="docutils literal notranslate"><span class="pre">auto</span></code>, <code class="docutils literal notranslate"><span class="pre">on</span></code>, <code class="docutils literal notranslate"><span class="pre">off</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:mcsat-na-mgcd</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Use multivariate GCD projection in CAD</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:mcsat-na-nlsat</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Enable NLSAT-style conflict learning heuristics</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:mcsat-na-bound</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Enable value bound search in nonlinear arithmetic</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:mcsat-na-bound-min</span></code></p></td>
+<td><p>int</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">-1</span></code></p></td>
+<td><p>Minimum bound parameter (<code class="docutils literal notranslate"><span class="pre">-1</span></code> to <code class="docutils literal notranslate"><span class="pre">INT32_MAX</span></code>)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:mcsat-na-bound-max</span></code></p></td>
+<td><p>int</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">-1</span></code></p></td>
+<td><p>Maximum bound parameter (<code class="docutils literal notranslate"><span class="pre">-1</span></code> to <code class="docutils literal notranslate"><span class="pre">INT32_MAX</span></code>)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:mcsat-l2o</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Enable learning-to-order variable ordering in MCSAT</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:mcsat-partial-restart</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Enable partial trail restarts in MCSAT</p></td>
+</tr>
+</tbody>
+</table>
+</section>
+<section id="strings-regular-languages">
+<h2>Strings &amp; Regular Languages<a class="headerlink" href="#strings-regular-languages" title="Link to this heading"></a></h2>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Option</p></th>
+<th class="head"><p>Type</p></th>
+<th class="head"><p>Default</p></th>
+<th class="head"><p>Description</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:strings-exp</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Enable extended string operator reductions (<code class="docutils literal notranslate"><span class="pre">str.replace_all</span></code>, <code class="docutils literal notranslate"><span class="pre">str.to_int</span></code>, etc.)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:strings-parikh</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Enable Parikh-image length/count refutation</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:strings-periodic</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Enable periodic word-equation rewriting</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:strings-len-abs</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Enable regular-expression length abstraction</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:strings-split-limit</span></code></p></td>
+<td><p>int</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">5000</span></code></p></td>
+<td><p>Maximum branching split budget for string solver (≥ 0)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:strings-fmf</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Enable length-bounded finite model finding (<code class="docutils literal notranslate"><span class="pre">--strings-fmf</span></code>)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:strings-sat-bmc</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Enable CaDiCaL bounded SAT solver for word equations (<code class="docutils literal notranslate"><span class="pre">--strings-sat-bmc</span></code>)</p></td>
+</tr>
+</tbody>
+</table>
+</section>
+<section id="optimization-maxsmt-omt">
+<h2>Optimization (MaxSMT &amp; OMT)<a class="headerlink" href="#optimization-maxsmt-omt" title="Link to this heading"></a></h2>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Option</p></th>
+<th class="head"><p>Type</p></th>
+<th class="head"><p>Default</p></th>
+<th class="head"><p>Description</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:opt.priority</span></code></p></td>
+<td><p>enum</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;lex&quot;</span></code></p></td>
+<td><p>Multi-objective priority: <code class="docutils literal notranslate"><span class="pre">lex</span></code>, <code class="docutils literal notranslate"><span class="pre">box</span></code>, <code class="docutils literal notranslate"><span class="pre">pareto</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:opt.maxsat_engine</span></code></p></td>
+<td><p>enum</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;maxres&quot;</span></code></p></td>
+<td><p>MaxSAT/MaxSMT engine: <code class="docutils literal notranslate"><span class="pre">maxres</span></code>, <code class="docutils literal notranslate"><span class="pre">rc2</span></code>, <code class="docutils literal notranslate"><span class="pre">linear</span></code>, <code class="docutils literal notranslate"><span class="pre">maxresw</span></code>, <code class="docutils literal notranslate"><span class="pre">pd-maxres</span></code>, <code class="docutils literal notranslate"><span class="pre">maxres-bin</span></code>, <code class="docutils literal notranslate"><span class="pre">rc2bin</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:opt.optsmt_engine</span></code></p></td>
+<td><p>enum</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;basic&quot;</span></code></p></td>
+<td><p>Arithmetic OMT engine: <code class="docutils literal notranslate"><span class="pre">basic</span></code>, <code class="docutils literal notranslate"><span class="pre">symba</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:opt.optsmt_bisect_rounds</span></code></p></td>
+<td><p>int</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">64</span></code></p></td>
+<td><p>Binary-search bisection rounds for OMT</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:opt.bv_box_engine</span></code></p></td>
+<td><p>enum</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;basic&quot;</span></code></p></td>
+<td><p>Pure <code class="docutils literal notranslate"><span class="pre">QF_BV</span></code> boxed optimization engine: <code class="docutils literal notranslate"><span class="pre">basic</span></code> (sequential <code class="docutils literal notranslate"><span class="pre">HelixSolver</span></code>) or <code class="docutils literal notranslate"><span class="pre">bit_level</span></code> (one-shot CNF bit-level divide-and-conquer)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:opt.bv_box_threads</span></code></p></td>
+<td><p>int</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">1</span></code></p></td>
+<td><p>Worker threads for <code class="docutils literal notranslate"><span class="pre">:opt.bv_box_engine</span> <span class="pre">bit_level</span></code> (<code class="docutils literal notranslate"><span class="pre">1</span></code> = single-threaded, <code class="docutils literal notranslate"><span class="pre">0</span></code> = auto, <code class="docutils literal notranslate"><span class="pre">&gt;=</span> <span class="pre">2</span></code> = parallel)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:opt.bv_box_chunk_bits</span></code></p></td>
+<td><p>int</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">1</span></code></p></td>
+<td><p>SAT bit-decision steps per objective checkout for <code class="docutils literal notranslate"><span class="pre">:opt.bv_box_engine</span> <span class="pre">bit_level</span></code> (<code class="docutils literal notranslate"><span class="pre">1</span></code> = bit-level, <code class="docutils literal notranslate"><span class="pre">&gt;=</span> <span class="pre">width</span></code> = objective-level)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:opt.elim_quantifiers</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Eliminate quantifiers before optimization</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:opt.maxlex_enable</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Enable MaxLex optimization for lexicographic soft weights</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:opt.enable_core_rotate</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Enable core rotation in MaxSAT</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:opt.maxres_lp_relaxation</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Enable LP relaxation bounds in MaxRes</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:opt.maxres_lp_relaxation_rlimit</span></code></p></td>
+<td><p>int</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">1000000</span></code></p></td>
+<td><p>Resource limit for LP relaxation (≥ 0)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:opt.elim_01</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Eliminate 0-1 integer variables where beneficial</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:opt.pareto_cone_step</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Use cone stepping during Pareto enumeration</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:opt.enable_sat</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Use fast SAT backend for pure propositional MaxSAT</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:opt.enable_lns</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Enable Large Neighborhood Search (LNS)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:opt.lns_conflicts</span></code></p></td>
+<td><p>int</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">1000</span></code></p></td>
+<td><p>Conflict budget per LNS round (≥ 0)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:opt.enable_sls</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Enable stochastic local search for MaxSAT</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:opt.optsmt_lex_after_unbounded</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Continue lexicographic objectives after an unbounded objective</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:opt.dump_models</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Dump improving models during optimization</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:opt.dump_benchmarks</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Dump intermediate optimization sub-problems</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:opt.solution_prefix</span></code></p></td>
+<td><p>string</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;&quot;</span></code></p></td>
+<td><p>Filename prefix for dumped models/benchmarks</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:opt.incremental</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Disable destructive preprocessing/hardening for incremental callbacks (<code class="docutils literal notranslate"><span class="pre">push</span></code>/<code class="docutils literal notranslate"><span class="pre">pop</span></code> worker reuse is always active)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:opt.validate</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Validate models, objective bounds, box witnesses, and Pareto non-domination after <code class="docutils literal notranslate"><span class="pre">optimize()</span></code></p></td>
+</tr>
+</tbody>
+</table>
+</section>
+<section id="constrained-horn-clauses-chc-horn">
+<h2>Constrained Horn Clauses (CHC / Horn)<a class="headerlink" href="#constrained-horn-clauses-chc-horn" title="Link to this heading"></a></h2>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Option</p></th>
+<th class="head"><p>Type</p></th>
+<th class="head"><p>Default</p></th>
+<th class="head"><p>Description</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:chc.engine</span></code></p></td>
+<td><p>enum</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;auto&quot;</span></code></p></td>
+<td><p>CHC engine: <code class="docutils literal notranslate"><span class="pre">auto</span></code>, <code class="docutils literal notranslate"><span class="pre">portfolio</span></code>, <code class="docutils literal notranslate"><span class="pre">cegar</span></code>, <code class="docutils literal notranslate"><span class="pre">spacer</span></code>, <code class="docutils literal notranslate"><span class="pre">symex</span></code>, <code class="docutils literal notranslate"><span class="pre">kind</span></code>, <code class="docutils literal notranslate"><span class="pre">tpa</span></code>, <code class="docutils literal notranslate"><span class="pre">bit-ic3</span></code> (alias: <code class="docutils literal notranslate"><span class="pre">bit_ic3</span></code>), <code class="docutils literal notranslate"><span class="pre">quic3</span></code>, <code class="docutils literal notranslate"><span class="pre">ice</span></code>, <code class="docutils literal notranslate"><span class="pre">symabs</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:chc.preprocess</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Enable CHC rule preprocessing (inlining, slicing, etc.)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:chc.template-interp</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Enable template-based interpolation inside CEGAR</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:chc.accel</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Enable loop acceleration for linear CHCs</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:chc.bv-encoding</span></code></p></td>
+<td><p>enum</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;auto&quot;</span></code></p></td>
+<td><p>Bit-vector CHC encoding: <code class="docutils literal notranslate"><span class="pre">auto</span></code>, <code class="docutils literal notranslate"><span class="pre">int</span></code>, <code class="docutils literal notranslate"><span class="pre">native</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:chc.verify-solution</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Independently verify candidate inductive invariants before returning <code class="docutils literal notranslate"><span class="pre">sat</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:chc.max-iterations</span></code></p></td>
+<td><p>int</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">0</span></code></p></td>
+<td><p>Maximum refinement / level / depth bound (<code class="docutils literal notranslate"><span class="pre">0</span></code> = unlimited)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:chc.symex-max-depth</span></code></p></td>
+<td><p>int</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">0</span></code></p></td>
+<td><p>Maximum symbolic execution depth (<code class="docutils literal notranslate"><span class="pre">0</span></code> = unlimited in single-engine <code class="docutils literal notranslate"><span class="pre">symex</span></code>; portfolio fast-probe defaults to <code class="docutils literal notranslate"><span class="pre">16</span></code>)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:chc.symex-timeout-ms</span></code></p></td>
+<td><p>int</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">500</span></code></p></td>
+<td><p>Timeout budget in ms for forward SymEx stage (≥ 0)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:chc.array-split</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Split quantified array invariants in CHC</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:chc.adt-expand</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Expand algebraic datatype selectors in CHC</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:chc.global-guidance</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Enable Global Guidance (GSpacer-style) inside Spacer</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:chc.bit-ic3</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Enable Bit-IC3 engine in portfolio</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:chc.quic3</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Enable QuIC3 (quantified array IC3) in portfolio</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:chc.tpa</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Enable Transition Power Abstraction (TPA) in portfolio</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:chc.kind</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Enable k-Induction engine in portfolio</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:chc.ice</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Enable ICE-DT learning engine in portfolio</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:chc.symabs</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Enable symbolic abstraction (<code class="docutils literal notranslate"><span class="pre">symabs</span></code>) engine in CHC portfolio</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:chc.symabs-domain</span></code></p></td>
+<td><p>enum</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;auto&quot;</span></code></p></td>
+<td><p>Symbolic abstraction domain: <code class="docutils literal notranslate"><span class="pre">auto</span></code>, <code class="docutils literal notranslate"><span class="pre">interval</span></code>, <code class="docutils literal notranslate"><span class="pre">zone</span></code>, <code class="docutils literal notranslate"><span class="pre">octagon</span></code>, or <code class="docutils literal notranslate"><span class="pre">poly</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:chc.symabs-lbe</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Enable cutpoint large-block encoding in <code class="docutils literal notranslate"><span class="pre">symabs</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:chc.symabs-widening-delay</span></code></p></td>
+<td><p>int</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">2</span></code></p></td>
+<td><p>Join iterations before widening in <code class="docutils literal notranslate"><span class="pre">symabs</span></code> (≥ 0)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:chc.symabs-narrowing-iters</span></code></p></td>
+<td><p>int</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">4</span></code></p></td>
+<td><p>Descending narrowing passes in <code class="docutils literal notranslate"><span class="pre">symabs</span></code> (≥ 0)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:chc.symabs-max-oct-cluster</span></code></p></td>
+<td><p>int</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">8</span></code></p></td>
+<td><p>Maximum numeric variables per Zone/Octagon cluster in <code class="docutils literal notranslate"><span class="pre">symabs</span></code> (≥ 1)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:chc.symabs-partition-bits</span></code></p></td>
+<td><p>int</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">3</span></code></p></td>
+<td><p>Maximum state-partitioning bits (Bool params + demand-driven guards) in <code class="docutils literal notranslate"><span class="pre">symabs</span></code> (<code class="docutils literal notranslate"><span class="pre">0</span></code>..``6``, <code class="docutils literal notranslate"><span class="pre">0</span></code> = off)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:chc.share-hints</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Enable conservative cross-engine hint sharing in CHC portfolio (globally 1-inductive hints into live Spacer sessions, compact predicates into CEGAR/ICE)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:chc.portfolio-max-rounds</span></code></p></td>
+<td><p>int</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">6</span></code></p></td>
+<td><p>Maximum escalation rounds for CHC portfolio (<code class="docutils literal notranslate"><span class="pre">0</span></code> = single round only)</p></td>
+</tr>
+</tbody>
+</table>
+</section>
+<section id="sygus-abduction-sygus-inst">
+<h2>SyGuS, Abduction &amp; SyGuS-Inst<a class="headerlink" href="#sygus-abduction-sygus-inst" title="Link to this heading"></a></h2>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Option</p></th>
+<th class="head"><p>Type</p></th>
+<th class="head"><p>Default</p></th>
+<th class="head"><p>Description</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:sygus-add-const-grammar</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Allow constants in synthesized grammars</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:sygus-min-grammar</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Minimize default grammars before synthesis</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:sygus-rewriter</span></code></p></td>
+<td><p>enum</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;extended&quot;</span></code></p></td>
+<td><p>Rewriter level used in SyGuS/abduction/<code class="docutils literal notranslate"><span class="pre">find-synth</span></code>: <code class="docutils literal notranslate"><span class="pre">extended</span></code>, <code class="docutils literal notranslate"><span class="pre">basic</span></code>, or <code class="docutils literal notranslate"><span class="pre">none</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:sygus-repair-const</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Repair integer/real/BV constants during CEGIS</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:sygus-stream</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Stream multiple solutions during synthesis</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:sygus-max-size</span></code></p></td>
+<td><p>int</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">0</span></code></p></td>
+<td><p>Maximum AST size for enumerative synthesis (<code class="docutils literal notranslate"><span class="pre">0</span></code> = unlimited, ≥ 0)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:sygus-pbe</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Enable Programming-by-Examples (PBE) unification solver</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:sygus-unif</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Enable divide-and-conquer unification (<code class="docutils literal notranslate"><span class="pre">CegisUnif</span></code>)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:sygus-si</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Enable single-invocation (<code class="docutils literal notranslate"><span class="pre">SingleInvSolver</span></code>) fast path</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:sygus-inv-chc</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Try the CHC invariant bridge for <code class="docutils literal notranslate"><span class="pre">inv-constraint</span></code> problems</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:sygus-grammar-use-disj</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">true</span></code></p></td>
+<td><p>Include disjunctions in generated abduction grammars</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:sygus-filter-sol</span></code></p></td>
+<td><p>enum</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;none&quot;</span></code></p></td>
+<td><p>Filter redundant solutions: <code class="docutils literal notranslate"><span class="pre">none</span></code>, <code class="docutils literal notranslate"><span class="pre">strong</span></code>, or <code class="docutils literal notranslate"><span class="pre">weak</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:sygus-enum</span></code></p></td>
+<td><p>enum</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;auto&quot;</span></code></p></td>
+<td><p>AST enumerator backend: <code class="docutils literal notranslate"><span class="pre">auto</span></code>, <code class="docutils literal notranslate"><span class="pre">fast</span></code>, or <code class="docutils literal notranslate"><span class="pre">smart</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:check-synth-sol</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Independently verify every synthesized SyGuS solution</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:produce-abducts</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Enable <code class="docutils literal notranslate"><span class="pre">(get-abduct)</span></code> / <code class="docutils literal notranslate"><span class="pre">(get-abduct-next)</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:check-abducts</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Independently verify every produced abduct</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:sygus-inst</span></code></p></td>
+<td><p>enum</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;auto&quot;</span></code></p></td>
+<td><p>SyGuS-driven quantifier instantiation: <code class="docutils literal notranslate"><span class="pre">off</span></code>, <code class="docutils literal notranslate"><span class="pre">auto</span></code>, <code class="docutils literal notranslate"><span class="pre">on</span></code>, or <code class="docutils literal notranslate"><span class="pre">only</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:sygus-inst-mode</span></code></p></td>
+<td><p>enum</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;priority-inst&quot;</span></code></p></td>
+<td><p>Scheduling mode for <code class="docutils literal notranslate"><span class="pre">sygus-inst</span></code>: <code class="docutils literal notranslate"><span class="pre">priority-inst</span></code>, <code class="docutils literal notranslate"><span class="pre">priority-eval</span></code>, or <code class="docutils literal notranslate"><span class="pre">interleave</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:sygus-inst-scope</span></code></p></td>
+<td><p>enum</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;in&quot;</span></code></p></td>
+<td><p>Active quantifier scope: <code class="docutils literal notranslate"><span class="pre">in</span></code>, <code class="docutils literal notranslate"><span class="pre">out</span></code>, or <code class="docutils literal notranslate"><span class="pre">both</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:sygus-inst-term-sel</span></code></p></td>
+<td><p>enum</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;min&quot;</span></code></p></td>
+<td><p>Candidate term selection policy: <code class="docutils literal notranslate"><span class="pre">min</span></code>, <code class="docutils literal notranslate"><span class="pre">max</span></code>, or <code class="docutils literal notranslate"><span class="pre">both</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:sygus-inference</span></code></p></td>
+<td><p>enum</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;off&quot;</span></code></p></td>
+<td><p>Function inference mode for quantified/UF problems: <code class="docutils literal notranslate"><span class="pre">off</span></code>, <code class="docutils literal notranslate"><span class="pre">try</span></code>, or <code class="docutils literal notranslate"><span class="pre">on</span></code></p></td>
+</tr>
+</tbody>
+</table>
+</section>
+<section id="standalone-quantified-first-order-engines">
+<h2>Standalone Quantified &amp; First-Order Engines<a class="headerlink" href="#standalone-quantified-first-order-engines" title="Link to this heading"></a></h2>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Option</p></th>
+<th class="head"><p>Type</p></th>
+<th class="head"><p>Default</p></th>
+<th class="head"><p>Description</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:induct-mode</span></code></p></td>
+<td><p>enum</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;off&quot;</span></code></p></td>
+<td><p>Black-box structural/functional/integer induction engine: <code class="docutils literal notranslate"><span class="pre">off</span></code>, <code class="docutils literal notranslate"><span class="pre">try</span></code>, or <code class="docutils literal notranslate"><span class="pre">only</span></code> (aliases: <code class="docutils literal notranslate"><span class="pre">false</span></code>, <code class="docutils literal notranslate"><span class="pre">true</span></code>, <code class="docutils literal notranslate"><span class="pre">on</span></code>)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:fmb-mode</span></code></p></td>
+<td><p>enum</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;off&quot;</span></code></p></td>
+<td><p>Standalone Finite Model Builder: <code class="docutils literal notranslate"><span class="pre">off</span></code>, <code class="docutils literal notranslate"><span class="pre">try</span></code>, or <code class="docutils literal notranslate"><span class="pre">only</span></code> (aliases: <code class="docutils literal notranslate"><span class="pre">false</span></code>, <code class="docutils literal notranslate"><span class="pre">true</span></code>, <code class="docutils literal notranslate"><span class="pre">on</span></code>)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:fo-sup-mode</span></code></p></td>
+<td><p>enum</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">&quot;off&quot;</span></code></p></td>
+<td><p>Standalone First-Order Superposition + AVATAR engine: <code class="docutils literal notranslate"><span class="pre">off</span></code>, <code class="docutils literal notranslate"><span class="pre">try</span></code>, or <code class="docutils literal notranslate"><span class="pre">only</span></code> (aliases: <code class="docutils literal notranslate"><span class="pre">false</span></code>, <code class="docutils literal notranslate"><span class="pre">true</span></code>, <code class="docutils literal notranslate"><span class="pre">on</span></code>)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:fo-sine</span></code></p></td>
+<td><p>bool</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">false</span></code></p></td>
+<td><p>Enable SInE premise filtering inside <code class="docutils literal notranslate"><span class="pre">:fo-sup-mode</span></code></p></td>
+</tr>
+</tbody>
+</table>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="api/python.html" class="btn btn-neutral float-left" title="Python API" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="proofs/proofs.html" class="btn btn-neutral float-right" title="Proof Production &amp; Verification" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2027, the authors of Helix.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

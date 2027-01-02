@@ -1,0 +1,348 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="./">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Installation &amp; Building &mdash; Helix 0.1.1 documentation</title>
+      <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="_static/jquery.js?v=5d32c60e"></script>
+      <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="_static/documentation_options.js?v=a58bc63e"></script>
+      <script src="_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="genindex.html" />
+    <link rel="search" title="Search" href="search.html" />
+    <link rel="next" title="Binary (CLI) Documentation" href="binary/binary.html" />
+    <link rel="prev" title="Helix Documentation" href="index.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="index.html" class="icon icon-home">
+            Helix
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul class="current">
+<li class="toctree-l1 current"><a class="current reference internal" href="#">Installation &amp; Building</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="#requirements">Requirements</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#quick-build-cmake-presets">Quick Build (CMake Presets)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#custom-dependency-prefixes-offline-builds">Custom Dependency Prefixes &amp; Offline Builds</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#cmake-build-options">CMake Build Options</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#installing-consuming-via-cmake">Installing &amp; Consuming via CMake</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#installing-the-python-package">Installing the Python Package</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="binary/binary.html">Binary (CLI) Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="api/api.html">API Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="options.html">Options Reference</a></li>
+<li class="toctree-l1"><a class="reference internal" href="proofs/proofs.html">Proof Production &amp; Verification</a></li>
+<li class="toctree-l1"><a class="reference internal" href="resource-limits.html">Resource Limits &amp; Interruption</a></li>
+<li class="toctree-l1"><a class="reference internal" href="statistics.html">Statistics &amp; Phase Timers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="examples/examples.html">Examples</a></li>
+<li class="toctree-l1"><a class="reference internal" href="theories/theories.html">Theories, Engines &amp; Frontends Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="architecture.html">Helix Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="proof_milestones.html">Proof Milestones</a></li>
+<li class="toctree-l1"><a class="reference internal" href="references.html">References &amp; Acknowledgements</a></li>
+<li class="toctree-l1"><a class="reference internal" href="genindex.html">Index</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="index.html">Helix</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="index.html" class="icon icon-home" aria-label="Home"></a></li>
+      <li class="breadcrumb-item active">Installation &amp; Building</li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="installation-building">
+<h1>Installation &amp; Building<a class="headerlink" href="#installation-building" title="Link to this heading"></a></h1>
+<p>Helix uses modern CMake (≥ 3.21) and C++20. It provides ready-to-use CMake presets in <code class="docutils literal notranslate"><span class="pre">CMakePresets.json</span></code> for Release, Debug, and ASan/UBSan builds.</p>
+<section id="requirements">
+<h2>Requirements<a class="headerlink" href="#requirements" title="Link to this heading"></a></h2>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Component</p></th>
+<th class="head"><p>Requirement</p></th>
+<th class="head"><p>Notes</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>CMake</p></td>
+<td><p>≥ 3.21</p></td>
+<td><p>Ninja generator is recommended and used by default presets</p></td>
+</tr>
+<tr class="row-odd"><td><p>C++ Compiler</p></td>
+<td><p>C++20 capable</p></td>
+<td><p>Clang or GCC (<code class="docutils literal notranslate"><span class="pre">CMAKE_CXX_EXTENSIONS=OFF</span></code>)</p></td>
+</tr>
+<tr class="row-even"><td><p><a class="reference external" href="https://gmplib.org/">GMP</a></p></td>
+<td><p><strong>Required</strong></p></td>
+<td><p>Arbitrary-precision integer and rational arithmetic</p></td>
+</tr>
+<tr class="row-odd"><td><p><a class="reference external" href="https://github.com/arminbiere/cadical">CaDiCaL</a></p></td>
+<td><p><strong>Required</strong> (≥ 3.0)</p></td>
+<td><p>Auto-downloads bundled <code class="docutils literal notranslate"><span class="pre">3.1.1</span></code> if unavailable when <code class="docutils literal notranslate"><span class="pre">HELIX_CADICAL_FALLBACK_DOWNLOAD=ON</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><a class="reference external" href="https://github.com/SRI-CSL/libpoly">LibPoly</a></p></td>
+<td><p>Optional</p></td>
+<td><p>Powers the MCSAT nonlinear arithmetic engine; auto-downloads bundled <code class="docutils literal notranslate"><span class="pre">0.2.1</span></code> if unavailable</p></td>
+</tr>
+<tr class="row-odd"><td><p><a class="reference external" href="https://www.mpfr.org/">MPFR</a></p></td>
+<td><p>Optional</p></td>
+<td><p>Fast concrete floating-point arithmetic; falls back to SymFPU+GMP when absent</p></td>
+</tr>
+<tr class="row-even"><td><p><a class="reference external" href="https://github.com/arminbiere/kissat">Kissat</a></p></td>
+<td><p>Optional</p></td>
+<td><p>Extra SAT backend (auto-detected if installed; bundled <code class="docutils literal notranslate"><span class="pre">4.0.4</span></code> if fallback download enabled)</p></td>
+</tr>
+<tr class="row-odd"><td><p><a class="reference external" href="https://github.com/msoos/cryptominisat">CryptoMiniSat</a></p></td>
+<td><p>Optional</p></td>
+<td><p>Extra SAT backend (auto-detected if installed; bundled <code class="docutils literal notranslate"><span class="pre">5.11.21</span></code> if fallback download enabled)</p></td>
+</tr>
+<tr class="row-even"><td><p>Python</p></td>
+<td><p>≥ 3.9</p></td>
+<td><p>Only required for the Python bindings (<code class="docutils literal notranslate"><span class="pre">src/api/python/helix</span></code>) and Python API tests</p></td>
+</tr>
+</tbody>
+</table>
+<p>CaDiCaL ≥ 3.0 is strictly required for the standalone bit-vector stack and bounded string SAT engine (with optional Kissat and CryptoMiniSat backends).</p>
+<p>SymFPU (used for IEEE-754 floating-point word-blasting) is vendored under <code class="docutils literal notranslate"><span class="pre">third_party/symfpu/</span></code>.</p>
+</section>
+<section id="quick-build-cmake-presets">
+<h2>Quick Build (CMake Presets)<a class="headerlink" href="#quick-build-cmake-presets" title="Link to this heading"></a></h2>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="c1"># Release build with LTO and CaDiCaL</span>
+cmake<span class="w"> </span>--preset<span class="w"> </span>release
+cmake<span class="w"> </span>--build<span class="w"> </span>--preset<span class="w"> </span>release
+ctest<span class="w"> </span>--preset<span class="w"> </span>release
+
+<span class="c1"># Debug build</span>
+cmake<span class="w"> </span>--preset<span class="w"> </span>debug
+cmake<span class="w"> </span>--build<span class="w"> </span>--preset<span class="w"> </span>debug
+
+<span class="c1"># Debug build with AddressSanitizer + UndefinedBehaviorSanitizer</span>
+cmake<span class="w"> </span>--preset<span class="w"> </span>asan
+cmake<span class="w"> </span>--build<span class="w"> </span>--preset<span class="w"> </span>asan
+ctest<span class="w"> </span>--preset<span class="w"> </span>asan
+</pre></div>
+</div>
+<p>Built executables in <code class="docutils literal notranslate"><span class="pre">build/&lt;preset&gt;/src/</span></code>:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">helix</span></code> — Main SMT solver CLI</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">helix_proofcheck</span></code> — Standalone proof checker (<code class="docutils literal notranslate"><span class="pre">--resolute</span></code>, <code class="docutils literal notranslate"><span class="pre">--alethe</span></code>, <code class="docutils literal notranslate"><span class="pre">--legacy</span></code>, <code class="docutils literal notranslate"><span class="pre">--lrat</span></code>)</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">libhelix.{dylib,so,dll}</span></code> — Shared library for C/Python FFI (when <code class="docutils literal notranslate"><span class="pre">HELIX_BUILD_SHARED=ON</span></code>)</p></li>
+</ul>
+<p>Note that <code class="docutils literal notranslate"><span class="pre">src/CMakeLists.txt</span></code> is modularized into per-directory <code class="docutils literal notranslate"><span class="pre">CMakeLists.txt</span></code> files and compiles <code class="docutils literal notranslate"><span class="pre">helix_core</span></code> as an umbrella over 10 strictly-acyclic static sub-libraries (<code class="docutils literal notranslate"><span class="pre">helix_cdcl</span></code>, <code class="docutils literal notranslate"><span class="pre">helix_fmb</span></code>, <code class="docutils literal notranslate"><span class="pre">helix_ef</span></code>, <code class="docutils literal notranslate"><span class="pre">helix_opt</span></code>, <code class="docutils literal notranslate"><span class="pre">helix_chc</span></code>, <code class="docutils literal notranslate"><span class="pre">helix_sygus</span></code>, <code class="docutils literal notranslate"><span class="pre">helix_induct</span></code>, <code class="docutils literal notranslate"><span class="pre">helix_fo</span></code>, <code class="docutils literal notranslate"><span class="pre">helix_tptp</span></code>, <code class="docutils literal notranslate"><span class="pre">helix_dimacs</span></code>).</p>
+</section>
+<section id="custom-dependency-prefixes-offline-builds">
+<h2>Custom Dependency Prefixes &amp; Offline Builds<a class="headerlink" href="#custom-dependency-prefixes-offline-builds" title="Link to this heading"></a></h2>
+<p>Pass custom installation paths via CMake or environment variables:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>cmake<span class="w"> </span>--preset<span class="w"> </span>release<span class="w"> </span>-DGMP_ROOT<span class="o">=</span>/opt/homebrew<span class="w"> </span>-DCADICAL_ROOT<span class="o">=</span>/path/to/cadical<span class="w"> </span>-DLIBPOLY_ROOT<span class="o">=</span>/path/to/libpoly
+</pre></div>
+</div>
+<p>Available fallback/offline controls in <code class="docutils literal notranslate"><span class="pre">CMakeLists.txt</span></code>:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">HELIX_&lt;DEP&gt;_FALLBACK_DOWNLOAD=OFF</span></code> to disable automatic downloads (e.g., for offline packaging).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">HELIX_FORCE_BUNDLED_&lt;DEP&gt;=ON</span></code> to always fetch and build the pinned version.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">HELIX_&lt;DEP&gt;_SOURCE_DIR=/path/to/src</span></code> to build the bundled dependency from a local source checkout.</p></li>
+</ul>
+<p>Where <code class="docutils literal notranslate"><span class="pre">&lt;DEP&gt;</span></code> is one of <code class="docutils literal notranslate"><span class="pre">CADICAL</span></code>, <code class="docutils literal notranslate"><span class="pre">LIBPOLY</span></code>, <code class="docutils literal notranslate"><span class="pre">KISSAT</span></code>, or <code class="docutils literal notranslate"><span class="pre">CMS</span></code>.</p>
+</section>
+<section id="cmake-build-options">
+<h2>CMake Build Options<a class="headerlink" href="#cmake-build-options" title="Link to this heading"></a></h2>
+<p>All options are declared in <code class="docutils literal notranslate"><span class="pre">CMakeLists.txt</span></code>:</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Option</p></th>
+<th class="head"><p>Default</p></th>
+<th class="head"><p>Description</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">HELIX_ENABLE_LTO</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ON</span></code></p></td>
+<td><p>Enable interprocedural optimization (IPO/LTO) in Release builds</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">HELIX_ENABLE_LTO_CACHE</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ON</span></code></p></td>
+<td><p>Enable ThinLTO linker cache for fast incremental Release links</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">HELIX_ENABLE_LTO_TESTS</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">OFF</span></code></p></td>
+<td><p>Enable LTO compilation on unit/API test sources when <code class="docutils literal notranslate"><span class="pre">HELIX_ENABLE_LTO=ON</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">HELIX_ENABLE_PCH</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ON</span></code></p></td>
+<td><p>Use precompiled C++20 STL headers to speed up builds</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">HELIX_ENABLE_ASAN</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">OFF</span></code></p></td>
+<td><p>Enable AddressSanitizer and UndefinedBehaviorSanitizer</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">HELIX_USE_MPFR</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ON</span></code></p></td>
+<td><p>Use MPFR for concrete FP evaluation (falls back to SymFPU+GMP)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">HELIX_USE_LIBPOLY</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ON</span></code></p></td>
+<td><p>Enable LibPoly-backed MCSAT nonlinear arithmetic solver</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">HELIX_LIBPOLY_FALLBACK_DOWNLOAD</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ON</span></code></p></td>
+<td><p>Auto-download bundled LibPoly <code class="docutils literal notranslate"><span class="pre">0.2.1</span></code> if system LibPoly is missing</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">HELIX_FORCE_BUNDLED_LIBPOLY</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">OFF</span></code></p></td>
+<td><p>Always use bundled LibPoly</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">HELIX_CADICAL_FALLBACK_DOWNLOAD</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ON</span></code></p></td>
+<td><p>Auto-download bundled CaDiCaL <code class="docutils literal notranslate"><span class="pre">3.1.1</span></code> if system CaDiCaL ≥ 3.0 is missing</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">HELIX_FORCE_BUNDLED_CADICAL</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">OFF</span></code></p></td>
+<td><p>Always use bundled CaDiCaL</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">HELIX_USE_KISSAT</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ON</span></code></p></td>
+<td><p>Enable optional Kissat SAT backend when found</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">HELIX_KISSAT_FALLBACK_DOWNLOAD</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">OFF</span></code></p></td>
+<td><p>Auto-download bundled Kissat <code class="docutils literal notranslate"><span class="pre">4.0.4</span></code> if missing</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">HELIX_FORCE_BUNDLED_KISSAT</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">OFF</span></code></p></td>
+<td><p>Always use bundled Kissat</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">HELIX_USE_CMS</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ON</span></code></p></td>
+<td><p>Enable optional CryptoMiniSat SAT backend when found</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">HELIX_CMS_FALLBACK_DOWNLOAD</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">OFF</span></code></p></td>
+<td><p>Auto-download bundled CryptoMiniSat <code class="docutils literal notranslate"><span class="pre">5.11.21</span></code> if missing</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">HELIX_FORCE_BUNDLED_CMS</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">OFF</span></code></p></td>
+<td><p>Always use bundled CryptoMiniSat</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">HELIX_BUILD_CLI</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ON</span></code></p></td>
+<td><p>Build the <code class="docutils literal notranslate"><span class="pre">helix</span></code> CLI executable</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">HELIX_BUILD_PROOFCHECK</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ON</span></code></p></td>
+<td><p>Build the <code class="docutils literal notranslate"><span class="pre">helix_proofcheck</span></code> standalone proof checker</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">HELIX_BUILD_C_API</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ON</span></code></p></td>
+<td><p>Build static C API library (<code class="docutils literal notranslate"><span class="pre">Helix::api</span></code>)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">HELIX_BUILD_SHARED</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ON</span></code></p></td>
+<td><p>Build shared library (<code class="docutils literal notranslate"><span class="pre">libhelix</span></code>) for C/Python FFI</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">HELIX_BUILD_PYTHON</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ON</span></code></p></td>
+<td><p>Enable Python bindings and Python API CTest (implies <code class="docutils literal notranslate"><span class="pre">HELIX_BUILD_SHARED=ON</span></code>)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">HELIX_BUILD_TESTS</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ON</span></code> (top-level)</p></td>
+<td><p>Build unit/API/regression tests and register CTest</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">HELIX_WARNINGS_AS_ERRORS</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">OFF</span></code></p></td>
+<td><p>Treat compiler warnings as errors</p></td>
+</tr>
+</tbody>
+</table>
+</section>
+<section id="installing-consuming-via-cmake">
+<h2>Installing &amp; Consuming via CMake<a class="headerlink" href="#installing-consuming-via-cmake" title="Link to this heading"></a></h2>
+<p>Install Helix into a prefix:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>cmake<span class="w"> </span>--install<span class="w"> </span>build/release<span class="w"> </span>--prefix<span class="w"> </span>/usr/local
+</pre></div>
+</div>
+<p>This exports CMake package config files (<code class="docutils literal notranslate"><span class="pre">HelixConfig.cmake</span></code>, <code class="docutils literal notranslate"><span class="pre">HelixConfigVersion.cmake</span></code>, <code class="docutils literal notranslate"><span class="pre">HelixTargets.cmake</span></code>) under <code class="docutils literal notranslate"><span class="pre">&lt;prefix&gt;/lib/cmake/Helix/</span></code> along with the <code class="docutils literal notranslate"><span class="pre">Find*.cmake</span></code> / <code class="docutils literal notranslate"><span class="pre">Fetch*.cmake</span></code> helper modules, so downstream projects can use:</p>
+<div class="highlight-cmake notranslate"><div class="highlight"><pre><span></span><span class="nb">find_package</span><span class="p">(</span><span class="s">Helix</span><span class="w"> </span><span class="s">REQUIRED</span><span class="p">)</span>
+<span class="nb">target_link_libraries</span><span class="p">(</span><span class="s">my_app</span><span class="w"> </span><span class="s">PRIVATE</span><span class="w"> </span><span class="s">Helix::api</span><span class="p">)</span>
+</pre></div>
+</div>
+</section>
+<section id="installing-the-python-package">
+<h2>Installing the Python Package<a class="headerlink" href="#installing-the-python-package" title="Link to this heading"></a></h2>
+<p>After building <code class="docutils literal notranslate"><span class="pre">libhelix</span></code> (default in Release):</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>pip<span class="w"> </span>install<span class="w"> </span>-e<span class="w"> </span>src/api/python
+</pre></div>
+</div>
+<p>If <code class="docutils literal notranslate"><span class="pre">libhelix.{dylib,so,dll}</span></code> is placed outside the default build directories, set the environment variable <code class="docutils literal notranslate"><span class="pre">HELIX_LIBRARY_PATH</span></code> to the library path or its containing directory. See <a class="reference internal" href="api/python.html"><span class="doc">Python API</span></a> for usage details.</p>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="index.html" class="btn btn-neutral float-left" title="Helix Documentation" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="binary/binary.html" class="btn btn-neutral float-right" title="Binary (CLI) Documentation" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2027, the authors of Helix.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

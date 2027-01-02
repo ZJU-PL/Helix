@@ -1,0 +1,195 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Arithmetic &amp; MCSAT &mdash; Helix 0.1.1 documentation</title>
+      <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../_static/documentation_options.js?v=a58bc63e"></script>
+      <script src="../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../genindex.html" />
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="Bit-Vectors" href="bitvectors.html" />
+    <link rel="prev" title="Theories, Engines &amp; Frontends Overview" href="theories.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../index.html" class="icon icon-home">
+            Helix
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../installation.html">Installation &amp; Building</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../binary/binary.html">Binary (CLI) Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../api/api.html">API Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../options.html">Options Reference</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proofs/proofs.html">Proof Production &amp; Verification</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../resource-limits.html">Resource Limits &amp; Interruption</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../statistics.html">Statistics &amp; Phase Timers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/examples.html">Examples</a></li>
+<li class="toctree-l1 current"><a class="reference internal" href="theories.html">Theories, Engines &amp; Frontends Overview</a><ul class="current">
+<li class="toctree-l2"><a class="reference internal" href="theories.html#logic-parsing-feature-flags">Logic Parsing &amp; Feature Flags</a></li>
+<li class="toctree-l2 current"><a class="reference internal" href="theories.html#engine-dispatch-overview">Engine Dispatch Overview</a><ul class="current">
+<li class="toctree-l3 current"><a class="current reference internal" href="#">Arithmetic &amp; MCSAT</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="#linear-arithmetic-lia-lra-lira">1. Linear Arithmetic (<code class="docutils literal notranslate"><span class="pre">LIA</span></code>, <code class="docutils literal notranslate"><span class="pre">LRA</span></code>, <code class="docutils literal notranslate"><span class="pre">LIRA</span></code>)</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#difference-logic-fast-path-idl-rdl">2. Difference Logic Fast Path (<code class="docutils literal notranslate"><span class="pre">IDL</span></code>, <code class="docutils literal notranslate"><span class="pre">RDL</span></code>)</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#nonlinear-arithmetic-nia-nra-nira">3. Nonlinear Arithmetic (<code class="docutils literal notranslate"><span class="pre">NIA</span></code>, <code class="docutils literal notranslate"><span class="pre">NRA</span></code>, <code class="docutils literal notranslate"><span class="pre">NIRA</span></code>)</a></li>
+</ul>
+</li>
+<li class="toctree-l3"><a class="reference internal" href="bitvectors.html">Bit-Vectors</a></li>
+<li class="toctree-l3"><a class="reference internal" href="floatingpoint.html">Floating-Point Arithmetic</a></li>
+<li class="toctree-l3"><a class="reference internal" href="strings.html">Strings &amp; Regular Languages</a></li>
+<li class="toctree-l3"><a class="reference internal" href="arrays-uf-datatypes.html">UF, Arrays, Datatypes &amp; Finite Fields</a></li>
+<li class="toctree-l3"><a class="reference internal" href="special-relations.html">Special Relations</a></li>
+<li class="toctree-l3"><a class="reference internal" href="quantifiers.html">Quantifiers, Exists-Forall, QSAT &amp; FO Engines</a></li>
+<li class="toctree-l3"><a class="reference internal" href="sygus.html">SyGuS, Abduction &amp; <code class="docutils literal notranslate"><span class="pre">find-synth</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="tptp.html">TPTP Frontend (CNF / FOF / TFF / TF1)</a></li>
+<li class="toctree-l3"><a class="reference internal" href="interpolation.html">Craig Interpolation</a></li>
+<li class="toctree-l3"><a class="reference internal" href="optimization.html">Optimization (MaxSMT &amp; OMT)</a></li>
+<li class="toctree-l3"><a class="reference internal" href="chc.html">Constrained Horn Clauses (CHC / Horn)</a></li>
+</ul>
+</li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Helix Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proof_milestones.html">Proof Milestones</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../references.html">References &amp; Acknowledgements</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../genindex.html">Index</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../index.html">Helix</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="theories.html">Theories, Engines &amp; Frontends Overview</a></li>
+      <li class="breadcrumb-item active">Arithmetic &amp; MCSAT</li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="arithmetic-mcsat">
+<h1>Arithmetic &amp; MCSAT<a class="headerlink" href="#arithmetic-mcsat" title="Link to this heading"></a></h1>
+<p>Helix provides three complementary arithmetic solvers covering linear, difference, and nonlinear real/integer arithmetic.</p>
+<section id="linear-arithmetic-lia-lra-lira">
+<h2>1. Linear Arithmetic (<code class="docutils literal notranslate"><span class="pre">LIA</span></code>, <code class="docutils literal notranslate"><span class="pre">LRA</span></code>, <code class="docutils literal notranslate"><span class="pre">LIRA</span></code>)<a class="headerlink" href="#linear-arithmetic-lia-lra-lira" title="Link to this heading"></a></h2>
+<p>Implemented in <code class="docutils literal notranslate"><span class="pre">src/theory/linar/</span></code> inside the core CDCL(T) engine:</p>
+<ul class="simple">
+<li><p>Dual simplex with <code class="docutils literal notranslate"><span class="pre">SOIPivoter</span></code> (Sum of Infeasibilities pivoting).</p></li>
+<li><p>Arbitrary-precision rational/integer arithmetic backed by <strong>GMP</strong>.</p></li>
+<li><p>Diophantine / GCD reasoning (controlled by <code class="docutils literal notranslate"><span class="pre">:la-diophantine</span></code>, default <code class="docutils literal notranslate"><span class="pre">true</span></code>).</p></li>
+<li><p>Optional transitive bound propagation (<code class="docutils literal notranslate"><span class="pre">:la-transitive-prop</span></code>, default <code class="docutils literal notranslate"><span class="pre">false</span></code>).</p></li>
+<li><p>Full support for <code class="docutils literal notranslate"><span class="pre">div</span></code>, <code class="docutils literal notranslate"><span class="pre">mod</span></code>, <code class="docutils literal notranslate"><span class="pre">abs</span></code>, <code class="docutils literal notranslate"><span class="pre">to_real</span></code>, <code class="docutils literal notranslate"><span class="pre">to_int</span></code>, <code class="docutils literal notranslate"><span class="pre">is_int</span></code>, and <code class="docutils literal notranslate"><span class="pre">divisible</span></code>.</p></li>
+<li><p>Supports proofs (Resolute/Alethe with exact <code class="docutils literal notranslate"><span class="pre">:farkas</span></code>, <code class="docutils literal notranslate"><span class="pre">:poly*</span></code>, <code class="docutils literal notranslate"><span class="pre">:divisible-lcm</span></code>, <code class="docutils literal notranslate"><span class="pre">:to_int-*</span></code>, <code class="docutils literal notranslate"><span class="pre">:div-*</span></code>, <code class="docutils literal notranslate"><span class="pre">:mod-def</span></code>) and Craig interpolation.</p></li>
+</ul>
+</section>
+<section id="difference-logic-fast-path-idl-rdl">
+<h2>2. Difference Logic Fast Path (<code class="docutils literal notranslate"><span class="pre">IDL</span></code>, <code class="docutils literal notranslate"><span class="pre">RDL</span></code>)<a class="headerlink" href="#difference-logic-fast-path-idl-rdl" title="Link to this heading"></a></h2>
+<p>Implemented in <code class="docutils literal notranslate"><span class="pre">src/theory/difflogic/diff_logic_theory.{hpp,cpp}</span></code>:</p>
+<ul class="simple">
+<li><p>Enabled automatically for difference-logic formulas when <code class="docutils literal notranslate"><span class="pre">:diff-logic-fast</span></code> is <code class="docutils literal notranslate"><span class="pre">true</span></code> (default).</p></li>
+<li><p>Uses an incremental Floyd-Warshall CDCL(T) difference-constraint engine with native white-box <code class="docutils literal notranslate"><span class="pre">get-consequences</span></code> backbone extraction and search-hint support before falling back to general simplex when needed.</p></li>
+</ul>
+</section>
+<section id="nonlinear-arithmetic-nia-nra-nira">
+<h2>3. Nonlinear Arithmetic (<code class="docutils literal notranslate"><span class="pre">NIA</span></code>, <code class="docutils literal notranslate"><span class="pre">NRA</span></code>, <code class="docutils literal notranslate"><span class="pre">NIRA</span></code>)<a class="headerlink" href="#nonlinear-arithmetic-nia-nra-nira" title="Link to this heading"></a></h2>
+<p>Helix has <strong>two</strong> nonlinear arithmetic engines:</p>
+<section id="libpoly-backed-mcsat-engine-default-when-libpoly-is-enabled">
+<h3>LibPoly-Backed MCSAT Engine (default when LibPoly is enabled)<a class="headerlink" href="#libpoly-backed-mcsat-engine-default-when-libpoly-is-enabled" title="Link to this heading"></a></h3>
+<p>Located in <code class="docutils literal notranslate"><span class="pre">src/mcsat/</span></code> (<code class="docutils literal notranslate"><span class="pre">namespace</span> <span class="pre">helix::mcsat</span></code>), inspired by Yices 2’s MCSAT framework and powered by <strong>LibPoly</strong>. Used by default for non-proof/non-interpolant <code class="docutils literal notranslate"><span class="pre">QF_NRA</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_NIA</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_NIRA</span></code>, and pure nonlinear arithmetic under <code class="docutils literal notranslate"><span class="pre">ALL</span></code>.</p>
+<p>Key components:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">mcsat_types</span></code> &amp; <code class="docutils literal notranslate"><span class="pre">mcsat_term_table</span></code>: hash-consed signed-<code class="docutils literal notranslate"><span class="pre">TermId</span></code> term manager (<code class="docutils literal notranslate"><span class="pre">POLY_EQ0</span></code>, <code class="docutils literal notranslate"><span class="pre">POLY_GE0</span></code>, <code class="docutils literal notranslate"><span class="pre">ROOT_ATOM</span></code>, <code class="docutils literal notranslate"><span class="pre">OR</span></code>, <code class="docutils literal notranslate"><span class="pre">BOOL_EQ</span></code>, <code class="docutils literal notranslate"><span class="pre">BOOL_ITE</span></code>, <code class="docutils literal notranslate"><span class="pre">ARITH_ITE</span></code>) with primitive integer polynomials, Int GCD/modular UNSAT checks, and RAII algebraic values over LibPoly.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">variable_db</span></code>, <code class="docutils literal notranslate"><span class="pre">trail</span></code>, <code class="docutils literal notranslate"><span class="pre">var_queue</span></code>, <code class="docutils literal notranslate"><span class="pre">watch_list_manager</span></code>: unified Boolean + Arithmetic trail, VSIDS variable heap, two-tier target/best/model value caching, and 2-watched-variable constraint tracking.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">conflict</span></code> &amp; <code class="docutils literal notranslate"><span class="pre">mcsat_solver</span></code>: semantic conflict analysis, propagation resolution + substitution, <code class="docutils literal notranslate"><span class="pre">[backjump-learn]</span></code> / <code class="docutils literal notranslate"><span class="pre">[backjump-decide]</span></code>, Luby restarts, incremental <code class="docutils literal notranslate"><span class="pre">push</span></code>/<code class="docutils literal notranslate"><span class="pre">pop</span></code>, and assumption solving (<code class="docutils literal notranslate"><span class="pre">unsat_assumption_indices</span></code>).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">bool_plugin</span></code> &amp; <code class="docutils literal notranslate"><span class="pre">ite_plugin</span></code>: 2-watched-literal Tseitin CNF BCP plugin with blocking literals plus arithmetic ITE definition lemmas.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">na_feasible_set_db</span></code> &amp; <code class="docutils literal notranslate"><span class="pre">na_plugin</span></code>: LibPoly-backed feasibility sets, QuickXplain minimal infeasible cores, interval bound learning, Brown variable ordering, Simplex model patching, single-cell CAD projection (reductum, square-free factorization, PSC / optional MGCD, root isolation, Thom derivative simplification), and <code class="docutils literal notranslate"><span class="pre">QF_NIA</span></code> floor/ceil integer branching.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">eq_graph</span></code>, <code class="docutils literal notranslate"><span class="pre">weak_eq_graph</span></code>, <code class="docutils literal notranslate"><span class="pre">uf_plugin</span></code>, <code class="docutils literal notranslate"><span class="pre">l2o</span></code>: equality/UF support and learning-to-order heuristics.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">preprocessor</span></code> &amp; <code class="docutils literal notranslate"><span class="pre">helix_mcsat_bridge</span></code>: unconstrained simplification, scoped definitional equality elimination with exact algebraic model reconstruction, <code class="docutils literal notranslate"><span class="pre">--check-models</span></code> verification, and <code class="docutils literal notranslate"><span class="pre">(root-obj</span> <span class="pre">...)</span></code> formatting for irrational algebraic values.</p></li>
+</ul>
+<p>Relevant options:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">:mcsat</span></code> = <code class="docutils literal notranslate"><span class="pre">auto</span></code> (default) | <code class="docutils literal notranslate"><span class="pre">on</span></code> | <code class="docutils literal notranslate"><span class="pre">off</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">:mcsat-na-mgcd</span></code> (default <code class="docutils literal notranslate"><span class="pre">false</span></code>)</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">:mcsat-na-nlsat</span></code> (default <code class="docutils literal notranslate"><span class="pre">false</span></code>)</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">:mcsat-na-bound</span></code> (default <code class="docutils literal notranslate"><span class="pre">false</span></code>), <code class="docutils literal notranslate"><span class="pre">:mcsat-na-bound-min</span></code> (<code class="docutils literal notranslate"><span class="pre">-1</span></code>), <code class="docutils literal notranslate"><span class="pre">:mcsat-na-bound-max</span></code> (<code class="docutils literal notranslate"><span class="pre">-1</span></code>)</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">:mcsat-l2o</span></code> (default <code class="docutils literal notranslate"><span class="pre">false</span></code>)</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">:mcsat-partial-restart</span></code> (default <code class="docutils literal notranslate"><span class="pre">true</span></code>)</p></li>
+</ul>
+</section>
+<section id="core-incremental-linearization-engine">
+<h3>Core Incremental-Linearization Engine<a class="headerlink" href="#core-incremental-linearization-engine" title="Link to this heading"></a></h3>
+<p>Inside <code class="docutils literal notranslate"><span class="pre">src/theory/nl/</span></code> (<code class="docutils literal notranslate"><span class="pre">nonlinear_solve.{hpp,cpp}</span></code>, <code class="docutils literal notranslate"><span class="pre">nl_icp.{hpp,cpp}</span></code>, <code class="docutils literal notranslate"><span class="pre">nia_bv_approx.{hpp,cpp}</span></code>): Sturm root isolation, Rational Root Theorem, modular UNSAT checks, hyperbolic factoring, Candidate ICP, and <code class="docutils literal notranslate"><span class="pre">QF_NIA</span></code> BV under-approximation. Used when <code class="docutils literal notranslate"><span class="pre">:mcsat</span> <span class="pre">off</span></code>, when LibPoly is disabled at build time, or when proofs/interpolants are requested.</p>
+</section>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="theories.html" class="btn btn-neutral float-left" title="Theories, Engines &amp; Frontends Overview" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="bitvectors.html" class="btn btn-neutral float-right" title="Bit-Vectors" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2027, the authors of Helix.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

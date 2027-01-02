@@ -1,0 +1,206 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SMT-LIB 2 Quickstart &mdash; Helix 0.1.1 documentation</title>
+      <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../_static/documentation_options.js?v=a58bc63e"></script>
+      <script src="../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../genindex.html" />
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="API Documentation" href="../api/api.html" />
+    <link rel="prev" title="Binary (CLI) Documentation" href="binary.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../index.html" class="icon icon-home">
+            Helix
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../installation.html">Installation &amp; Building</a></li>
+<li class="toctree-l1 current"><a class="reference internal" href="binary.html">Binary (CLI) Documentation</a><ul class="current">
+<li class="toctree-l2"><a class="reference internal" href="binary.html#invocation">Invocation</a></li>
+<li class="toctree-l2"><a class="reference internal" href="binary.html#supported-input-languages-formats">Supported Input Languages &amp; Formats</a></li>
+<li class="toctree-l2"><a class="reference internal" href="binary.html#command-line-options">Command-Line Options</a></li>
+<li class="toctree-l2"><a class="reference internal" href="binary.html#supported-smt-lib-2-commands">Supported SMT-LIB 2 Commands</a></li>
+<li class="toctree-l2"><a class="reference internal" href="binary.html#supported-get-info-keys">Supported <code class="docutils literal notranslate"><span class="pre">get-info</span></code> Keys</a></li>
+<li class="toctree-l2 current"><a class="reference internal" href="binary.html#staged-portfolio-driver-use-portfolio">Staged Portfolio Driver (<code class="docutils literal notranslate"><span class="pre">--use-portfolio</span></code>)</a><ul class="current">
+<li class="toctree-l3 current"><a class="reference internal" href="binary.html#built-in-logic-strategies">Built-in Logic Strategies</a><ul class="current">
+<li class="toctree-l4 current"><a class="current reference internal" href="#">SMT-LIB 2 Quickstart</a></li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="../api/api.html">API Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../options.html">Options Reference</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proofs/proofs.html">Proof Production &amp; Verification</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../resource-limits.html">Resource Limits &amp; Interruption</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../statistics.html">Statistics &amp; Phase Timers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/examples.html">Examples</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../theories/theories.html">Theories, Engines &amp; Frontends Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Helix Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proof_milestones.html">Proof Milestones</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../references.html">References &amp; Acknowledgements</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../genindex.html">Index</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../index.html">Helix</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="binary.html">Binary (CLI) Documentation</a></li>
+      <li class="breadcrumb-item active">SMT-LIB 2 Quickstart</li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="smt-lib-2-quickstart">
+<h1>SMT-LIB 2 Quickstart<a class="headerlink" href="#smt-lib-2-quickstart" title="Link to this heading"></a></h1>
+<p>The primary input language for the <code class="docutils literal notranslate"><span class="pre">helix</span></code> CLI is <a class="reference external" href="https://smt-lib.org/language.shtml">SMT-LIB 2.6</a>. This walkthrough mirrors the classic cvc5 quickstart example using real output from Helix.</p>
+<section id="set-the-logic-options">
+<h2>1. Set the Logic &amp; Options<a class="headerlink" href="#set-the-logic-options" title="Link to this heading"></a></h2>
+<p>Choose a specific logic (e.g. <code class="docutils literal notranslate"><span class="pre">QF_BV</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_LIA</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_LIRA</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_S</span></code>) to give the solver maximum specialization, or use <code class="docutils literal notranslate"><span class="pre">ALL</span></code> to enable all supported theories:</p>
+<div class="highlight-lisp notranslate"><div class="highlight"><pre><span></span><span class="p">(</span><span class="nv">set-logic</span><span class="w"> </span><span class="nv">QF_LIRA</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">set-option</span><span class="w"> </span><span class="ss">:produce-models</span><span class="w"> </span><span class="nv">true</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">set-option</span><span class="w"> </span><span class="ss">:produce-unsat-cores</span><span class="w"> </span><span class="nv">true</span><span class="p">)</span>
+</pre></div>
+</div>
+</section>
+<section id="declare-constants-assert-constraints">
+<h2>2. Declare Constants &amp; Assert Constraints<a class="headerlink" href="#declare-constants-assert-constraints" title="Link to this heading"></a></h2>
+<div class="highlight-lisp notranslate"><div class="highlight"><pre><span></span><span class="p">(</span><span class="nv">declare-const</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="nv">Real</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-const</span><span class="w"> </span><span class="nv">y</span><span class="w"> </span><span class="nv">Real</span><span class="p">)</span>
+
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nb">&gt;</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="mi">0</span><span class="p">))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nb">&gt;</span><span class="w"> </span><span class="nv">y</span><span class="w"> </span><span class="mi">0</span><span class="p">))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nb">&lt;</span><span class="w"> </span><span class="p">(</span><span class="nb">+</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="nv">y</span><span class="p">)</span><span class="w"> </span><span class="mi">1</span><span class="p">))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nb">&lt;=</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="nv">y</span><span class="p">))</span>
+</pre></div>
+</div>
+</section>
+<section id="check-satisfiability-and-query-values">
+<h2>3. Check Satisfiability and Query Values<a class="headerlink" href="#check-satisfiability-and-query-values" title="Link to this heading"></a></h2>
+<div class="highlight-lisp notranslate"><div class="highlight"><pre><span></span><span class="p">(</span><span class="nv">check-sat</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">get-value</span><span class="w"> </span><span class="p">(</span><span class="nv">x</span><span class="w"> </span><span class="nv">y</span><span class="w"> </span><span class="p">(</span><span class="nb">-</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="nv">y</span><span class="p">)))</span>
+</pre></div>
+</div>
+<p>Running Helix produces:</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>sat
+((x (/ 1.0 8.0))
+ (y (/ 1.0 4.0))
+ ((- x y) (/ (- 1.0) 8.0)))
+</pre></div>
+</div>
+</section>
+<section id="reset-assertions-and-extract-an-unsat-core">
+<h2>4. Reset Assertions and Extract an Unsat Core<a class="headerlink" href="#reset-assertions-and-extract-an-unsat-core" title="Link to this heading"></a></h2>
+<p>You can reuse the solver with <code class="docutils literal notranslate"><span class="pre">(reset-assertions)</span></code> and name assertions with <code class="docutils literal notranslate"><span class="pre">:named</span></code> to retrieve an unsat core:</p>
+<div class="highlight-lisp notranslate"><div class="highlight"><pre><span></span><span class="p">(</span><span class="nv">reset-assertions</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">set-logic</span><span class="w"> </span><span class="nv">QF_LIA</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">set-option</span><span class="w"> </span><span class="ss">:produce-unsat-cores</span><span class="w"> </span><span class="nv">true</span><span class="p">)</span>
+
+<span class="p">(</span><span class="nv">declare-const</span><span class="w"> </span><span class="nv">a</span><span class="w"> </span><span class="nv">Int</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-const</span><span class="w"> </span><span class="nv">b</span><span class="w"> </span><span class="nv">Int</span><span class="p">)</span>
+
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nv">!</span><span class="w"> </span><span class="p">(</span><span class="nb">&gt;</span><span class="w"> </span><span class="nv">a</span><span class="w"> </span><span class="mi">0</span><span class="p">)</span><span class="w"> </span><span class="ss">:named</span><span class="w"> </span><span class="nv">a_pos</span><span class="p">))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nv">!</span><span class="w"> </span><span class="p">(</span><span class="nb">&gt;</span><span class="w"> </span><span class="nv">b</span><span class="w"> </span><span class="mi">0</span><span class="p">)</span><span class="w"> </span><span class="ss">:named</span><span class="w"> </span><span class="nv">b_pos</span><span class="p">))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nv">!</span><span class="w"> </span><span class="p">(</span><span class="nb">&lt;</span><span class="w"> </span><span class="p">(</span><span class="nb">+</span><span class="w"> </span><span class="nv">a</span><span class="w"> </span><span class="nv">b</span><span class="p">)</span><span class="w"> </span><span class="mi">1</span><span class="p">)</span><span class="w"> </span><span class="ss">:named</span><span class="w"> </span><span class="nv">sum_lt_1</span><span class="p">))</span>
+
+<span class="p">(</span><span class="nv">check-sat</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">get-unsat-core</span><span class="p">)</span>
+</pre></div>
+</div>
+<p>Output:</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>unsat
+(a_pos b_pos sum_lt_1)
+</pre></div>
+</div>
+</section>
+<section id="run-from-the-command-line">
+<h2>5. Run from the Command Line<a class="headerlink" href="#run-from-the-command-line" title="Link to this heading"></a></h2>
+<p>Save the script as <code class="docutils literal notranslate"><span class="pre">quickstart.smt2</span></code> and invoke Helix:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>./build/release/src/helix<span class="w"> </span>-q<span class="w"> </span>quickstart.smt2
+</pre></div>
+</div>
+<p>To also verify every produced model internally and print phase timings/counters to <code class="docutils literal notranslate"><span class="pre">stderr</span></code>:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>./build/release/src/helix<span class="w"> </span>-q<span class="w"> </span>--check-models<span class="w"> </span>--stats<span class="w"> </span>quickstart.smt2
+</pre></div>
+</div>
+<p>See <a class="reference internal" href="../examples/examples.html"><span class="doc">Examples</span></a> for C++, C, Python, bit-vector, string, floating-point, interpolation, proof, optimization, and CHC examples.</p>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="binary.html" class="btn btn-neutral float-left" title="Binary (CLI) Documentation" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="../api/api.html" class="btn btn-neutral float-right" title="API Documentation" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2027, the authors of Helix.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

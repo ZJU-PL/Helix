@@ -1,0 +1,356 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Examples &mdash; Helix 0.1.1 documentation</title>
+      <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../_static/documentation_options.js?v=a58bc63e"></script>
+      <script src="../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../genindex.html" />
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="Theories, Engines &amp; Frontends Overview" href="../theories/theories.html" />
+    <link rel="prev" title="Statistics &amp; Phase Timers" href="../statistics.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../index.html" class="icon icon-home">
+            Helix
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../installation.html">Installation &amp; Building</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../binary/binary.html">Binary (CLI) Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../api/api.html">API Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../options.html">Options Reference</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proofs/proofs.html">Proof Production &amp; Verification</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../resource-limits.html">Resource Limits &amp; Interruption</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../statistics.html">Statistics &amp; Phase Timers</a></li>
+<li class="toctree-l1 current"><a class="current reference internal" href="#">Examples</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="#smt-lib-2-examples">SMT-LIB 2 Examples</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="#hello-world-linear-arithmetic">Hello World (Linear Arithmetic)</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#bit-vectors-overflow-predicates">Bit-Vectors &amp; Overflow Predicates</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#strings-regular-expressions">Strings &amp; Regular Expressions</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#floating-point-ieee-754">Floating-Point (IEEE-754)</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#nonlinear-real-arithmetic-mcsat">Nonlinear Real Arithmetic (MCSAT)</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#arrays-uninterpreted-functions">Arrays &amp; Uninterpreted Functions</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#algebraic-datatypes">Algebraic Datatypes</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#optimization-maxsmt-omt">Optimization (MaxSMT / OMT)</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#constrained-horn-clauses-chc">Constrained Horn Clauses (CHC)</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#finite-fields-qf-ff">Finite Fields (<code class="docutils literal notranslate"><span class="pre">QF_FF</span></code>)</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#special-relations-orders-transitive-closure">Special Relations (Orders &amp; Transitive Closure)</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#sygus-synthesis">SyGuS Synthesis</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#abduction-find-synth">Abduction &amp; <code class="docutils literal notranslate"><span class="pre">find-synth</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="#tptp-cnf-fof-tff-tf1">TPTP (CNF / FOF / TFF / TF1)</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#craig-interpolation-proofs">Craig Interpolation &amp; Proofs</a></li>
+</ul>
+</li>
+<li class="toctree-l2"><a class="reference internal" href="#api-examples">API Examples</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="../theories/theories.html">Theories, Engines &amp; Frontends Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Helix Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proof_milestones.html">Proof Milestones</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../references.html">References &amp; Acknowledgements</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../genindex.html">Index</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../index.html">Helix</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../index.html" class="icon icon-home" aria-label="Home"></a></li>
+      <li class="breadcrumb-item active">Examples</li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="examples">
+<h1>Examples<a class="headerlink" href="#examples" title="Link to this heading"></a></h1>
+<p>Self-contained examples covering Helix’s main input languages, APIs, and theories.</p>
+<section id="smt-lib-2-examples">
+<h2>SMT-LIB 2 Examples<a class="headerlink" href="#smt-lib-2-examples" title="Link to this heading"></a></h2>
+<section id="hello-world-linear-arithmetic">
+<h3>Hello World (Linear Arithmetic)<a class="headerlink" href="#hello-world-linear-arithmetic" title="Link to this heading"></a></h3>
+<div class="highlight-lisp notranslate"><div class="highlight"><pre><span></span><span class="p">(</span><span class="nv">set-logic</span><span class="w"> </span><span class="nv">QF_LIA</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">set-option</span><span class="w"> </span><span class="ss">:produce-models</span><span class="w"> </span><span class="nv">true</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-const</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="nv">Int</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-const</span><span class="w"> </span><span class="nv">y</span><span class="w"> </span><span class="nv">Int</span><span class="p">)</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nb">&gt;</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="mi">0</span><span class="p">))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nb">=</span><span class="w"> </span><span class="nv">y</span><span class="w"> </span><span class="p">(</span><span class="nb">+</span><span class="w"> </span><span class="p">(</span><span class="nb">*</span><span class="w"> </span><span class="mi">2</span><span class="w"> </span><span class="nv">x</span><span class="p">)</span><span class="w"> </span><span class="mi">1</span><span class="p">)))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nb">&lt;</span><span class="w"> </span><span class="nv">y</span><span class="w"> </span><span class="mi">10</span><span class="p">))</span>
+<span class="p">(</span><span class="nv">check-sat</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">get-model</span><span class="p">)</span>
+</pre></div>
+</div>
+</section>
+<section id="bit-vectors-overflow-predicates">
+<h3>Bit-Vectors &amp; Overflow Predicates<a class="headerlink" href="#bit-vectors-overflow-predicates" title="Link to this heading"></a></h3>
+<div class="highlight-lisp notranslate"><div class="highlight"><pre><span></span><span class="p">(</span><span class="nv">set-logic</span><span class="w"> </span><span class="nv">QF_BV</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">set-option</span><span class="w"> </span><span class="ss">:produce-models</span><span class="w"> </span><span class="nv">true</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-const</span><span class="w"> </span><span class="nv">a</span><span class="w"> </span><span class="p">(</span><span class="nv">_</span><span class="w"> </span><span class="nv">BitVec</span><span class="w"> </span><span class="mi">8</span><span class="p">))</span>
+<span class="p">(</span><span class="nv">declare-const</span><span class="w"> </span><span class="nv">b</span><span class="w"> </span><span class="p">(</span><span class="nv">_</span><span class="w"> </span><span class="nv">BitVec</span><span class="w"> </span><span class="mi">8</span><span class="p">))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nb">=</span><span class="w"> </span><span class="nv">a</span><span class="w"> </span><span class="mh">#xfa</span><span class="p">))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nb">=</span><span class="w"> </span><span class="p">(</span><span class="nv">bvadd</span><span class="w"> </span><span class="nv">a</span><span class="w"> </span><span class="nv">b</span><span class="p">)</span><span class="w"> </span><span class="mh">#x04</span><span class="p">))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nv">bvuaddo</span><span class="w"> </span><span class="nv">a</span><span class="w"> </span><span class="nv">b</span><span class="p">))</span>
+<span class="p">(</span><span class="nv">check-sat</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">get-value</span><span class="w"> </span><span class="p">(</span><span class="nv">a</span><span class="w"> </span><span class="nv">b</span><span class="p">))</span>
+</pre></div>
+</div>
+</section>
+<section id="strings-regular-expressions">
+<h3>Strings &amp; Regular Expressions<a class="headerlink" href="#strings-regular-expressions" title="Link to this heading"></a></h3>
+<div class="highlight-lisp notranslate"><div class="highlight"><pre><span></span><span class="p">(</span><span class="nv">set-logic</span><span class="w"> </span><span class="nv">QF_SLIA</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">set-option</span><span class="w"> </span><span class="ss">:produce-models</span><span class="w"> </span><span class="nv">true</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-const</span><span class="w"> </span><span class="nv">s</span><span class="w"> </span><span class="nv">String</span><span class="p">)</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nv">str.in_re</span><span class="w"> </span><span class="nv">s</span><span class="w"> </span><span class="p">(</span><span class="nv">re.++</span><span class="w"> </span><span class="p">(</span><span class="nv">str.to_re</span><span class="w"> </span><span class="s">"hx-"</span><span class="p">)</span><span class="w"> </span><span class="p">(</span><span class="nv">re.+</span><span class="w"> </span><span class="p">(</span><span class="nv">re.range</span><span class="w"> </span><span class="s">"0"</span><span class="w"> </span><span class="s">"9"</span><span class="p">)))))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nb">=</span><span class="w"> </span><span class="p">(</span><span class="nv">str.len</span><span class="w"> </span><span class="nv">s</span><span class="p">)</span><span class="w"> </span><span class="mi">6</span><span class="p">))</span>
+<span class="p">(</span><span class="nv">check-sat</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">get-value</span><span class="w"> </span><span class="p">(</span><span class="nv">s</span><span class="p">))</span>
+</pre></div>
+</div>
+<p>Run with <code class="docutils literal notranslate"><span class="pre">--use-portfolio</span></code> or <code class="docutils literal notranslate"><span class="pre">--strings-fmf</span></code> on harder word equations.</p>
+</section>
+<section id="floating-point-ieee-754">
+<h3>Floating-Point (IEEE-754)<a class="headerlink" href="#floating-point-ieee-754" title="Link to this heading"></a></h3>
+<div class="highlight-lisp notranslate"><div class="highlight"><pre><span></span><span class="p">(</span><span class="nv">set-logic</span><span class="w"> </span><span class="nv">QF_FP</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">set-option</span><span class="w"> </span><span class="ss">:produce-models</span><span class="w"> </span><span class="nv">true</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-const</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="nv">Float32</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-const</span><span class="w"> </span><span class="nv">y</span><span class="w"> </span><span class="nv">Float32</span><span class="p">)</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nb">not</span><span class="w"> </span><span class="p">(</span><span class="nv">fp.isNaN</span><span class="w"> </span><span class="nv">x</span><span class="p">)))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nb">not</span><span class="w"> </span><span class="p">(</span><span class="nv">fp.isInfinite</span><span class="w"> </span><span class="nv">x</span><span class="p">)))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nv">fp.eq</span><span class="w"> </span><span class="p">(</span><span class="nv">fp.add</span><span class="w"> </span><span class="nv">RNE</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="nv">y</span><span class="p">)</span><span class="w"> </span><span class="p">(</span><span class="nv">fp.add</span><span class="w"> </span><span class="nv">RNE</span><span class="w"> </span><span class="nv">y</span><span class="w"> </span><span class="nv">x</span><span class="p">)))</span>
+<span class="p">(</span><span class="nv">check-sat</span><span class="p">)</span>
+</pre></div>
+</div>
+</section>
+<section id="nonlinear-real-arithmetic-mcsat">
+<h3>Nonlinear Real Arithmetic (MCSAT)<a class="headerlink" href="#nonlinear-real-arithmetic-mcsat" title="Link to this heading"></a></h3>
+<div class="highlight-lisp notranslate"><div class="highlight"><pre><span></span><span class="p">(</span><span class="nv">set-logic</span><span class="w"> </span><span class="nv">QF_NRA</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">set-option</span><span class="w"> </span><span class="ss">:produce-models</span><span class="w"> </span><span class="nv">true</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-const</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="nv">Real</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-const</span><span class="w"> </span><span class="nv">y</span><span class="w"> </span><span class="nv">Real</span><span class="p">)</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nb">=</span><span class="w"> </span><span class="p">(</span><span class="nb">+</span><span class="w"> </span><span class="p">(</span><span class="nb">*</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="nv">x</span><span class="p">)</span><span class="w"> </span><span class="p">(</span><span class="nb">*</span><span class="w"> </span><span class="nv">y</span><span class="w"> </span><span class="nv">y</span><span class="p">))</span><span class="w"> </span><span class="mi">2</span><span class="p">))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nb">=</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="nv">y</span><span class="p">))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nb">&gt;</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="mi">0</span><span class="p">))</span>
+<span class="p">(</span><span class="nv">check-sat</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">get-value</span><span class="w"> </span><span class="p">(</span><span class="nv">x</span><span class="w"> </span><span class="nv">y</span><span class="p">))</span>
+</pre></div>
+</div>
+<p>When LibPoly is enabled, Helix’s MCSAT engine handles irrational algebraic values using <code class="docutils literal notranslate"><span class="pre">(root-obj</span> <span class="pre">...)</span></code> formatting.</p>
+</section>
+<section id="arrays-uninterpreted-functions">
+<h3>Arrays &amp; Uninterpreted Functions<a class="headerlink" href="#arrays-uninterpreted-functions" title="Link to this heading"></a></h3>
+<div class="highlight-lisp notranslate"><div class="highlight"><pre><span></span><span class="p">(</span><span class="nv">set-logic</span><span class="w"> </span><span class="nv">QF_AUFLIA</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-sort</span><span class="w"> </span><span class="nv">U</span><span class="w"> </span><span class="mi">0</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-fun</span><span class="w"> </span><span class="nv">f</span><span class="w"> </span><span class="p">(</span><span class="nv">U</span><span class="p">)</span><span class="w"> </span><span class="nv">U</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-const</span><span class="w"> </span><span class="nv">a</span><span class="w"> </span><span class="p">(</span><span class="nv">Array</span><span class="w"> </span><span class="nv">Int</span><span class="w"> </span><span class="nv">U</span><span class="p">))</span>
+<span class="p">(</span><span class="nv">declare-const</span><span class="w"> </span><span class="nv">i</span><span class="w"> </span><span class="nv">Int</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-const</span><span class="w"> </span><span class="nv">u</span><span class="w"> </span><span class="nv">U</span><span class="p">)</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nb">=</span><span class="w"> </span><span class="p">(</span><span class="nv">f</span><span class="w"> </span><span class="p">(</span><span class="nv">select</span><span class="w"> </span><span class="p">(</span><span class="nv">store</span><span class="w"> </span><span class="nv">a</span><span class="w"> </span><span class="nv">i</span><span class="w"> </span><span class="nv">u</span><span class="p">)</span><span class="w"> </span><span class="nv">i</span><span class="p">))</span><span class="w"> </span><span class="nv">u</span><span class="p">))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nb">not</span><span class="w"> </span><span class="p">(</span><span class="nb">=</span><span class="w"> </span><span class="p">(</span><span class="nv">f</span><span class="w"> </span><span class="nv">u</span><span class="p">)</span><span class="w"> </span><span class="nv">u</span><span class="p">)))</span>
+<span class="p">(</span><span class="nv">check-sat</span><span class="p">)</span><span class="w"> </span><span class="c1">; unsat</span>
+</pre></div>
+</div>
+</section>
+<section id="algebraic-datatypes">
+<h3>Algebraic Datatypes<a class="headerlink" href="#algebraic-datatypes" title="Link to this heading"></a></h3>
+<div class="highlight-lisp notranslate"><div class="highlight"><pre><span></span><span class="p">(</span><span class="nv">set-logic</span><span class="w"> </span><span class="nv">QF_DTLIA</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-datatype</span><span class="w"> </span><span class="nv">Pair</span><span class="w"> </span><span class="p">((</span><span class="nv">mk-pair</span><span class="w"> </span><span class="p">(</span><span class="nv">fst</span><span class="w"> </span><span class="nv">Int</span><span class="p">)</span><span class="w"> </span><span class="p">(</span><span class="nv">snd</span><span class="w"> </span><span class="nv">Int</span><span class="p">))))</span>
+<span class="p">(</span><span class="nv">declare-const</span><span class="w"> </span><span class="nv">p</span><span class="w"> </span><span class="nv">Pair</span><span class="p">)</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nb">=</span><span class="w"> </span><span class="p">(</span><span class="nv">fst</span><span class="w"> </span><span class="nv">p</span><span class="p">)</span><span class="w"> </span><span class="mi">3</span><span class="p">))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nb">=</span><span class="w"> </span><span class="p">(</span><span class="nv">snd</span><span class="w"> </span><span class="nv">p</span><span class="p">)</span><span class="w"> </span><span class="mi">4</span><span class="p">))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nb">not</span><span class="w"> </span><span class="p">(</span><span class="nb">=</span><span class="w"> </span><span class="nv">p</span><span class="w"> </span><span class="p">(</span><span class="nv">mk-pair</span><span class="w"> </span><span class="mi">3</span><span class="w"> </span><span class="mi">4</span><span class="p">))))</span>
+<span class="p">(</span><span class="nv">check-sat</span><span class="p">)</span><span class="w"> </span><span class="c1">; unsat</span>
+</pre></div>
+</div>
+</section>
+<section id="optimization-maxsmt-omt">
+<h3>Optimization (MaxSMT / OMT)<a class="headerlink" href="#optimization-maxsmt-omt" title="Link to this heading"></a></h3>
+<div class="highlight-lisp notranslate"><div class="highlight"><pre><span></span><span class="p">(</span><span class="nv">set-logic</span><span class="w"> </span><span class="nv">QF_LIA</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">set-option</span><span class="w"> </span><span class="ss">:produce-models</span><span class="w"> </span><span class="nv">true</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-const</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="nv">Int</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-const</span><span class="w"> </span><span class="nv">y</span><span class="w"> </span><span class="nv">Int</span><span class="p">)</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nb">&lt;=</span><span class="w"> </span><span class="p">(</span><span class="nb">+</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="nv">y</span><span class="p">)</span><span class="w"> </span><span class="mi">10</span><span class="p">))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nb">&gt;=</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="mi">0</span><span class="p">))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nb">&gt;=</span><span class="w"> </span><span class="nv">y</span><span class="w"> </span><span class="mi">0</span><span class="p">))</span>
+<span class="p">(</span><span class="nv">maximize</span><span class="w"> </span><span class="p">(</span><span class="nb">+</span><span class="w"> </span><span class="p">(</span><span class="nb">*</span><span class="w"> </span><span class="mi">2</span><span class="w"> </span><span class="nv">x</span><span class="p">)</span><span class="w"> </span><span class="nv">y</span><span class="p">))</span>
+<span class="p">(</span><span class="nv">check-sat</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">get-objectives</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">get-model</span><span class="p">)</span>
+</pre></div>
+</div>
+</section>
+<section id="constrained-horn-clauses-chc">
+<h3>Constrained Horn Clauses (CHC)<a class="headerlink" href="#constrained-horn-clauses-chc" title="Link to this heading"></a></h3>
+<div class="highlight-lisp notranslate"><div class="highlight"><pre><span></span><span class="p">(</span><span class="nv">set-logic</span><span class="w"> </span><span class="nv">HORN</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-fun</span><span class="w"> </span><span class="nv">Inv</span><span class="w"> </span><span class="p">(</span><span class="nv">Int</span><span class="p">)</span><span class="w"> </span><span class="nv">Bool</span><span class="p">)</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nv">forall</span><span class="w"> </span><span class="p">((</span><span class="nv">x</span><span class="w"> </span><span class="nv">Int</span><span class="p">))</span><span class="w"> </span><span class="p">(</span><span class="nv">=&gt;</span><span class="w"> </span><span class="p">(</span><span class="nb">=</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="mi">0</span><span class="p">)</span><span class="w"> </span><span class="p">(</span><span class="nv">Inv</span><span class="w"> </span><span class="nv">x</span><span class="p">))))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nv">forall</span><span class="w"> </span><span class="p">((</span><span class="nv">x</span><span class="w"> </span><span class="nv">Int</span><span class="p">))</span><span class="w"> </span><span class="p">(</span><span class="nv">=&gt;</span><span class="w"> </span><span class="p">(</span><span class="nb">and</span><span class="w"> </span><span class="p">(</span><span class="nv">Inv</span><span class="w"> </span><span class="nv">x</span><span class="p">)</span><span class="w"> </span><span class="p">(</span><span class="nb">&lt;</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="mi">10</span><span class="p">))</span><span class="w"> </span><span class="p">(</span><span class="nv">Inv</span><span class="w"> </span><span class="p">(</span><span class="nb">+</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="mi">1</span><span class="p">)))))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nv">forall</span><span class="w"> </span><span class="p">((</span><span class="nv">x</span><span class="w"> </span><span class="nv">Int</span><span class="p">))</span><span class="w"> </span><span class="p">(</span><span class="nv">=&gt;</span><span class="w"> </span><span class="p">(</span><span class="nb">and</span><span class="w"> </span><span class="p">(</span><span class="nv">Inv</span><span class="w"> </span><span class="nv">x</span><span class="p">)</span><span class="w"> </span><span class="p">(</span><span class="nb">&gt;</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="mi">10</span><span class="p">))</span><span class="w"> </span><span class="nv">false</span><span class="p">)))</span>
+<span class="p">(</span><span class="nv">check-sat</span><span class="p">)</span>
+</pre></div>
+</div>
+<p>Run with <code class="docutils literal notranslate"><span class="pre">./build/release/src/helix</span> <span class="pre">-horn</span> <span class="pre">chc.smt2</span></code> or <code class="docutils literal notranslate"><span class="pre">-o</span> <span class="pre">chc.engine=spacer</span></code>.</p>
+</section>
+<section id="finite-fields-qf-ff">
+<h3>Finite Fields (<code class="docutils literal notranslate"><span class="pre">QF_FF</span></code>)<a class="headerlink" href="#finite-fields-qf-ff" title="Link to this heading"></a></h3>
+<div class="highlight-lisp notranslate"><div class="highlight"><pre><span></span><span class="p">(</span><span class="nv">set-logic</span><span class="w"> </span><span class="nv">QF_FF</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">set-option</span><span class="w"> </span><span class="ss">:produce-models</span><span class="w"> </span><span class="nv">true</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-const</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="p">(</span><span class="nv">_</span><span class="w"> </span><span class="nv">FiniteField</span><span class="w"> </span><span class="mi">7</span><span class="p">))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nb">=</span><span class="w"> </span><span class="p">(</span><span class="nv">ff.add</span><span class="w"> </span><span class="p">(</span><span class="nv">ff.mul</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="nv">x</span><span class="p">)</span><span class="w"> </span><span class="p">(</span><span class="nv">as</span><span class="w"> </span><span class="nv">ff1</span><span class="w"> </span><span class="p">(</span><span class="nv">_</span><span class="w"> </span><span class="nv">FiniteField</span><span class="w"> </span><span class="mi">7</span><span class="p">)))</span><span class="w"> </span><span class="p">(</span><span class="nv">as</span><span class="w"> </span><span class="nv">ff0</span><span class="w"> </span><span class="p">(</span><span class="nv">_</span><span class="w"> </span><span class="nv">FiniteField</span><span class="w"> </span><span class="mi">7</span><span class="p">))))</span>
+<span class="p">(</span><span class="nv">check-sat</span><span class="p">)</span>
+</pre></div>
+</div>
+</section>
+<section id="special-relations-orders-transitive-closure">
+<h3>Special Relations (Orders &amp; Transitive Closure)<a class="headerlink" href="#special-relations-orders-transitive-closure" title="Link to this heading"></a></h3>
+<div class="highlight-lisp notranslate"><div class="highlight"><pre><span></span><span class="p">(</span><span class="nv">set-logic</span><span class="w"> </span><span class="nv">ALL</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">set-option</span><span class="w"> </span><span class="ss">:produce-models</span><span class="w"> </span><span class="nv">true</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-sort</span><span class="w"> </span><span class="nv">Node</span><span class="w"> </span><span class="mi">0</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-fun</span><span class="w"> </span><span class="nv">edge</span><span class="w"> </span><span class="p">(</span><span class="nv">Node</span><span class="w"> </span><span class="nv">Node</span><span class="p">)</span><span class="w"> </span><span class="nv">Bool</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-const</span><span class="w"> </span><span class="nv">a</span><span class="w"> </span><span class="nv">Node</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-const</span><span class="w"> </span><span class="nv">b</span><span class="w"> </span><span class="nv">Node</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-const</span><span class="w"> </span><span class="nv">c</span><span class="w"> </span><span class="nv">Node</span><span class="p">)</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">((</span><span class="nv">_</span><span class="w"> </span><span class="nv">tree-order</span><span class="w"> </span><span class="mi">0</span><span class="p">)</span><span class="w"> </span><span class="nv">a</span><span class="w"> </span><span class="nv">b</span><span class="p">))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">((</span><span class="nv">_</span><span class="w"> </span><span class="nv">tree-order</span><span class="w"> </span><span class="mi">0</span><span class="p">)</span><span class="w"> </span><span class="nv">a</span><span class="w"> </span><span class="nv">c</span><span class="p">))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nb">not</span><span class="w"> </span><span class="p">((</span><span class="nv">_</span><span class="w"> </span><span class="nv">tree-order</span><span class="w"> </span><span class="mi">0</span><span class="p">)</span><span class="w"> </span><span class="nv">b</span><span class="w"> </span><span class="nv">c</span><span class="p">)))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nb">not</span><span class="w"> </span><span class="p">((</span><span class="nv">_</span><span class="w"> </span><span class="nv">tree-order</span><span class="w"> </span><span class="mi">0</span><span class="p">)</span><span class="w"> </span><span class="nv">c</span><span class="w"> </span><span class="nv">b</span><span class="p">)))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">((</span><span class="nv">_</span><span class="w"> </span><span class="nv">transitive-closure</span><span class="w"> </span><span class="nv">edge</span><span class="p">)</span><span class="w"> </span><span class="nv">a</span><span class="w"> </span><span class="nv">c</span><span class="p">))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nb">not</span><span class="w"> </span><span class="p">(</span><span class="nv">edge</span><span class="w"> </span><span class="nv">a</span><span class="w"> </span><span class="nv">c</span><span class="p">)))</span>
+<span class="p">(</span><span class="nv">check-sat</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">get-value</span><span class="w"> </span><span class="p">(((</span><span class="nv">_</span><span class="w"> </span><span class="nv">tree-order</span><span class="w"> </span><span class="mi">0</span><span class="p">)</span><span class="w"> </span><span class="nv">a</span><span class="w"> </span><span class="nv">b</span><span class="p">)</span><span class="w"> </span><span class="p">((</span><span class="nv">_</span><span class="w"> </span><span class="nv">transitive-closure</span><span class="w"> </span><span class="nv">edge</span><span class="p">)</span><span class="w"> </span><span class="nv">a</span><span class="w"> </span><span class="nv">c</span><span class="p">)))</span>
+</pre></div>
+</div>
+</section>
+<section id="sygus-synthesis">
+<h3>SyGuS Synthesis<a class="headerlink" href="#sygus-synthesis" title="Link to this heading"></a></h3>
+<div class="highlight-lisp notranslate"><div class="highlight"><pre><span></span><span class="p">(</span><span class="nv">set-logic</span><span class="w"> </span><span class="nv">LIA</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">synth-fun</span><span class="w"> </span><span class="nv">max2</span><span class="w"> </span><span class="p">((</span><span class="nv">x</span><span class="w"> </span><span class="nv">Int</span><span class="p">)</span><span class="w"> </span><span class="p">(</span><span class="nv">y</span><span class="w"> </span><span class="nv">Int</span><span class="p">))</span><span class="w"> </span><span class="nv">Int</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-var</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="nv">Int</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-var</span><span class="w"> </span><span class="nv">y</span><span class="w"> </span><span class="nv">Int</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">constraint</span><span class="w"> </span><span class="p">(</span><span class="nb">&gt;=</span><span class="w"> </span><span class="p">(</span><span class="nv">max2</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="nv">y</span><span class="p">)</span><span class="w"> </span><span class="nv">x</span><span class="p">))</span>
+<span class="p">(</span><span class="nv">constraint</span><span class="w"> </span><span class="p">(</span><span class="nb">&gt;=</span><span class="w"> </span><span class="p">(</span><span class="nv">max2</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="nv">y</span><span class="p">)</span><span class="w"> </span><span class="nv">y</span><span class="p">))</span>
+<span class="p">(</span><span class="nv">constraint</span><span class="w"> </span><span class="p">(</span><span class="nb">or</span><span class="w"> </span><span class="p">(</span><span class="nb">=</span><span class="w"> </span><span class="p">(</span><span class="nv">max2</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="nv">y</span><span class="p">)</span><span class="w"> </span><span class="nv">x</span><span class="p">)</span><span class="w"> </span><span class="p">(</span><span class="nb">=</span><span class="w"> </span><span class="p">(</span><span class="nv">max2</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="nv">y</span><span class="p">)</span><span class="w"> </span><span class="nv">y</span><span class="p">)))</span>
+<span class="p">(</span><span class="nv">check-synth</span><span class="p">)</span>
+</pre></div>
+</div>
+<p>Run with <code class="docutils literal notranslate"><span class="pre">./build/release/src/helix</span> <span class="pre">-sygus</span> <span class="pre">--check-synth-sol</span> <span class="pre">synth.sl</span></code>.</p>
+</section>
+<section id="abduction-find-synth">
+<h3>Abduction &amp; <code class="docutils literal notranslate"><span class="pre">find-synth</span></code><a class="headerlink" href="#abduction-find-synth" title="Link to this heading"></a></h3>
+<div class="highlight-lisp notranslate"><div class="highlight"><pre><span></span><span class="p">(</span><span class="nv">set-logic</span><span class="w"> </span><span class="nv">QF_LIA</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">set-option</span><span class="w"> </span><span class="ss">:produce-abducts</span><span class="w"> </span><span class="nv">true</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-const</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="nv">Int</span><span class="p">)</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nb">&gt;=</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="mi">0</span><span class="p">))</span>
+<span class="p">(</span><span class="nv">get-abduct</span><span class="w"> </span><span class="nv">A</span><span class="w"> </span><span class="p">(</span><span class="nb">&gt;=</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="mi">5</span><span class="p">))</span>
+</pre></div>
+</div>
+</section>
+<section id="tptp-cnf-fof-tff-tf1">
+<h3>TPTP (CNF / FOF / TFF / TF1)<a class="headerlink" href="#tptp-cnf-fof-tff-tf1" title="Link to this heading"></a></h3>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>./build/release/src/helix<span class="w"> </span>--tptp-print-proof<span class="w"> </span>problem.p
+./build/release/src/helix<span class="w"> </span>--tptp-print-model<span class="w"> </span>sat_problem.p
+</pre></div>
+</div>
+</section>
+<section id="craig-interpolation-proofs">
+<h3>Craig Interpolation &amp; Proofs<a class="headerlink" href="#craig-interpolation-proofs" title="Link to this heading"></a></h3>
+<div class="highlight-lisp notranslate"><div class="highlight"><pre><span></span><span class="p">(</span><span class="nv">set-logic</span><span class="w"> </span><span class="nv">QF_LIA</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">set-option</span><span class="w"> </span><span class="ss">:produce-interpolants</span><span class="w"> </span><span class="nv">true</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">set-option</span><span class="w"> </span><span class="ss">:interpolant-check-mode</span><span class="w"> </span><span class="nv">true</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-const</span><span class="w"> </span><span class="nv">a</span><span class="w"> </span><span class="nv">Int</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-const</span><span class="w"> </span><span class="nv">b</span><span class="w"> </span><span class="nv">Int</span><span class="p">)</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nv">!</span><span class="w"> </span><span class="p">(</span><span class="nb">and</span><span class="w"> </span><span class="p">(</span><span class="nb">&gt;=</span><span class="w"> </span><span class="nv">a</span><span class="w"> </span><span class="mi">10</span><span class="p">)</span><span class="w"> </span><span class="p">(</span><span class="nb">=</span><span class="w"> </span><span class="nv">b</span><span class="w"> </span><span class="p">(</span><span class="nb">+</span><span class="w"> </span><span class="nv">a</span><span class="w"> </span><span class="mi">1</span><span class="p">)))</span><span class="w"> </span><span class="ss">:named</span><span class="w"> </span><span class="nv">p1</span><span class="p">))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nv">!</span><span class="w"> </span><span class="p">(</span><span class="nb">&lt;=</span><span class="w"> </span><span class="nv">b</span><span class="w"> </span><span class="mi">5</span><span class="p">)</span><span class="w"> </span><span class="ss">:named</span><span class="w"> </span><span class="nv">p2</span><span class="p">))</span>
+<span class="p">(</span><span class="nv">check-sat</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">get-interpolants</span><span class="w"> </span><span class="nv">p1</span><span class="w"> </span><span class="nv">p2</span><span class="p">)</span>
+</pre></div>
+</div>
+<p>Verify proofs using <code class="docutils literal notranslate"><span class="pre">helix_proofcheck</span></code>:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>./build/release/src/helix_proofcheck<span class="w"> </span>--resolute<span class="w"> </span>--no-oracle<span class="w"> </span>problem.smt2
+./build/release/src/helix_proofcheck<span class="w"> </span>--alethe<span class="w"> </span>problem.smt2
+./build/release/src/helix_proofcheck<span class="w"> </span>--lrat<span class="w"> </span>bv_unsat.smt2
+</pre></div>
+</div>
+</section>
+</section>
+<section id="api-examples">
+<h2>API Examples<a class="headerlink" href="#api-examples" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p><strong>C++ API</strong>: <a class="reference internal" href="../api/cpp.html"><span class="doc">C++ API</span></a> and <code class="docutils literal notranslate"><span class="pre">tests/api/test_cpp_api.cpp</span></code></p></li>
+<li><p><strong>C API</strong>: <a class="reference internal" href="../api/c.html"><span class="doc">C API</span></a> and <code class="docutils literal notranslate"><span class="pre">tests/api/test_c_api.c</span></code></p></li>
+<li><p><strong>Python API</strong>: <a class="reference internal" href="../api/python.html"><span class="doc">Python API</span></a> and <code class="docutils literal notranslate"><span class="pre">tests/api/test_python_api_*.py</span></code></p></li>
+</ul>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="../statistics.html" class="btn btn-neutral float-left" title="Statistics &amp; Phase Timers" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="../theories/theories.html" class="btn btn-neutral float-right" title="Theories, Engines &amp; Frontends Overview" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2027, the authors of Helix.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

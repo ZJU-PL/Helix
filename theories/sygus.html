@@ -1,0 +1,223 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SyGuS, Abduction &amp; find-synth &mdash; Helix 0.1.1 documentation</title>
+      <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../_static/documentation_options.js?v=a58bc63e"></script>
+      <script src="../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../genindex.html" />
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="TPTP Frontend (CNF / FOF / TFF / TF1)" href="tptp.html" />
+    <link rel="prev" title="Quantifiers, Exists-Forall, QSAT &amp; FO Engines" href="quantifiers.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../index.html" class="icon icon-home">
+            Helix
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../installation.html">Installation &amp; Building</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../binary/binary.html">Binary (CLI) Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../api/api.html">API Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../options.html">Options Reference</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proofs/proofs.html">Proof Production &amp; Verification</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../resource-limits.html">Resource Limits &amp; Interruption</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../statistics.html">Statistics &amp; Phase Timers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/examples.html">Examples</a></li>
+<li class="toctree-l1 current"><a class="reference internal" href="theories.html">Theories, Engines &amp; Frontends Overview</a><ul class="current">
+<li class="toctree-l2"><a class="reference internal" href="theories.html#logic-parsing-feature-flags">Logic Parsing &amp; Feature Flags</a></li>
+<li class="toctree-l2 current"><a class="reference internal" href="theories.html#engine-dispatch-overview">Engine Dispatch Overview</a><ul class="current">
+<li class="toctree-l3"><a class="reference internal" href="arithmetic.html">Arithmetic &amp; MCSAT</a></li>
+<li class="toctree-l3"><a class="reference internal" href="bitvectors.html">Bit-Vectors</a></li>
+<li class="toctree-l3"><a class="reference internal" href="floatingpoint.html">Floating-Point Arithmetic</a></li>
+<li class="toctree-l3"><a class="reference internal" href="strings.html">Strings &amp; Regular Languages</a></li>
+<li class="toctree-l3"><a class="reference internal" href="arrays-uf-datatypes.html">UF, Arrays, Datatypes &amp; Finite Fields</a></li>
+<li class="toctree-l3"><a class="reference internal" href="special-relations.html">Special Relations</a></li>
+<li class="toctree-l3"><a class="reference internal" href="quantifiers.html">Quantifiers, Exists-Forall, QSAT &amp; FO Engines</a></li>
+<li class="toctree-l3 current"><a class="current reference internal" href="#">SyGuS, Abduction &amp; <code class="docutils literal notranslate"><span class="pre">find-synth</span></code></a><ul>
+<li class="toctree-l4"><a class="reference internal" href="#running-sygus-scripts">Running SyGuS Scripts</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#architecture-src-sygus">Architecture (<code class="docutils literal notranslate"><span class="pre">src/sygus/</span></code>)</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#supported-find-synth-targets">Supported <code class="docutils literal notranslate"><span class="pre">find-synth</span></code> Targets</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#smt-lib-2-sygus-if-example">SMT-LIB 2 / SyGuS-IF Example</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#apis-options">APIs &amp; Options</a></li>
+</ul>
+</li>
+<li class="toctree-l3"><a class="reference internal" href="tptp.html">TPTP Frontend (CNF / FOF / TFF / TF1)</a></li>
+<li class="toctree-l3"><a class="reference internal" href="interpolation.html">Craig Interpolation</a></li>
+<li class="toctree-l3"><a class="reference internal" href="optimization.html">Optimization (MaxSMT &amp; OMT)</a></li>
+<li class="toctree-l3"><a class="reference internal" href="chc.html">Constrained Horn Clauses (CHC / Horn)</a></li>
+</ul>
+</li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Helix Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proof_milestones.html">Proof Milestones</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../references.html">References &amp; Acknowledgements</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../genindex.html">Index</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../index.html">Helix</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="theories.html">Theories, Engines &amp; Frontends Overview</a></li>
+      <li class="breadcrumb-item active">SyGuS, Abduction &amp; <code class="docutils literal notranslate"><span class="pre">find-synth</span></code></li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="sygus-abduction-find-synth">
+<h1>SyGuS, Abduction &amp; <code class="docutils literal notranslate"><span class="pre">find-synth</span></code><a class="headerlink" href="#sygus-abduction-find-synth" title="Link to this heading"></a></h1>
+<p>Helix includes a full Syntax-Guided Synthesis engine (<code class="docutils literal notranslate"><span class="pre">src/sygus/</span></code>, <code class="docutils literal notranslate"><span class="pre">namespace</span> <span class="pre">helix::sygus</span></code>) supporting <strong>SyGuS-IF 2.1 / 1.0</strong>, <strong>abduction</strong> (<code class="docutils literal notranslate"><span class="pre">get-abduct</span></code> / <code class="docutils literal notranslate"><span class="pre">get-abduct-next</span></code>), <strong>term/rewrite/query synthesis</strong> (<code class="docutils literal notranslate"><span class="pre">find-synth</span></code> / <code class="docutils literal notranslate"><span class="pre">find-synth-next</span></code>), <strong>function inference</strong> (<code class="docutils literal notranslate"><span class="pre">:sygus-inference</span></code>), and <strong>SyGuS-driven quantifier instantiation</strong> (<code class="docutils literal notranslate"><span class="pre">:sygus-inst</span></code>).</p>
+<section id="running-sygus-scripts">
+<h2>Running SyGuS Scripts<a class="headerlink" href="#running-sygus-scripts" title="Link to this heading"></a></h2>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="c1"># Auto-detected for .sl / .sy files, or force explicitly with -sygus / --sygus:</span>
+./build/release/src/helix<span class="w"> </span>-sygus<span class="w"> </span>problem.sl
+
+<span class="c1"># Independently verify every synthesized solution:</span>
+./build/release/src/helix<span class="w"> </span>--check-synth-sol<span class="w"> </span>problem.sl
+
+<span class="c1"># Select AST enumerator backend (auto | fast | smart):</span>
+./build/release/src/helix<span class="w"> </span>--sygus-enum<span class="o">=</span>smart<span class="w"> </span>problem.sl
+</pre></div>
+</div>
+</section>
+<section id="architecture-src-sygus">
+<h2>Architecture (<code class="docutils literal notranslate"><span class="pre">src/sygus/</span></code>)<a class="headerlink" href="#architecture-src-sygus" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">sygus_solver.{hpp,cpp}</span></code>: Top-level SyGuS-IF 2.1 coordinator handling <code class="docutils literal notranslate"><span class="pre">synth-fun</span></code>, <code class="docutils literal notranslate"><span class="pre">synth-inv</span></code>, <code class="docutils literal notranslate"><span class="pre">declare-var</span></code>, <code class="docutils literal notranslate"><span class="pre">constraint</span></code>, <code class="docutils literal notranslate"><span class="pre">assume</span></code>, <code class="docutils literal notranslate"><span class="pre">inv-constraint</span></code>, <code class="docutils literal notranslate"><span class="pre">set-feature</span></code>, incremental <code class="docutils literal notranslate"><span class="pre">push</span></code>/<code class="docutils literal notranslate"><span class="pre">pop</span></code>/<code class="docutils literal notranslate"><span class="pre">reset</span></code>, and the CHC invariant bridge (<code class="docutils literal notranslate"><span class="pre">:sygus-inv-chc</span></code>).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">sygus_grammar*</span></code>: Native CFG grammar representation (<code class="docutils literal notranslate"><span class="pre">sygus_grammar</span></code>), default grammar construction (<code class="docutils literal notranslate"><span class="pre">sygus_grammar_cons</span></code>), and normalization (<code class="docutils literal notranslate"><span class="pre">sygus_grammar_norm</span></code>).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">sygus_enumerator.{hpp,cpp}</span></code> &amp; <code class="docutils literal notranslate"><span class="pre">sygus_smart_enum.{hpp,cpp}</span></code>: Fast bottom-up enumerator and <code class="docutils literal notranslate"><span class="pre">SmartAstEnumerator</span></code> (with associativity/const-fold pruning, Array/FP support, QF logic selection, literal seeds, and automatic <code class="docutils literal notranslate"><span class="pre">AnyConstant</span></code> fallback), selectable via <code class="docutils literal notranslate"><span class="pre">:sygus-enum</span></code> = <code class="docutils literal notranslate"><span class="pre">auto</span></code> | <code class="docutils literal notranslate"><span class="pre">fast</span></code> | <code class="docutils literal notranslate"><span class="pre">smart</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">sygus_cegis.{hpp,cpp}</span></code> &amp; <code class="docutils literal notranslate"><span class="pre">sygus_eval.{hpp,cpp}</span></code> &amp; <code class="docutils literal notranslate"><span class="pre">sygus_rewriter.{hpp,cpp}</span></code>: Arena-free concrete evaluator, extended rewriter, CEGIS loop, and constant repair (<code class="docutils literal notranslate"><span class="pre">:sygus-repair-const</span></code>).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">sygus_pbe.{hpp,cpp}</span></code> &amp; <code class="docutils literal notranslate"><span class="pre">sygus_unif.{hpp,cpp}</span></code>: Programming-by-Examples (PBE) and <code class="docutils literal notranslate"><span class="pre">CegisUnif</span></code> divide-and-conquer unification (including PBE-SLIA and PBE-BV optimizations).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">sygus_single_inv.{hpp,cpp}</span></code> &amp; <code class="docutils literal notranslate"><span class="pre">sygus_reconstruct.{hpp,cpp}</span></code>: Single-invocation solver (<code class="docutils literal notranslate"><span class="pre">SingleInvSolver</span></code>, <code class="docutils literal notranslate"><span class="pre">:sygus-si</span></code>) with CLIA single-inv/multi-fun solving and grammar reconstruction.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">sygus_verifier.{hpp,cpp}</span></code>: Independent solution verification enabled via <code class="docutils literal notranslate"><span class="pre">--check-synth-sol</span></code> / <code class="docutils literal notranslate"><span class="pre">:check-synth-sol</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">cegis_core_connective.{hpp,cpp}</span></code> &amp; <code class="docutils literal notranslate"><span class="pre">sygus_abduct.{hpp,cpp}</span></code>: Abduction engine backing <code class="docutils literal notranslate"><span class="pre">(get-abduct</span> <span class="pre">...)</span></code> / <code class="docutils literal notranslate"><span class="pre">(get-abduct-next)</span></code> with optional soundness verification (<code class="docutils literal notranslate"><span class="pre">--check-abducts</span></code>).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">sygus_sampler.{hpp,cpp}</span></code> &amp; <code class="docutils literal notranslate"><span class="pre">find_synth.{hpp,cpp}</span></code>: Sampling, <code class="docutils literal notranslate"><span class="pre">LazyTrie</span></code>, and <code class="docutils literal notranslate"><span class="pre">CandidateRewriteFilter</span></code> (canonical variable ordering, syntactic subsumption, congruence closure) backing <code class="docutils literal notranslate"><span class="pre">(find-synth</span> <span class="pre">...)</span></code> / <code class="docutils literal notranslate"><span class="pre">(find-synth-next)</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">sygus_inference.{hpp,cpp}</span></code>: Function-synthesis inference for quantified/UF SMT problems (<code class="docutils literal notranslate"><span class="pre">--sygus-inference[=off|try|on]</span></code>).</p></li>
+</ul>
+</section>
+<section id="supported-find-synth-targets">
+<h2>Supported <code class="docutils literal notranslate"><span class="pre">find-synth</span></code> Targets<a class="headerlink" href="#supported-find-synth-targets" title="Link to this heading"></a></h2>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Target Keyword</p></th>
+<th class="head"><p>Purpose</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:enum</span></code></p></td>
+<td><p>Stream canonical grammar terms</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:rewrite</span></code></p></td>
+<td><p>Discover verified non-redundant rewrite identities <code class="docutils literal notranslate"><span class="pre">(=</span> <span class="pre">t1</span> <span class="pre">t2)</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:rewrite_unsound</span></code></p></td>
+<td><p>Test <code class="docutils literal notranslate"><span class="pre">SygusRewriter</span></code> (or a custom rewriter) for unsound rewrites</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">:rewrite_input</span></code></p></td>
+<td><p>Abstract input assertions into per-sort grammars and run <code class="docutils literal notranslate"><span class="pre">:rewrite</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">:query</span></code></p></td>
+<td><p>Synthesize distinct non-trivial SAT/UNSAT candidate formulas</p></td>
+</tr>
+</tbody>
+</table>
+</section>
+<section id="smt-lib-2-sygus-if-example">
+<h2>SMT-LIB 2 / SyGuS-IF Example<a class="headerlink" href="#smt-lib-2-sygus-if-example" title="Link to this heading"></a></h2>
+<div class="highlight-lisp notranslate"><div class="highlight"><pre><span></span><span class="p">(</span><span class="nv">set-logic</span><span class="w"> </span><span class="nv">LIA</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">synth-fun</span><span class="w"> </span><span class="nv">max2</span><span class="w"> </span><span class="p">((</span><span class="nv">x</span><span class="w"> </span><span class="nv">Int</span><span class="p">)</span><span class="w"> </span><span class="p">(</span><span class="nv">y</span><span class="w"> </span><span class="nv">Int</span><span class="p">))</span><span class="w"> </span><span class="nv">Int</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-var</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="nv">Int</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-var</span><span class="w"> </span><span class="nv">y</span><span class="w"> </span><span class="nv">Int</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">constraint</span><span class="w"> </span><span class="p">(</span><span class="nb">&gt;=</span><span class="w"> </span><span class="p">(</span><span class="nv">max2</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="nv">y</span><span class="p">)</span><span class="w"> </span><span class="nv">x</span><span class="p">))</span>
+<span class="p">(</span><span class="nv">constraint</span><span class="w"> </span><span class="p">(</span><span class="nb">&gt;=</span><span class="w"> </span><span class="p">(</span><span class="nv">max2</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="nv">y</span><span class="p">)</span><span class="w"> </span><span class="nv">y</span><span class="p">))</span>
+<span class="p">(</span><span class="nv">constraint</span><span class="w"> </span><span class="p">(</span><span class="nb">or</span><span class="w"> </span><span class="p">(</span><span class="nb">=</span><span class="w"> </span><span class="p">(</span><span class="nv">max2</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="nv">y</span><span class="p">)</span><span class="w"> </span><span class="nv">x</span><span class="p">)</span><span class="w"> </span><span class="p">(</span><span class="nb">=</span><span class="w"> </span><span class="p">(</span><span class="nv">max2</span><span class="w"> </span><span class="nv">x</span><span class="w"> </span><span class="nv">y</span><span class="p">)</span><span class="w"> </span><span class="nv">y</span><span class="p">)))</span>
+<span class="p">(</span><span class="nv">check-synth</span><span class="p">)</span>
+</pre></div>
+</div>
+</section>
+<section id="apis-options">
+<h2>APIs &amp; Options<a class="headerlink" href="#apis-options" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p><strong>C API</strong>: <code class="docutils literal notranslate"><span class="pre">Helix_mk_sygus</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_mk_sygus_grammar</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_solver_get_abduct</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_solver_get_abduct_next</span></code> (see <a class="reference internal" href="../api/c.html"><span class="doc">C API</span></a>).</p></li>
+<li><p><strong>C++ API</strong>: <code class="docutils literal notranslate"><span class="pre">helix::sygus</span></code>, <code class="docutils literal notranslate"><span class="pre">helix::sygus_grammar</span></code>, <code class="docutils literal notranslate"><span class="pre">helix::solver::get_abduct</span></code> (see <a class="reference internal" href="../api/cpp.html"><span class="doc">C++ API</span></a>).</p></li>
+<li><p><strong>Python API</strong>: <code class="docutils literal notranslate"><span class="pre">hx.SyGuS</span></code>, <code class="docutils literal notranslate"><span class="pre">hx.SyGuSGrammar</span></code>, <code class="docutils literal notranslate"><span class="pre">Solver.abduct</span></code> / <code class="docutils literal notranslate"><span class="pre">Solver.abduct_next</span></code> (see <a class="reference internal" href="../api/python.html"><span class="doc">Python API</span></a>).</p></li>
+<li><p><strong>Options</strong>: See the <strong>SyGuS, Abduction &amp; SyGuS-Inst</strong> section of <a class="reference internal" href="../options.html"><span class="doc">Options Reference</span></a> for all 21 <code class="docutils literal notranslate"><span class="pre">:sygus-*</span></code>, <code class="docutils literal notranslate"><span class="pre">:check-synth-sol</span></code>, <code class="docutils literal notranslate"><span class="pre">:produce-abducts</span></code>, and <code class="docutils literal notranslate"><span class="pre">:check-abducts</span></code> options.</p></li>
+</ul>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="quantifiers.html" class="btn btn-neutral float-left" title="Quantifiers, Exists-Forall, QSAT &amp; FO Engines" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="tptp.html" class="btn btn-neutral float-right" title="TPTP Frontend (CNF / FOF / TFF / TF1)" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2027, the authors of Helix.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

@@ -1,0 +1,225 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="./">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Helix Documentation &mdash; Helix 0.1.1 documentation</title>
+      <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="_static/jquery.js?v=5d32c60e"></script>
+      <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="_static/documentation_options.js?v=a58bc63e"></script>
+      <script src="_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="genindex.html" />
+    <link rel="search" title="Search" href="search.html" />
+    <link rel="next" title="Installation &amp; Building" href="installation.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="#" class="icon icon-home">
+            Helix
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul>
+<li class="toctree-l1"><a class="reference internal" href="installation.html">Installation &amp; Building</a></li>
+<li class="toctree-l1"><a class="reference internal" href="binary/binary.html">Binary (CLI) Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="api/api.html">API Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="options.html">Options Reference</a></li>
+<li class="toctree-l1"><a class="reference internal" href="proofs/proofs.html">Proof Production &amp; Verification</a></li>
+<li class="toctree-l1"><a class="reference internal" href="resource-limits.html">Resource Limits &amp; Interruption</a></li>
+<li class="toctree-l1"><a class="reference internal" href="statistics.html">Statistics &amp; Phase Timers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="examples/examples.html">Examples</a></li>
+<li class="toctree-l1"><a class="reference internal" href="theories/theories.html">Theories, Engines &amp; Frontends Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="architecture.html">Helix Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="proof_milestones.html">Proof Milestones</a></li>
+<li class="toctree-l1"><a class="reference internal" href="references.html">References &amp; Acknowledgements</a></li>
+<li class="toctree-l1"><a class="reference internal" href="genindex.html">Index</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="#">Helix</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="#" class="icon icon-home" aria-label="Home"></a></li>
+      <li class="breadcrumb-item active">Helix Documentation</li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="helix-documentation">
+<h1>Helix Documentation<a class="headerlink" href="#helix-documentation" title="Link to this heading"></a></h1>
+<p><strong>Helix</strong> is a modern C++20 automatic theorem prover for Satisfiability Modulo
+Theories (SMT) combining a full CDCL(T) engine, an independent Bit-Vector and
+Floating-Point stack, an independent LibPoly-backed MCSAT engine for nonlinear
+arithmetic and finite fields (<code class="docutils literal notranslate"><span class="pre">QF_FF</span></code>), a native Strings &amp; Regular Languages
+solver, a Syntax-Guided Synthesis (SyGuS-IF 2.1) &amp; abduction engine, standalone
+first-order ATP engines (Superposition + AVATAR, Finite Model Building, and
+structural/functional/integer Induction), a TPTP (CNF/FOF/TFF/TF1) frontend, a
+Constrained Horn Clause (CHC) engine, Optimization Modulo Theories (MaxSMT/OMT),
+Craig interpolation, and checkable proofs (Resolute, Alethe, and LRAT).</p>
+<p>This documentation provides guides and references for using Helix, structured
+similarly to the <a class="reference external" href="https://cvc5.github.io/docs/latest/index.html">cvc5 documentation</a>.</p>
+<section id="table-of-contents">
+<h2>Table of Contents<a class="headerlink" href="#table-of-contents" title="Link to this heading"></a></h2>
+<div class="toctree-wrapper compound">
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="installation.html">Installation &amp; Building</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="installation.html#requirements">Requirements</a></li>
+<li class="toctree-l2"><a class="reference internal" href="installation.html#quick-build-cmake-presets">Quick Build (CMake Presets)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="installation.html#custom-dependency-prefixes-offline-builds">Custom Dependency Prefixes &amp; Offline Builds</a></li>
+<li class="toctree-l2"><a class="reference internal" href="installation.html#cmake-build-options">CMake Build Options</a></li>
+<li class="toctree-l2"><a class="reference internal" href="installation.html#installing-consuming-via-cmake">Installing &amp; Consuming via CMake</a></li>
+<li class="toctree-l2"><a class="reference internal" href="installation.html#installing-the-python-package">Installing the Python Package</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="binary/binary.html">Binary (CLI) Documentation</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="binary/binary.html#invocation">Invocation</a></li>
+<li class="toctree-l2"><a class="reference internal" href="binary/binary.html#supported-input-languages-formats">Supported Input Languages &amp; Formats</a></li>
+<li class="toctree-l2"><a class="reference internal" href="binary/binary.html#command-line-options">Command-Line Options</a></li>
+<li class="toctree-l2"><a class="reference internal" href="binary/binary.html#supported-smt-lib-2-commands">Supported SMT-LIB 2 Commands</a></li>
+<li class="toctree-l2"><a class="reference internal" href="binary/binary.html#supported-get-info-keys">Supported <code class="docutils literal notranslate"><span class="pre">get-info</span></code> Keys</a></li>
+<li class="toctree-l2"><a class="reference internal" href="binary/binary.html#staged-portfolio-driver-use-portfolio">Staged Portfolio Driver (<code class="docutils literal notranslate"><span class="pre">--use-portfolio</span></code>)</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="api/api.html">API Documentation</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="api/api.html#architecture-of-the-apis">Architecture of the APIs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="api/api.html#thread-safety-contract">Thread-Safety Contract</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="options.html">Options Reference</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="options.html#output-diagnostics-limits">Output, Diagnostics &amp; Limits</a></li>
+<li class="toctree-l2"><a class="reference internal" href="options.html#production-verification-interactive-modes">Production, Verification &amp; Interactive Modes</a></li>
+<li class="toctree-l2"><a class="reference internal" href="options.html#proofs">Proofs</a></li>
+<li class="toctree-l2"><a class="reference internal" href="options.html#core-cdcl-t-preprocessing-logic">Core CDCL(T), Preprocessing &amp; Logic</a></li>
+<li class="toctree-l2"><a class="reference internal" href="options.html#sat-backends-bit-vector-stack">SAT Backends (Bit-Vector Stack)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="options.html#quantifiers-exists-forall-qsat">Quantifiers, Exists-Forall &amp; QSAT</a></li>
+<li class="toctree-l2"><a class="reference internal" href="options.html#mcsat-nonlinear-arithmetic">MCSAT (Nonlinear Arithmetic)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="options.html#strings-regular-languages">Strings &amp; Regular Languages</a></li>
+<li class="toctree-l2"><a class="reference internal" href="options.html#optimization-maxsmt-omt">Optimization (MaxSMT &amp; OMT)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="options.html#constrained-horn-clauses-chc-horn">Constrained Horn Clauses (CHC / Horn)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="options.html#sygus-abduction-sygus-inst">SyGuS, Abduction &amp; SyGuS-Inst</a></li>
+<li class="toctree-l2"><a class="reference internal" href="options.html#standalone-quantified-first-order-engines">Standalone Quantified &amp; First-Order Engines</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="proofs/proofs.html">Proof Production &amp; Verification</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="proofs/proofs.html#proof-modes-simplification">Proof Modes &amp; Simplification</a></li>
+<li class="toctree-l2"><a class="reference internal" href="proofs/proofs.html#standalone-proof-checker-helix-proofcheck">Standalone Proof Checker (<code class="docutils literal notranslate"><span class="pre">helix_proofcheck</span></code>)</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="resource-limits.html">Resource Limits &amp; Interruption</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="resource-limits.html#wall-clock-timeout-timeout">Wall-Clock Timeout (<code class="docutils literal notranslate"><span class="pre">:timeout</span></code>)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="resource-limits.html#reproducible-resource-limit-reproducible-resource-limit">Reproducible Resource Limit (<code class="docutils literal notranslate"><span class="pre">:reproducible-resource-limit</span></code>)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="resource-limits.html#os-signal-handling-signalhandler">OS Signal Handling (<code class="docutils literal notranslate"><span class="pre">SignalHandler</span></code>)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="resource-limits.html#cross-thread-cancellation-apis">Cross-Thread Cancellation (APIs)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="resource-limits.html#summary-of-reason-unknown-values">Summary of <code class="docutils literal notranslate"><span class="pre">:reason-unknown</span></code> Values</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="statistics.html">Statistics &amp; Phase Timers</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="statistics.html#viewing-statistics">Viewing Statistics</a></li>
+<li class="toctree-l2"><a class="reference internal" href="statistics.html#timer-modes">Timer Modes</a></li>
+<li class="toctree-l2"><a class="reference internal" href="statistics.html#registered-phase-states">Registered Phase States</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="examples/examples.html">Examples</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="examples/examples.html#smt-lib-2-examples">SMT-LIB 2 Examples</a></li>
+<li class="toctree-l2"><a class="reference internal" href="examples/examples.html#api-examples">API Examples</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="theories/theories.html">Theories, Engines &amp; Frontends Overview</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="theories/theories.html#logic-parsing-feature-flags">Logic Parsing &amp; Feature Flags</a></li>
+<li class="toctree-l2"><a class="reference internal" href="theories/theories.html#engine-dispatch-overview">Engine Dispatch Overview</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="architecture.html">Helix Architecture</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="architecture.html#strictly-acyclic-static-sub-libraries">Strictly-Acyclic Static Sub-Libraries</a></li>
+<li class="toctree-l2"><a class="reference internal" href="architecture.html#major-solver-engines">Major Solver Engines</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="proof_milestones.html">Proof Milestones</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="proof_milestones.html#m0-non-bv-native-resolute-parity-with-smtinterpol-done">M0. Non-BV native Resolute parity with SMTInterpol (done)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="proof_milestones.html#m1-remaining-non-bv-native-gaps">M1. Remaining non-BV native gaps</a></li>
+<li class="toctree-l2"><a class="reference internal" href="proof_milestones.html#m2-hole-free-non-bv-alethe-export">M2. Hole-free non-BV Alethe export</a></li>
+<li class="toctree-l2"><a class="reference internal" href="proof_milestones.html#m3-external-checking-carcara-lean-isabelle">M3. External checking (Carcara, Lean/Isabelle)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="proof_milestones.html#m4-bit-vector-proof-backend-qf-bv-lrat-done-abv-ufbv-open">M4. Bit-vector proof backend (<code class="docutils literal notranslate"><span class="pre">QF_BV</span></code> LRAT done; <code class="docutils literal notranslate"><span class="pre">ABV</span></code>/<code class="docutils literal notranslate"><span class="pre">UFBV</span></code> open)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="proof_milestones.html#m5-other-theories-long-term">M5. Other theories (long-term)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="proof_milestones.html#m6-checker-tcb-size-and-ci">M6. Checker TCB, size, and CI</a></li>
+<li class="toctree-l2"><a class="reference internal" href="proof_milestones.html#summary">Summary</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="references.html">References &amp; Acknowledgements</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="references.html#upstream-projects-algorithmic-inspirations">Upstream Projects &amp; Algorithmic Inspirations</a></li>
+<li class="toctree-l2"><a class="reference internal" href="references.html#bundled-external-libraries">Bundled &amp; External Libraries</a></li>
+<li class="toctree-l2"><a class="reference internal" href="references.html#external-regression-suites-tests-regress">External Regression Suites (<code class="docutils literal notranslate"><span class="pre">tests/regress/</span></code>)</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="genindex.html">Index</a></li>
+</ul>
+</div>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="installation.html" class="btn btn-neutral float-right" title="Installation &amp; Building" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2027, the authors of Helix.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

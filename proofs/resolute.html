@@ -1,0 +1,187 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Native Resolute Proofs &mdash; Helix 0.1.1 documentation</title>
+      <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../_static/documentation_options.js?v=a58bc63e"></script>
+      <script src="../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../genindex.html" />
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="Proof Format: Alethe" href="alethe.html" />
+    <link rel="prev" title="Proof Production &amp; Verification" href="proofs.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../index.html" class="icon icon-home">
+            Helix
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../installation.html">Installation &amp; Building</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../binary/binary.html">Binary (CLI) Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../api/api.html">API Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../options.html">Options Reference</a></li>
+<li class="toctree-l1 current"><a class="reference internal" href="proofs.html">Proof Production &amp; Verification</a><ul class="current">
+<li class="toctree-l2"><a class="reference internal" href="proofs.html#proof-modes-simplification">Proof Modes &amp; Simplification</a></li>
+<li class="toctree-l2 current"><a class="reference internal" href="proofs.html#standalone-proof-checker-helix-proofcheck">Standalone Proof Checker (<code class="docutils literal notranslate"><span class="pre">helix_proofcheck</span></code>)</a><ul class="current">
+<li class="toctree-l3 current"><a class="current reference internal" href="#">Native Resolute Proofs</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="#generating-checking">Generating &amp; Checking</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#rule-categories">Rule Categories</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#proof-simplification">Proof Simplification</a></li>
+</ul>
+</li>
+<li class="toctree-l3"><a class="reference internal" href="alethe.html">Proof Format: Alethe</a></li>
+<li class="toctree-l3"><a class="reference internal" href="lrat.html">Proof Format: LRAT (Bit-Vectors)</a></li>
+</ul>
+</li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="../resource-limits.html">Resource Limits &amp; Interruption</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../statistics.html">Statistics &amp; Phase Timers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/examples.html">Examples</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../theories/theories.html">Theories, Engines &amp; Frontends Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Helix Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proof_milestones.html">Proof Milestones</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../references.html">References &amp; Acknowledgements</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../genindex.html">Index</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../index.html">Helix</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="proofs.html">Proof Production &amp; Verification</a></li>
+      <li class="breadcrumb-item active">Native Resolute Proofs</li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="native-resolute-proofs">
+<h1>Native Resolute Proofs<a class="headerlink" href="#native-resolute-proofs" title="Link to this heading"></a></h1>
+<p>Helix’s native proof calculus is <strong>Resolute</strong> (implemented in <code class="docutils literal notranslate"><span class="pre">src/proof/resolute_rules.{hpp,cpp}</span></code>, split into <code class="docutils literal notranslate"><span class="pre">resolute_rules_prop.cpp</span></code>, <code class="docutils literal notranslate"><span class="pre">resolute_rules_arith.cpp</span></code>, and <code class="docutils literal notranslate"><span class="pre">resolute_rules_theory.cpp</span></code>), inspired by <a class="reference external" href="https://github.com/ultimate-pa/smtinterpol">SMTInterpol</a>’s Resolute format.</p>
+<section id="generating-checking">
+<h2>Generating &amp; Checking<a class="headerlink" href="#generating-checking" title="Link to this heading"></a></h2>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>./build/release/src/helix<span class="w"> </span>-q<span class="w"> </span>-o<span class="w"> </span>produce-proofs<span class="o">=</span><span class="nb">true</span><span class="w"> </span>-o<span class="w"> </span>proof-level<span class="o">=</span>FULL<span class="w"> </span>input.smt2
+./build/release/src/helix_proofcheck<span class="w"> </span>--resolute<span class="w"> </span>--no-oracle<span class="w"> </span>input.smt2
+</pre></div>
+</div>
+<p>In strict mode (<code class="docutils literal notranslate"><span class="pre">--no-oracle</span></code>), <code class="docutils literal notranslate"><span class="pre">ResoluteChecker</span></code>:</p>
+<ul class="simple">
+<li><p>Verifies provenance of every <code class="docutils literal notranslate"><span class="pre">assume</span></code> step against the input assertions and assumptions (and records auxiliary definitions such as <code class="docutils literal notranslate"><span class="pre">&#64;ite.*</span></code>, <code class="docutils literal notranslate"><span class="pre">&#64;to_int.*</span></code>, <code class="docutils literal notranslate"><span class="pre">&#64;div.*</span></code>).</p></li>
+<li><p>Rejects any <code class="docutils literal notranslate"><span class="pre">:oracle</span></code> step.</p></li>
+<li><p>Checks algebraic arithmetic axioms (<code class="docutils literal notranslate"><span class="pre">:farkas</span></code>, <code class="docutils literal notranslate"><span class="pre">:poly+</span></code>, <code class="docutils literal notranslate"><span class="pre">:poly*</span></code>, <code class="docutils literal notranslate"><span class="pre">:divisible-lcm</span></code>, <code class="docutils literal notranslate"><span class="pre">:to_int-*</span></code>, <code class="docutils literal notranslate"><span class="pre">:div-*</span></code>, <code class="docutils literal notranslate"><span class="pre">:mod-def</span></code>) with exact rational/integer arithmetic.</p></li>
+<li><p>Walks the DAG bottom-up iteratively (avoiding recursion depth limits on deep proofs).</p></li>
+</ul>
+</section>
+<section id="rule-categories">
+<h2>Rule Categories<a class="headerlink" href="#rule-categories" title="Link to this heading"></a></h2>
+<p>Exact rule names registered in <code class="docutils literal notranslate"><span class="pre">src/proof/resolute_rules*.cpp</span></code>:</p>
+<section id="structural-rules">
+<h3>Structural Rules<a class="headerlink" href="#structural-rules" title="Link to this heading"></a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">assume</span></code>, <code class="docutils literal notranslate"><span class="pre">res</span></code>, <code class="docutils literal notranslate"><span class="pre">axiom</span></code>, <code class="docutils literal notranslate"><span class="pre">:oracle</span></code></p>
+</section>
+<section id="core-boolean-equality-quantifier-rules">
+<h3>Core Boolean, Equality &amp; Quantifier Rules<a class="headerlink" href="#core-boolean-equality-quantifier-rules" title="Link to this heading"></a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">:false-</span></code>, <code class="docutils literal notranslate"><span class="pre">:true+</span></code>, <code class="docutils literal notranslate"><span class="pre">:not+</span></code>, <code class="docutils literal notranslate"><span class="pre">:not-</span></code>, <code class="docutils literal notranslate"><span class="pre">:or+</span></code>, <code class="docutils literal notranslate"><span class="pre">:or-</span></code>, <code class="docutils literal notranslate"><span class="pre">:and+</span></code>, <code class="docutils literal notranslate"><span class="pre">:and-</span></code>, <code class="docutils literal notranslate"><span class="pre">:=&gt;+</span></code>, <code class="docutils literal notranslate"><span class="pre">:=&gt;-</span></code>, <code class="docutils literal notranslate"><span class="pre">:=+1</span></code>, <code class="docutils literal notranslate"><span class="pre">:=+2</span></code>, <code class="docutils literal notranslate"><span class="pre">:=-1</span></code>, <code class="docutils literal notranslate"><span class="pre">:=-2</span></code>, <code class="docutils literal notranslate"><span class="pre">:xor+</span></code>, <code class="docutils literal notranslate"><span class="pre">:xor-</span></code>, <code class="docutils literal notranslate"><span class="pre">:forall+</span></code>, <code class="docutils literal notranslate"><span class="pre">:forall-</span></code>, <code class="docutils literal notranslate"><span class="pre">:exists+</span></code>, <code class="docutils literal notranslate"><span class="pre">:exists-</span></code>, <code class="docutils literal notranslate"><span class="pre">:=+</span></code>, <code class="docutils literal notranslate"><span class="pre">:=-</span></code>, <code class="docutils literal notranslate"><span class="pre">:distinct+</span></code>, <code class="docutils literal notranslate"><span class="pre">:distinct-</span></code>, <code class="docutils literal notranslate"><span class="pre">:ite1</span></code>, <code class="docutils literal notranslate"><span class="pre">:ite2</span></code>, <code class="docutils literal notranslate"><span class="pre">:refl</span></code>, <code class="docutils literal notranslate"><span class="pre">:symm</span></code>, <code class="docutils literal notranslate"><span class="pre">:trans</span></code>, <code class="docutils literal notranslate"><span class="pre">:cong</span></code>, <code class="docutils literal notranslate"><span class="pre">:expand</span></code>, <code class="docutils literal notranslate"><span class="pre">:del!</span></code></p>
+</section>
+<section id="arithmetic-rules">
+<h3>Arithmetic Rules<a class="headerlink" href="#arithmetic-rules" title="Link to this heading"></a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">:trichotomy</span></code>, <code class="docutils literal notranslate"><span class="pre">:total</span></code>, <code class="docutils literal notranslate"><span class="pre">:total-int</span></code>, <code class="docutils literal notranslate"><span class="pre">:farkas</span></code>, <code class="docutils literal notranslate"><span class="pre">:mulpos</span></code>, <code class="docutils literal notranslate"><span class="pre">:to_int-high</span></code>, <code class="docutils literal notranslate"><span class="pre">:to_int-low</span></code>, <code class="docutils literal notranslate"><span class="pre">:/def</span></code>, <code class="docutils literal notranslate"><span class="pre">:poly+</span></code>, <code class="docutils literal notranslate"><span class="pre">:poly*</span></code>, <code class="docutils literal notranslate"><span class="pre">:to_real-def</span></code>, <code class="docutils literal notranslate"><span class="pre">:div-low</span></code>, <code class="docutils literal notranslate"><span class="pre">:div-high</span></code>, <code class="docutils literal notranslate"><span class="pre">:mod-def</span></code>, <code class="docutils literal notranslate"><span class="pre">:divisible-lcm</span></code></p>
+</section>
+<section id="array-rules-including-weak-equivalence">
+<h3>Array Rules (including Weak Equivalence)<a class="headerlink" href="#array-rules-including-weak-equivalence" title="Link to this heading"></a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">:selectstore1</span></code>, <code class="docutils literal notranslate"><span class="pre">:selectstore2</span></code>, <code class="docutils literal notranslate"><span class="pre">:extdiff</span></code>, <code class="docutils literal notranslate"><span class="pre">:const</span></code>, <code class="docutils literal notranslate"><span class="pre">:const-weakeq</span></code>, <code class="docutils literal notranslate"><span class="pre">:read-over-weakeq</span></code>, <code class="docutils literal notranslate"><span class="pre">:read-const-weakeq</span></code>, <code class="docutils literal notranslate"><span class="pre">:weakeq-ext</span></code></p>
+</section>
+<section id="algebraic-datatype-rules">
+<h3>Algebraic Datatype Rules<a class="headerlink" href="#algebraic-datatype-rules" title="Link to this heading"></a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">:dt-project</span></code>, <code class="docutils literal notranslate"><span class="pre">:dt-cons</span></code>, <code class="docutils literal notranslate"><span class="pre">:dt-test+</span></code>, <code class="docutils literal notranslate"><span class="pre">:dt-test-</span></code>, <code class="docutils literal notranslate"><span class="pre">:dt-exhaust</span></code>, <code class="docutils literal notranslate"><span class="pre">:dt-acyclic</span></code>, <code class="docutils literal notranslate"><span class="pre">:dt-match</span></code></p>
+</section>
+<section id="bit-vector-int-bv-bridge-rules">
+<h3>Bit-Vector / Int-BV Bridge Rules<a class="headerlink" href="#bit-vector-int-bv-bridge-rules" title="Link to this heading"></a></h3>
+<p><code class="docutils literal notranslate"><span class="pre">:bvconst</span></code>, <code class="docutils literal notranslate"><span class="pre">:bvliteral</span></code>, <code class="docutils literal notranslate"><span class="pre">:int2ubv2int</span></code>, <code class="docutils literal notranslate"><span class="pre">:int2sbv2int</span></code>, <code class="docutils literal notranslate"><span class="pre">:ubv2int2bv</span></code>, <code class="docutils literal notranslate"><span class="pre">:pow2const</span></code>, <code class="docutils literal notranslate"><span class="pre">:pow2add</span></code>, <code class="docutils literal notranslate"><span class="pre">:log2low</span></code>, <code class="docutils literal notranslate"><span class="pre">:log2high</span></code>, <code class="docutils literal notranslate"><span class="pre">:&amp;flat</span></code>, <code class="docutils literal notranslate"><span class="pre">:&amp;shift</span></code>, <code class="docutils literal notranslate"><span class="pre">:&amp;split</span></code>, <code class="docutils literal notranslate"><span class="pre">:&amp;bound</span></code>, <code class="docutils literal notranslate"><span class="pre">:&amp;nonneg</span></code></p>
+</section>
+</section>
+<section id="proof-simplification">
+<h2>Proof Simplification<a class="headerlink" href="#proof-simplification" title="Link to this heading"></a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">ProofSimplifier</span></code> (<code class="docutils literal notranslate"><span class="pre">src/proof/proof_simplifier.{hpp,cpp}</span></code>) implements:</p>
+<ul class="simple">
+<li><p><strong>RecyclePivots</strong> (<code class="docutils literal notranslate"><span class="pre">RPI</span></code>): eliminates redundant resolution pivots (including quantifier leaves).</p></li>
+<li><p><strong>LowerUnits</strong> (<code class="docutils literal notranslate"><span class="pre">LU</span></code>): lifts unit clauses earlier in the DAG.</p></li>
+<li><p><strong>DAG CSE</strong>: shares repeated sub-proofs.</p></li>
+</ul>
+<p>Select a pipeline via <code class="docutils literal notranslate"><span class="pre">:proof-transformation</span></code> (<code class="docutils literal notranslate"><span class="pre">NONE</span></code>, <code class="docutils literal notranslate"><span class="pre">LU</span></code>, <code class="docutils literal notranslate"><span class="pre">RPI</span></code>, <code class="docutils literal notranslate"><span class="pre">RPI_LU</span></code>, <code class="docutils literal notranslate"><span class="pre">LU_RPI</span></code>).</p>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="proofs.html" class="btn btn-neutral float-left" title="Proof Production &amp; Verification" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="alethe.html" class="btn btn-neutral float-right" title="Proof Format: Alethe" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2027, the authors of Helix.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

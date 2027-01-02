@@ -1,0 +1,250 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="./">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Helix Architecture &mdash; Helix 0.1.1 documentation</title>
+      <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="_static/jquery.js?v=5d32c60e"></script>
+      <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="_static/documentation_options.js?v=a58bc63e"></script>
+      <script src="_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="genindex.html" />
+    <link rel="search" title="Search" href="search.html" />
+    <link rel="next" title="Proof Milestones" href="proof_milestones.html" />
+    <link rel="prev" title="Constrained Horn Clauses (CHC / Horn)" href="theories/chc.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="index.html" class="icon icon-home">
+            Helix
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="installation.html">Installation &amp; Building</a></li>
+<li class="toctree-l1"><a class="reference internal" href="binary/binary.html">Binary (CLI) Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="api/api.html">API Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="options.html">Options Reference</a></li>
+<li class="toctree-l1"><a class="reference internal" href="proofs/proofs.html">Proof Production &amp; Verification</a></li>
+<li class="toctree-l1"><a class="reference internal" href="resource-limits.html">Resource Limits &amp; Interruption</a></li>
+<li class="toctree-l1"><a class="reference internal" href="statistics.html">Statistics &amp; Phase Timers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="examples/examples.html">Examples</a></li>
+<li class="toctree-l1"><a class="reference internal" href="theories/theories.html">Theories, Engines &amp; Frontends Overview</a></li>
+<li class="toctree-l1 current"><a class="current reference internal" href="#">Helix Architecture</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="#strictly-acyclic-static-sub-libraries">Strictly-Acyclic Static Sub-Libraries</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#major-solver-engines">Major Solver Engines</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="proof_milestones.html">Proof Milestones</a></li>
+<li class="toctree-l1"><a class="reference internal" href="references.html">References &amp; Acknowledgements</a></li>
+<li class="toctree-l1"><a class="reference internal" href="genindex.html">Index</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="index.html">Helix</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="index.html" class="icon icon-home" aria-label="Home"></a></li>
+      <li class="breadcrumb-item active">Helix Architecture</li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="helix-architecture">
+<h1>Helix Architecture<a class="headerlink" href="#helix-architecture" title="Link to this heading"></a></h1>
+<p>Helix uses a multi-engine SMT, synthesis, and first-order ATP architecture behind unified front-ends (<code class="docutils literal notranslate"><span class="pre">src/smtlib2/</span></code>, <code class="docutils literal notranslate"><span class="pre">src/tptp/</span></code>, <code class="docutils literal notranslate"><span class="pre">src/dimacs/</span></code>, <code class="docutils literal notranslate"><span class="pre">src/opt/opt_parse.*</span></code>, plus the staged C++ <code class="docutils literal notranslate"><span class="pre">PortfolioDriver</span></code>) and C/C++/Python APIs (<code class="docutils literal notranslate"><span class="pre">include/helix/</span></code>, <code class="docutils literal notranslate"><span class="pre">src/api/</span></code>, <code class="docutils literal notranslate"><span class="pre">src/api/python/helix/</span></code>).</p>
+<section id="strictly-acyclic-static-sub-libraries">
+<h2>Strictly-Acyclic Static Sub-Libraries<a class="headerlink" href="#strictly-acyclic-static-sub-libraries" title="Link to this heading"></a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">src/CMakeLists.txt</span></code> decomposes the core into 10 strictly-acyclic static sub-libraries linked under the umbrella target <code class="docutils literal notranslate"><span class="pre">helix_core</span></code> (<code class="docutils literal notranslate"><span class="pre">Helix::core</span></code>), decoupled through type-erased <code class="docutils literal notranslate"><span class="pre">ErasedEngineSlot</span></code> handles and the <code class="docutils literal notranslate"><span class="pre">SideEngineHooks</span></code> dispatch table (<code class="docutils literal notranslate"><span class="pre">src/smtlib2/side_engine_hooks.{hpp,cpp}</span></code>, registered by <code class="docutils literal notranslate"><span class="pre">src/smtlib2/side_engine_registry.cpp</span></code>):</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Target</p></th>
+<th class="head"><p>Depends On</p></th>
+<th class="head"><p>Contents</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">helix_cdcl</span></code> (<code class="docutils literal notranslate"><span class="pre">Helix::cdcl</span></code>)</p></td>
+<td><p>CaDiCaL, GMP, optional LibPoly/MPFR/Kissat/CMS</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">logic/</span></code>, <code class="docutils literal notranslate"><span class="pre">option/</span></code>, <code class="docutils literal notranslate"><span class="pre">dpll/</span></code>, <code class="docutils literal notranslate"><span class="pre">sat/</span></code>, <code class="docutils literal notranslate"><span class="pre">convert/</span></code>, <code class="docutils literal notranslate"><span class="pre">theory/</span></code> (including <code class="docutils literal notranslate"><span class="pre">nl/</span></code>), <code class="docutils literal notranslate"><span class="pre">model/</span></code>, <code class="docutils literal notranslate"><span class="pre">mcsat/</span></code>, <code class="docutils literal notranslate"><span class="pre">proof/</span></code>, <code class="docutils literal notranslate"><span class="pre">interpolate/</span></code>, <code class="docutils literal notranslate"><span class="pre">util/</span></code>, <code class="docutils literal notranslate"><span class="pre">smtlib2/</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">helix_fmb</span></code> (<code class="docutils literal notranslate"><span class="pre">Helix::fmb</span></code>)</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">helix_cdcl</span></code></p></td>
+<td><p>Standalone Finite Model Builder (<code class="docutils literal notranslate"><span class="pre">src/fmb/</span></code>)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">helix_ef</span></code> (<code class="docutils literal notranslate"><span class="pre">Helix::ef</span></code>)</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">helix_cdcl</span></code></p></td>
+<td><p>Exists-Forall CEGAR &amp; QSAT solvers (<code class="docutils literal notranslate"><span class="pre">src/exists_forall/</span></code>)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">helix_opt</span></code> (<code class="docutils literal notranslate"><span class="pre">Helix::opt</span></code>)</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">helix_cdcl</span></code></p></td>
+<td><p>MaxSMT / OMT engine and WCNF/OPB/LP parsers (<code class="docutils literal notranslate"><span class="pre">src/opt/</span></code>)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">helix_chc</span></code> (<code class="docutils literal notranslate"><span class="pre">Helix::chc</span></code>)</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">helix_cdcl</span></code>, <code class="docutils literal notranslate"><span class="pre">helix_opt</span></code></p></td>
+<td><p>Constrained Horn Clause portfolio (<code class="docutils literal notranslate"><span class="pre">src/chc/</span></code>)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">helix_sygus</span></code> (<code class="docutils literal notranslate"><span class="pre">Helix::sygus</span></code>)</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">helix_cdcl</span></code>, <code class="docutils literal notranslate"><span class="pre">helix_chc</span></code></p></td>
+<td><p>SyGuS-IF 2.1 synthesis, abduction, <code class="docutils literal notranslate"><span class="pre">find-synth</span></code>, <code class="docutils literal notranslate"><span class="pre">:sygus-inference</span></code> (<code class="docutils literal notranslate"><span class="pre">src/sygus/</span></code>)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">helix_induct</span></code> (<code class="docutils literal notranslate"><span class="pre">Helix::induct</span></code>)</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">helix_cdcl</span></code></p></td>
+<td><p>Structural, functional, and integer induction (<code class="docutils literal notranslate"><span class="pre">src/induct/</span></code>)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">helix_fo</span></code> (<code class="docutils literal notranslate"><span class="pre">Helix::fo</span></code>)</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">helix_cdcl</span></code></p></td>
+<td><p>First-order Superposition + AVATAR (<code class="docutils literal notranslate"><span class="pre">src/fo/</span></code>)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">helix_tptp</span></code> (<code class="docutils literal notranslate"><span class="pre">Helix::tptp</span></code>)</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">helix_cdcl</span></code>, <code class="docutils literal notranslate"><span class="pre">helix_fmb</span></code></p></td>
+<td><p>TPTP CNF/FOF/TFF/TF1 frontend &amp; SZS driver (<code class="docutils literal notranslate"><span class="pre">src/tptp/</span></code>)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">helix_dimacs</span></code> (<code class="docutils literal notranslate"><span class="pre">Helix::dimacs</span></code>)</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">helix_cdcl</span></code></p></td>
+<td><p>DIMACS CNF parser (<code class="docutils literal notranslate"><span class="pre">src/dimacs/</span></code>)</p></td>
+</tr>
+</tbody>
+</table>
+<p><code class="docutils literal notranslate"><span class="pre">helix_fo</span></code> and <code class="docutils literal notranslate"><span class="pre">helix_induct</span></code> communicate through cross-peer hooks in <code class="docutils literal notranslate"><span class="pre">SideEngineHooks</span></code> to avoid circular dependencies.</p>
+</section>
+<section id="major-solver-engines">
+<h2>Major Solver Engines<a class="headerlink" href="#major-solver-engines" title="Link to this heading"></a></h2>
+<ol class="arabic simple">
+<li><p><strong>Core CDCL(T) Engine</strong> (used for <code class="docutils literal notranslate"><span class="pre">UF</span></code>, <code class="docutils literal notranslate"><span class="pre">LIA</span></code>/<code class="docutils literal notranslate"><span class="pre">LRA</span></code>/<code class="docutils literal notranslate"><span class="pre">LIRA</span></code>, <code class="docutils literal notranslate"><span class="pre">IDL</span></code>/<code class="docutils literal notranslate"><span class="pre">RDL</span></code>, <code class="docutils literal notranslate"><span class="pre">NIA</span></code>/<code class="docutils literal notranslate"><span class="pre">NRA</span></code> fallback, <code class="docutils literal notranslate"><span class="pre">Array</span></code>, <code class="docutils literal notranslate"><span class="pre">DataType</span></code>, <code class="docutils literal notranslate"><span class="pre">String</span></code>/<code class="docutils literal notranslate"><span class="pre">RegLan</span></code>, Special Relations, quantified formulas, user propagators, and queries requiring Resolute/Alethe proofs or interpolants):</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">logic/</span></code>: Hash-consed terms, sorts, <code class="docutils literal notranslate"><span class="pre">Logics</span></code>, <code class="docutils literal notranslate"><span class="pre">FormulaFeatures</span></code> scanner, <code class="docutils literal notranslate"><span class="pre">TermTranslator</span></code>, and unified extensional model value utilities (<code class="docutils literal notranslate"><span class="pre">model_value_utils.{hpp,cpp}</span></code>).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">dpll/</span></code>: 2-watched-literal CDCL solver with recursive learnt-clause minimization, sparse <code class="docutils literal notranslate"><span class="pre">core_ids</span></code> tracking, white-box <code class="docutils literal notranslate"><span class="pre">get-consequences</span></code> (<code class="docutils literal notranslate"><span class="pre">dpll_consequences.cpp</span></code>), white-box lookahead cubing (<code class="docutils literal notranslate"><span class="pre">dpll_lookahead.cpp</span></code>), and phase/value preference hints (<code class="docutils literal notranslate"><span class="pre">prefer</span></code> / <code class="docutils literal notranslate"><span class="pre">set-initial-value</span></code>).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">theory/cclosure/</span></code>: Congruence closure with POD arenas, incremental <code class="docutils literal notranslate"><span class="pre">FlatSigTable</span></code> backtracking, <code class="docutils literal notranslate"><span class="pre">DistinctGroup</span></code>, lazy explanation, affine offset classes, lazy two-level trigger network (<code class="docutils literal notranslate"><span class="pre">cc_triggers</span></code>), array weak-congruence paths (<code class="docutils literal notranslate"><span class="pre">array_theory</span></code>, <code class="docutils literal notranslate"><span class="pre">weak_congruence_path</span></code>), and algebraic datatypes (<code class="docutils literal notranslate"><span class="pre">datatype_theory</span></code>).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">theory/difflogic/</span></code>: Dedicated fast path for <code class="docutils literal notranslate"><span class="pre">QF_IDL</span></code> / <code class="docutils literal notranslate"><span class="pre">QF_RDL</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">theory/linar/</span></code>: Dual simplex with <code class="docutils literal notranslate"><span class="pre">SOIPivoter</span></code>, modularized across <code class="docutils literal notranslate"><span class="pre">linar_solve.cpp</span></code>, <code class="docutils literal notranslate"><span class="pre">linar_propagate.cpp</span></code>, <code class="docutils literal notranslate"><span class="pre">linar_cuts.cpp</span></code>, <code class="docutils literal notranslate"><span class="pre">diophantine_systems.cpp</span></code>, <code class="docutils literal notranslate"><span class="pre">integrality_constraints.cpp</span></code>, and <code class="docutils literal notranslate"><span class="pre">offset_equalities.cpp</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">theory/nl/</span></code>: Split-out incremental-linearization nonlinear arithmetic solver (<code class="docutils literal notranslate"><span class="pre">nonlinear_solve</span></code>, <code class="docutils literal notranslate"><span class="pre">nl_icp</span></code>, <code class="docutils literal notranslate"><span class="pre">nia_bv_approx</span></code>) with Sturm isolation, Rational Root Theorem, modular UNSAT checks, hyperbolic factoring, and Candidate ICP.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">theory/strings/</span></code>: Native incremental SMT-LIB 2.6 <code class="docutils literal notranslate"><span class="pre">String</span></code> &amp; <code class="docutils literal notranslate"><span class="pre">RegLan</span></code> solver (<code class="docutils literal notranslate"><span class="pre">base_solver</span></code>, <code class="docutils literal notranslate"><span class="pre">core_solver</span></code>, <code class="docutils literal notranslate"><span class="pre">extf_solver</span></code>, <code class="docutils literal notranslate"><span class="pre">regexp_solver</span></code>, <code class="docutils literal notranslate"><span class="pre">symbolic_derive</span></code>, <code class="docutils literal notranslate"><span class="pre">regex_length_abs</span></code>, <code class="docutils literal notranslate"><span class="pre">parikh_refuter</span></code>, <code class="docutils literal notranslate"><span class="pre">periodic_rewriter</span></code>, <code class="docutils literal notranslate"><span class="pre">morphism_solver</span></code>, <code class="docutils literal notranslate"><span class="pre">bounded_sat_weq</span></code>, KMP/CharClass SFT replace pre-images, unary projection, general loop reduction, and geometric FMF).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">theory/specrels/</span></code>: Z3-compatible Special Relations plugin (<code class="docutils literal notranslate"><span class="pre">SpecialRelationsTheory</span></code>) supporting <code class="docutils literal notranslate"><span class="pre">partial-order</span></code>, <code class="docutils literal notranslate"><span class="pre">linear-order</span></code>, <code class="docutils literal notranslate"><span class="pre">piecewise-linear-order</span></code>, <code class="docutils literal notranslate"><span class="pre">tree-order</span></code>, and irreflexive <code class="docutils literal notranslate"><span class="pre">transitive-closure</span></code> over arbitrary sorts with SCC antisymmetry/cycle checking, interpreted-domain strict-separation disequalities, and model construction.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">theory/quant/</span></code>: Conflict-driven hash-consed DAWG + bytecode <code class="docutils literal notranslate"><span class="pre">EMatching</span></code> engine, UNSAT-only <code class="docutils literal notranslate"><span class="pre">CegqiEngine</span></code> (<code class="docutils literal notranslate"><span class="pre">cegqi.{hpp,cpp}</span></code>), <code class="docutils literal notranslate"><span class="pre">SygusInstEngine</span></code> (<code class="docutils literal notranslate"><span class="pre">sygus_inst.{hpp,cpp}</span></code>), and multi-sort MBQI/CEGAR.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">theory/user_propagator.{hpp,cpp}</span></code>: Callback-based custom theory propagator plugin (<code class="docutils literal notranslate"><span class="pre">push</span></code>, <code class="docutils literal notranslate"><span class="pre">pop</span></code>, <code class="docutils literal notranslate"><span class="pre">fixed</span></code>, <code class="docutils literal notranslate"><span class="pre">final</span></code>, <code class="docutils literal notranslate"><span class="pre">eq</span></code>, <code class="docutils literal notranslate"><span class="pre">diseq</span></code>, <code class="docutils literal notranslate"><span class="pre">created</span></code>, <code class="docutils literal notranslate"><span class="pre">decide</span></code>, <code class="docutils literal notranslate"><span class="pre">on_binding</span></code>, <code class="docutils literal notranslate"><span class="pre">next_split</span></code>).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">exists_forall/</span></code>: <code class="docutils literal notranslate"><span class="pre">EfSolver</span></code> (Exists-Forall CEGAR with Model-Based Projection from <code class="docutils literal notranslate"><span class="pre">src/model/mbp/</span></code>) and optional <code class="docutils literal notranslate"><span class="pre">QsatSolver</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">interpolate/</span></code>: Proof-level Craig interpolation (<code class="docutils literal notranslate"><span class="pre">la_interpolator</span></code>, <code class="docutils literal notranslate"><span class="pre">eq_interpolator</span></code>, <code class="docutils literal notranslate"><span class="pre">cc_interpolator</span></code>, <code class="docutils literal notranslate"><span class="pre">array_interpolator</span></code>, <code class="docutils literal notranslate"><span class="pre">datatype_interpolator</span></code>, <code class="docutils literal notranslate"><span class="pre">aux_function_remover</span></code>, <code class="docutils literal notranslate"><span class="pre">interpolant_purifier</span></code>) with symbol-locality and satisfiability self-check.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">proof/</span></code>: Modularized Resolute proof emission (<code class="docutils literal notranslate"><span class="pre">resolute_rules_{prop,arith,theory}.cpp</span></code>), <code class="docutils literal notranslate"><span class="pre">AletheProof</span></code> exporter &amp; checker (<code class="docutils literal notranslate"><span class="pre">alethe_proof_{core,deriv,bridges,check}.cpp</span></code>), <code class="docutils literal notranslate"><span class="pre">ProofSimplifier</span></code> (<code class="docutils literal notranslate"><span class="pre">RecyclePivots</span></code> + <code class="docutils literal notranslate"><span class="pre">LowerUnits</span></code> + DAG CSE), <code class="docutils literal notranslate"><span class="pre">ModelProver</span></code>, and standalone <code class="docutils literal notranslate"><span class="pre">helix_proofcheck</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">smtlib2/</span></code>: Consolidated <code class="docutils literal notranslate"><span class="pre">HelixSolver</span></code> backend state (<code class="docutils literal notranslate"><span class="pre">solver_backend_state.hpp</span></code>) split across <code class="docutils literal notranslate"><span class="pre">helix_solver.cpp</span></code>, <code class="docutils literal notranslate"><span class="pre">helix_solver_model.cpp</span></code>, <code class="docutils literal notranslate"><span class="pre">helix_solver_proof_core.cpp</span></code>, and <code class="docutils literal notranslate"><span class="pre">helix_solver_side_engines.cpp</span></code>, plus <code class="docutils literal notranslate"><span class="pre">portfolio_driver.{hpp,cpp}</span></code>.</p></li>
+</ul>
+</li>
+<li><p><strong>Independent Bit-Vector &amp; Floating-Point Stack</strong> (<code class="docutils literal notranslate"><span class="pre">src/theory/bv/</span></code> &amp; <code class="docutils literal notranslate"><span class="pre">src/theory/fp/</span></code>, used for non-Resolute-proof / non-interpolant <code class="docutils literal notranslate"><span class="pre">BV</span></code>/<code class="docutils literal notranslate"><span class="pre">QF_BV</span></code>/<code class="docutils literal notranslate"><span class="pre">QF_ABV</span></code>/<code class="docutils literal notranslate"><span class="pre">QF_UFBV</span></code>/<code class="docutils literal notranslate"><span class="pre">QF_AUFBV</span></code>/<code class="docutils literal notranslate"><span class="pre">UFBV</span></code> and <code class="docutils literal notranslate"><span class="pre">FP</span></code>/<code class="docutils literal notranslate"><span class="pre">BVFP</span></code> queries, including models, assignments, unsat cores, unsat assumptions, and <code class="docutils literal notranslate"><span class="pre">QF_BV</span></code> LRAT proofs):</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">fast_bv.hpp</span></code>: Zero-heap-allocation 64-bit inline bit-vector representation with transparent GMP fallback above 64 bits.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">bv_rewriter*.cpp</span></code> &amp; <code class="docutils literal notranslate"><span class="pre">bv_preproc.{hpp,cpp}</span></code>: Modular DAG-preserving BV/Core/Array rewriting (<code class="docutils literal notranslate"><span class="pre">core</span></code>, <code class="docutils literal notranslate"><span class="pre">arith</span></code>, <code class="docutils literal notranslate"><span class="pre">bitops</span></code>), native <code class="docutils literal notranslate"><span class="pre">bv*o</span></code> overflow ops, <code class="docutils literal notranslate"><span class="pre">flatten_and</span></code>, embedded constraints, and propositional-skeleton preprocessing.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">aig.{hpp,cpp}</span></code> &amp; <code class="docutils literal notranslate"><span class="pre">bitblaster.{hpp,cpp}</span></code>: Compact linear-probing AIG unique table, incremental <code class="docutils literal notranslate"><span class="pre">LevelMode</span></code> Tseitin CNF encoder, barrel shifters, shared restoring division circuits, and native overflow predicates.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">bv_fun_solver.{hpp,cpp}</span></code> &amp; <code class="docutils literal notranslate"><span class="pre">bv_array_solver.{hpp,cpp}</span></code>: Modular lemmas-on-demand UF and Array refinement with zero-string-alloc <code class="docutils literal notranslate"><span class="pre">BvValKey</span></code> hashing, store-chain jumping, and canonical lemma deduplication.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">bv_sls.{hpp,cpp}</span></code>: Verified propagation-based local search for pure <code class="docutils literal notranslate"><span class="pre">QF_BV</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">bv_inverter.{hpp,cpp}</span></code> &amp; <code class="docutils literal notranslate"><span class="pre">bv_quant.{hpp,cpp}</span></code>: Full BV invertibility rules, quantifier body rewriting, generalized DER + exact bijective inverse elimination, connected-component miniscoping, functional Skolemization, <code class="docutils literal notranslate"><span class="pre">&#64;bqsk_*</span></code> Skolem term reuse, UF macro templates, and recursive nested MBQI.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">bv_theory*.cpp</span></code>: Split across <code class="docutils literal notranslate"><span class="pre">bv_theory.cpp</span></code>, <code class="docutils literal notranslate"><span class="pre">bv_theory_encode.cpp</span></code>, <code class="docutils literal notranslate"><span class="pre">bv_theory_refine.cpp</span></code>, and <code class="docutils literal notranslate"><span class="pre">bv_theory_model.cpp</span></code> (reusing <code class="docutils literal notranslate"><span class="pre">logic/model_value_utils</span></code>).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">theory/fp/</span></code>: Bit-accurate IEEE-754 <strong>SymFPU</strong> word-blasting (<code class="docutils literal notranslate"><span class="pre">fp_word_blaster</span></code>, <code class="docutils literal notranslate"><span class="pre">fp_rewriter</span></code>, <code class="docutils literal notranslate"><span class="pre">symfpu_wrapper</span></code>) plus optional <strong>MPFR</strong> concrete evaluation (<code class="docutils literal notranslate"><span class="pre">fp_value</span></code>).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">src/sat/</span></code>: Pluggable <code class="docutils literal notranslate"><span class="pre">SatSolver</span></code> abstraction supporting <strong>CaDiCaL</strong> (≥ 3.0, with ASCII LRAT tracing via <code class="docutils literal notranslate"><span class="pre">lrat_proof</span></code>), <strong>Kissat</strong>, and <strong>CryptoMiniSat</strong>.</p></li>
+</ul>
+</li>
+<li><p><strong>Independent MCSAT Engine — Nonlinear Arithmetic &amp; Finite Fields</strong> (<code class="docutils literal notranslate"><span class="pre">src/mcsat/</span></code>, namespace <code class="docutils literal notranslate"><span class="pre">helix::mcsat</span></code>, powered by <strong>LibPoly</strong>):</p>
+<ul class="simple">
+<li><p>Used by default for non-proof/non-interpolant <code class="docutils literal notranslate"><span class="pre">QF_NRA</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_NIA</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_NIRA</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_FF</span></code>, and applicable <code class="docutils literal notranslate"><span class="pre">ALL</span></code> formulas (controllable via <code class="docutils literal notranslate"><span class="pre">:mcsat</span></code> = <code class="docutils literal notranslate"><span class="pre">auto</span></code>/<code class="docutils literal notranslate"><span class="pre">on</span></code>/<code class="docutils literal notranslate"><span class="pre">off</span></code>).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">mcsat_types</span></code>, <code class="docutils literal notranslate"><span class="pre">mcsat_term_table</span></code>, <code class="docutils literal notranslate"><span class="pre">variable_db</span></code>, <code class="docutils literal notranslate"><span class="pre">trail</span></code>, <code class="docutils literal notranslate"><span class="pre">var_queue</span></code>, <code class="docutils literal notranslate"><span class="pre">watch_list_manager</span></code>, <code class="docutils literal notranslate"><span class="pre">conflict</span></code>, <code class="docutils literal notranslate"><span class="pre">mcsat_solver</span></code>: Hash-consed term manager, unified Boolean + Arithmetic + FF trail, VSIDS heap, semantic conflict analysis, Luby restarts, incremental <code class="docutils literal notranslate"><span class="pre">push</span></code>/<code class="docutils literal notranslate"><span class="pre">pop</span></code>, and assumption solving.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">bool_plugin</span></code>, <code class="docutils literal notranslate"><span class="pre">ite_plugin</span></code>, <code class="docutils literal notranslate"><span class="pre">uf_plugin</span></code>: 2-watched-literal Tseitin CNF BCP, arithmetic ITE definitions, and equality/UF graphs (<code class="docutils literal notranslate"><span class="pre">eq_graph</span></code>, <code class="docutils literal notranslate"><span class="pre">weak_eq_graph</span></code>).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">na_feasible_set_db</span></code> &amp; <code class="docutils literal notranslate"><span class="pre">na_plugin</span></code>: LibPoly-backed nonlinear arithmetic with QuickXplain cores, interval bound learning, Brown variable ordering, Simplex model patching, single-cell CAD projection, and <code class="docutils literal notranslate"><span class="pre">QF_NIA</span></code> floor/ceil branching.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">ff_poly</span></code>, <code class="docutils literal notranslate"><span class="pre">ff_feasible_set_db</span></code>, <code class="docutils literal notranslate"><span class="pre">ff_plugin</span></code>: Prime finite-field <code class="docutils literal notranslate"><span class="pre">QF_FF</span></code> plugin with Cantor-Zassenhaus root finding (small-prime fast path + arbitrary-precision GMP primes), discrete feasible sets, RegSer/Euclidean conflict explanation, and GC integration.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">preprocessor</span></code> &amp; <code class="docutils literal notranslate"><span class="pre">helix_mcsat_bridge</span></code>: Unconstrained simplification, scoped definitional equality elimination with exact algebraic model reconstruction, <code class="docutils literal notranslate"><span class="pre">--check-models</span></code> verification, and <code class="docutils literal notranslate"><span class="pre">(root-obj</span> <span class="pre">...)</span></code> formatting.</p></li>
+</ul>
+</li>
+<li><p><strong>Syntax-Guided Synthesis, Abduction &amp; ``find-synth``</strong> (<code class="docutils literal notranslate"><span class="pre">src/sygus/</span></code>):</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">SygusSolver</span></code>, <code class="docutils literal notranslate"><span class="pre">SygusAbductSolver</span></code>, <code class="docutils literal notranslate"><span class="pre">FindSynthSolver</span></code>, and <code class="docutils literal notranslate"><span class="pre">SygusInferenceSolver</span></code> covering SyGuS-IF 2.1/1.0, invariant synthesis (with CHC bridge), PBE/unification divide-and-conquer, single-invocation solving, <code class="docutils literal notranslate"><span class="pre">SmartAstEnumerator</span></code>, and <code class="docutils literal notranslate"><span class="pre">--check-synth-sol</span></code> / <code class="docutils literal notranslate"><span class="pre">--check-abducts</span></code> verification. See <a class="reference internal" href="theories/sygus.html"><span class="doc">SyGuS &amp; Abduction</span></a>.</p></li>
+</ul>
+</li>
+<li><p><strong>Standalone Quantified &amp; First-Order ATP Engines</strong> (opt-in or auto-scheduled by <code class="docutils literal notranslate"><span class="pre">PortfolioDriver</span></code>):</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">src/fo/</span></code> (<code class="docutils literal notranslate"><span class="pre">FoSolver</span></code>): Superposition + AVATAR-modulo-Helix saturation engine with SInE, KBO smart selection, UR resolution, ground CC, LRS, GVE/INE linear arithmetic, in-processing induction, sound pure-FO SAT, UNSAT cores, and TSTP proof traces.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">src/induct/</span></code> (<code class="docutils literal notranslate"><span class="pre">InductSolver</span></code>): Black-box structural, functional, simultaneous-pair, and integer induction with QuickCheck lemma filtering, mandatory final soundness check, UNSAT cores, and TSTP proof skeletons.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">src/fmb/</span></code> (<code class="docutils literal notranslate"><span class="pre">FmbSolver</span></code>): Paradox/Vampire-inspired Finite Model Builder with SortInference, Claessen monotonicity, symmetry breaking, UNSAT-core-guided multi-sorted search, enum-DT/small-UFBV support, and full model verification.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">src/tptp/</span></code> (<code class="docutils literal notranslate"><span class="pre">TptpDriver</span></code>): Standalone CNF/FOF/TFF/TF1 parser, monomorphizer, SZS status driver, and FiniteModel/TSTP proof output. See <a class="reference internal" href="theories/tptp.html"><span class="doc">TPTP Frontend</span></a>.</p></li>
+</ul>
+</li>
+<li><p><strong>Optimization Modulo Theories</strong> (<code class="docutils literal notranslate"><span class="pre">src/opt/</span></code>):</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">OptContext</span></code> manages hard/soft constraints, tracked assertions, <code class="docutils literal notranslate"><span class="pre">maximize</span></code>/<code class="docutils literal notranslate"><span class="pre">minimize</span></code>, and <code class="docutils literal notranslate"><span class="pre">lex</span></code>/<code class="docutils literal notranslate"><span class="pre">box</span></code>/<code class="docutils literal notranslate"><span class="pre">pareto</span></code> priorities across <code class="docutils literal notranslate"><span class="pre">opt_context</span></code>, <code class="docutils literal notranslate"><span class="pre">opt_exec</span></code>, <code class="docutils literal notranslate"><span class="pre">opt_model_eval</span></code>, <code class="docutils literal notranslate"><span class="pre">opt_preprocess</span></code>, <code class="docutils literal notranslate"><span class="pre">opt_translator</span></code>, and <code class="docutils literal notranslate"><span class="pre">opt_value</span></code> (with optional post-hoc verification via <code class="docutils literal notranslate"><span class="pre">:opt.validate</span></code>). Backends include <code class="docutils literal notranslate"><span class="pre">maxsmt</span></code>/<code class="docutils literal notranslate"><span class="pre">maxsmt_common</span></code>/<code class="docutils literal notranslate"><span class="pre">sat_maxsat</span></code>/<code class="docutils literal notranslate"><span class="pre">sat_cnf_encoder</span></code>, <code class="docutils literal notranslate"><span class="pre">optsmt</span></code>/<code class="docutils literal notranslate"><span class="pre">optsmt_symba</span></code>/<code class="docutils literal notranslate"><span class="pre">optsmt_lex_unbounded</span></code>, <code class="docutils literal notranslate"><span class="pre">bv_box_parallel</span></code>, <code class="docutils literal notranslate"><span class="pre">lp_relaxation</span></code>, and <code class="docutils literal notranslate"><span class="pre">WCNF</span></code>/<code class="docutils literal notranslate"><span class="pre">OPB</span></code>/<code class="docutils literal notranslate"><span class="pre">LP</span></code> parsers (<code class="docutils literal notranslate"><span class="pre">opt_parse</span></code>).</p></li>
+</ul>
+</li>
+<li><p><strong>Constrained Horn Clause (CHC) Engine</strong> (<code class="docutils literal notranslate"><span class="pre">src/chc/</span></code>):</p>
+<ul class="simple">
+<li><p>Organized cleanly into four layers: core infrastructure (<code class="docutils literal notranslate"><span class="pre">src/chc/</span></code>: <code class="docutils literal notranslate"><span class="pre">chc_clause</span></code>, <code class="docutils literal notranslate"><span class="pre">chc_parser</span></code>, <code class="docutils literal notranslate"><span class="pre">chc_preprocessor</span></code>, <code class="docutils literal notranslate"><span class="pre">chc_verifier</span></code>, <code class="docutils literal notranslate"><span class="pre">chc_solver</span></code>), shared analyses (<code class="docutils literal notranslate"><span class="pre">src/chc/analysis/</span></code>: <code class="docutils literal notranslate"><span class="pre">chc_karr</span></code>, <code class="docutils literal notranslate"><span class="pre">chc_pred_store</span></code>, <code class="docutils literal notranslate"><span class="pre">chc_accel</span></code>, <code class="docutils literal notranslate"><span class="pre">chc_tree_interp</span></code>), theory encodings (<code class="docutils literal notranslate"><span class="pre">src/chc/encoding/</span></code>: <code class="docutils literal notranslate"><span class="pre">chc_bv_encoding</span></code>, <code class="docutils literal notranslate"><span class="pre">chc_bv_signed</span></code>), and engine subdirectories (<code class="docutils literal notranslate"><span class="pre">src/chc/engines/{spacer,cegar,kind,tpa,bit_ic3,quic3,ice,symabs,symex}/</span></code>, plus internal <code class="docutils literal notranslate"><span class="pre">engines/ts_common/</span></code> shared by <code class="docutils literal notranslate"><span class="pre">kind</span></code> and <code class="docutils literal notranslate"><span class="pre">tpa</span></code>).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">ChcSolver</span></code> orchestrates preprocessing, forward symbolic execution (<code class="docutils literal notranslate"><span class="pre">symex</span></code>), bottom-up CEGAR with loop templates &amp; template interpolation (<code class="docutils literal notranslate"><span class="pre">cegar</span></code>), Spacer-PDR with Inductive Unsat Cores &amp; Global Guidance (<code class="docutils literal notranslate"><span class="pre">spacer</span></code>), k-Induction (<code class="docutils literal notranslate"><span class="pre">kind</span></code>), TPA (<code class="docutils literal notranslate"><span class="pre">tpa</span></code>), Bit-IC3 (<code class="docutils literal notranslate"><span class="pre">bit_ic3</span></code>), QuIC3 (<code class="docutils literal notranslate"><span class="pre">quic3</span></code>), HoIce-style ICE-DT learning (<code class="docutils literal notranslate"><span class="pre">ice</span></code>), opt-in symbolic abstraction with cutpoint LBE, WTO widening/narrowing, guard partitioning, and bidirectional witness probing (<code class="docutils literal notranslate"><span class="pre">symabs</span></code>, default off in portfolio), loop acceleration, and independent invariant/counterexample verification (<code class="docutils literal notranslate"><span class="pre">chc_verifier</span></code>).</p></li>
+</ul>
+</li>
+</ol>
+<p>For user-facing documentation, see <a class="reference internal" href="index.html"><span class="doc">Helix Documentation</span></a>.</p>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="theories/chc.html" class="btn btn-neutral float-left" title="Constrained Horn Clauses (CHC / Horn)" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="proof_milestones.html" class="btn btn-neutral float-right" title="Proof Milestones" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2027, the authors of Helix.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

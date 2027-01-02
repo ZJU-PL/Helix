@@ -1,0 +1,285 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>C++ API &mdash; Helix 0.1.1 documentation</title>
+      <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../_static/documentation_options.js?v=a58bc63e"></script>
+      <script src="../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../genindex.html" />
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="C API" href="c.html" />
+    <link rel="prev" title="API Documentation" href="api.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../index.html" class="icon icon-home">
+            Helix
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../installation.html">Installation &amp; Building</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../binary/binary.html">Binary (CLI) Documentation</a></li>
+<li class="toctree-l1 current"><a class="reference internal" href="api.html">API Documentation</a><ul class="current">
+<li class="toctree-l2"><a class="reference internal" href="api.html#architecture-of-the-apis">Architecture of the APIs</a></li>
+<li class="toctree-l2 current"><a class="reference internal" href="api.html#thread-safety-contract">Thread-Safety Contract</a><ul class="current">
+<li class="toctree-l3 current"><a class="current reference internal" href="#">C++ API</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="#quickstart">Quickstart</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#core-classes">Core Classes</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#key-idioms">Key Idioms</a></li>
+</ul>
+</li>
+<li class="toctree-l3"><a class="reference internal" href="c.html">C API</a></li>
+<li class="toctree-l3"><a class="reference internal" href="python.html">Python API</a></li>
+</ul>
+</li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="../options.html">Options Reference</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proofs/proofs.html">Proof Production &amp; Verification</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../resource-limits.html">Resource Limits &amp; Interruption</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../statistics.html">Statistics &amp; Phase Timers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/examples.html">Examples</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../theories/theories.html">Theories, Engines &amp; Frontends Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Helix Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proof_milestones.html">Proof Milestones</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../references.html">References &amp; Acknowledgements</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../genindex.html">Index</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../index.html">Helix</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="api.html">API Documentation</a></li>
+      <li class="breadcrumb-item active">C++ API</li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="c-api">
+<h1>C++ API<a class="headerlink" href="#c-api" title="Link to this heading"></a></h1>
+<p>The C++ API is a header-only Z3-compatible RAII wrapper located in <code class="docutils literal notranslate"><span class="pre">include/helix/helix++.h</span></code>. It manages reference counts automatically and converts C API errors into <code class="docutils literal notranslate"><span class="pre">helix::exception</span></code>.</p>
+<section id="quickstart">
+<h2>Quickstart<a class="headerlink" href="#quickstart" title="Link to this heading"></a></h2>
+<div class="highlight-cpp notranslate"><div class="highlight"><pre><span></span><span class="cp">#include</span><span class="w"> </span><span class="cpf">&lt;helix/helix++.h&gt;</span>
+<span class="cp">#include</span><span class="w"> </span><span class="cpf">&lt;cassert&gt;</span>
+<span class="cp">#include</span><span class="w"> </span><span class="cpf">&lt;iostream&gt;</span>
+
+<span class="kt">int</span><span class="w"> </span><span class="nf">main</span><span class="p">()</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="n">helix</span><span class="o">::</span><span class="n">context</span><span class="w"> </span><span class="n">c</span><span class="p">;</span>
+<span class="w">    </span><span class="n">helix</span><span class="o">::</span><span class="n">expr</span><span class="w"> </span><span class="n">x</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">c</span><span class="p">.</span><span class="n">int_const</span><span class="p">(</span><span class="s">"x"</span><span class="p">);</span>
+<span class="w">    </span><span class="n">helix</span><span class="o">::</span><span class="n">expr</span><span class="w"> </span><span class="n">y</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">c</span><span class="p">.</span><span class="n">int_const</span><span class="p">(</span><span class="s">"y"</span><span class="p">);</span>
+
+<span class="w">    </span><span class="n">helix</span><span class="o">::</span><span class="n">solver</span><span class="w"> </span><span class="n">s</span><span class="p">(</span><span class="n">c</span><span class="p">,</span><span class="w"> </span><span class="s">"QF_LIA"</span><span class="p">);</span>
+<span class="w">    </span><span class="n">s</span><span class="p">.</span><span class="n">add</span><span class="p">(</span><span class="n">x</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="n">y</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="mi">10</span><span class="p">);</span>
+<span class="w">    </span><span class="n">s</span><span class="p">.</span><span class="n">add</span><span class="p">(</span><span class="n">x</span><span class="w"> </span><span class="o">-</span><span class="w"> </span><span class="n">y</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="mi">4</span><span class="p">);</span>
+
+<span class="w">    </span><span class="n">assert</span><span class="p">(</span><span class="n">s</span><span class="p">.</span><span class="n">check</span><span class="p">()</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="n">helix</span><span class="o">::</span><span class="n">sat</span><span class="p">);</span>
+<span class="w">    </span><span class="n">helix</span><span class="o">::</span><span class="n">model</span><span class="w"> </span><span class="n">m</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">s</span><span class="p">.</span><span class="n">get_model</span><span class="p">();</span>
+<span class="w">    </span><span class="n">std</span><span class="o">::</span><span class="n">cout</span><span class="w"> </span><span class="o">&lt;&lt;</span><span class="w"> </span><span class="s">"x = "</span><span class="w"> </span><span class="o">&lt;&lt;</span><span class="w"> </span><span class="n">m</span><span class="p">.</span><span class="n">eval</span><span class="p">(</span><span class="n">x</span><span class="p">)</span><span class="w"> </span><span class="o">&lt;&lt;</span><span class="w"> </span><span class="s">", y = "</span><span class="w"> </span><span class="o">&lt;&lt;</span><span class="w"> </span><span class="n">m</span><span class="p">.</span><span class="n">eval</span><span class="p">(</span><span class="n">y</span><span class="p">)</span><span class="w"> </span><span class="o">&lt;&lt;</span><span class="w"> </span><span class="s">"</span><span class="se">\n</span><span class="s">"</span><span class="p">;</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="mi">0</span><span class="p">;</span>
+<span class="p">}</span>
+</pre></div>
+</div>
+<p>Compile and link against an installed Helix prefix via CMake:</p>
+<div class="highlight-cmake notranslate"><div class="highlight"><pre><span></span><span class="nb">find_package</span><span class="p">(</span><span class="s">Helix</span><span class="w"> </span><span class="s">REQUIRED</span><span class="p">)</span>
+<span class="nb">target_link_libraries</span><span class="p">(</span><span class="s">my_app</span><span class="w"> </span><span class="s">PRIVATE</span><span class="w"> </span><span class="s">Helix::api</span><span class="p">)</span>
+</pre></div>
+</div>
+</section>
+<section id="core-classes">
+<h2>Core Classes<a class="headerlink" href="#core-classes" title="Link to this heading"></a></h2>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Class</p></th>
+<th class="head"><p>Role</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">helix::config</span></code></p></td>
+<td><p>Key-value configuration passed to <code class="docutils literal notranslate"><span class="pre">helix::context</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">helix::context</span></code></p></td>
+<td><p>Owns the AST arena, sorts, symbols, error state, and AST print mode</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">helix::symbol</span></code></p></td>
+<td><p>Integer or string identifier</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">helix::params</span></code> / <code class="docutils literal notranslate"><span class="pre">helix::param_descrs</span></code></p></td>
+<td><p>Typed parameter maps for solvers, tactics, optimizers, and fixedpoint engines</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">helix::ast</span></code></p></td>
+<td><p>Base handle for reference-counted AST nodes</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">helix::sort</span></code></p></td>
+<td><p>Sorts (<code class="docutils literal notranslate"><span class="pre">bool_sort</span></code>, <code class="docutils literal notranslate"><span class="pre">int_sort</span></code>, <code class="docutils literal notranslate"><span class="pre">real_sort</span></code>, <code class="docutils literal notranslate"><span class="pre">bv_sort</span></code>, <code class="docutils literal notranslate"><span class="pre">ff_sort</span></code>, <code class="docutils literal notranslate"><span class="pre">array_sort</span></code>, <code class="docutils literal notranslate"><span class="pre">uninterpreted_sort</span></code>, datatypes/tuples/enums)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">helix::func_decl</span></code></p></td>
+<td><p>Function, constant, constructor, and special-relation declarations (<code class="docutils literal notranslate"><span class="pre">partial_order</span></code>, <code class="docutils literal notranslate"><span class="pre">linear_order</span></code>, <code class="docutils literal notranslate"><span class="pre">piecewise_linear_order</span></code>, <code class="docutils literal notranslate"><span class="pre">tree_order</span></code>, <code class="docutils literal notranslate"><span class="pre">transitive_closure</span></code>)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">helix::expr</span></code></p></td>
+<td><p>Terms and formulas with overloaded arithmetic, bitwise, Boolean, and comparison operators</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">helix::ast_vector_tpl&lt;T&gt;</span></code> / <code class="docutils literal notranslate"><span class="pre">helix::expr_vector</span></code></p></td>
+<td><p>Reference-counted AST vectors with STL-style iterators</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">helix::ast_map</span></code></p></td>
+<td><p>Context-local map from AST to AST</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">helix::model</span></code></p></td>
+<td><p>Satisfying assignment with <code class="docutils literal notranslate"><span class="pre">eval(...)</span></code>, <code class="docutils literal notranslate"><span class="pre">extrapolate(...)</span></code> (<code class="docutils literal notranslate"><span class="pre">model_extrapolate</span></code>), <code class="docutils literal notranslate"><span class="pre">get_const_interp(...)</span></code>, <code class="docutils literal notranslate"><span class="pre">get_func_interp(...)</span></code>, <code class="docutils literal notranslate"><span class="pre">size()</span></code>, and <code class="docutils literal notranslate"><span class="pre">translate(...)</span></code></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">helix::func_interp</span></code> / <code class="docutils literal notranslate"><span class="pre">helix::func_entry</span></code></p></td>
+<td><p>Finite function interpretation tables in models</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">helix::stats</span></code></p></td>
+<td><p>Solver statistics snapshot</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">helix::solver</span></code></p></td>
+<td><p>Incremental SMT solver with <code class="docutils literal notranslate"><span class="pre">add</span></code>, <code class="docutils literal notranslate"><span class="pre">push</span></code>, <code class="docutils literal notranslate"><span class="pre">pop</span></code>, <code class="docutils literal notranslate"><span class="pre">reset</span></code>, <code class="docutils literal notranslate"><span class="pre">check</span></code>, <code class="docutils literal notranslate"><span class="pre">consequences</span></code>, <code class="docutils literal notranslate"><span class="pre">cube</span></code> / <code class="docutils literal notranslate"><span class="pre">cubes</span></code>, <code class="docutils literal notranslate"><span class="pre">set_initial_value</span></code>, <code class="docutils literal notranslate"><span class="pre">prefer</span></code>, <code class="docutils literal notranslate"><span class="pre">reset_preferences</span></code>, <code class="docutils literal notranslate"><span class="pre">get_model</span></code>, <code class="docutils literal notranslate"><span class="pre">model_core_string</span></code>, <code class="docutils literal notranslate"><span class="pre">block_model</span></code>, <code class="docutils literal notranslate"><span class="pre">block_model_values</span></code>, <code class="docutils literal notranslate"><span class="pre">timeout_core</span></code>, <code class="docutils literal notranslate"><span class="pre">unsat_core</span></code>, <code class="docutils literal notranslate"><span class="pre">proof</span></code>, <code class="docutils literal notranslate"><span class="pre">proof_string</span></code>, <code class="docutils literal notranslate"><span class="pre">interpolants</span></code>, <code class="docutils literal notranslate"><span class="pre">get_abduct</span></code>, <code class="docutils literal notranslate"><span class="pre">get_abduct_next</span></code>, <code class="docutils literal notranslate"><span class="pre">from_string</span></code>, <code class="docutils literal notranslate"><span class="pre">interrupt</span></code></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">helix::sygus</span></code> / <code class="docutils literal notranslate"><span class="pre">helix::sygus_grammar</span></code></p></td>
+<td><p>SyGuS-IF 2.1 synthesis solver (<code class="docutils literal notranslate"><span class="pre">synth_fun</span></code>, <code class="docutils literal notranslate"><span class="pre">synth_inv</span></code>, <code class="docutils literal notranslate"><span class="pre">define_fun</span></code>, <code class="docutils literal notranslate"><span class="pre">add_constraint</span></code>, <code class="docutils literal notranslate"><span class="pre">add_assume</span></code>, <code class="docutils literal notranslate"><span class="pre">add_inv_constraint</span></code>, <code class="docutils literal notranslate"><span class="pre">check_synth</span></code>, <code class="docutils literal notranslate"><span class="pre">check_synth_next</span></code>, <code class="docutils literal notranslate"><span class="pre">num_solutions</span></code>, <code class="docutils literal notranslate"><span class="pre">solution</span></code>, <code class="docutils literal notranslate"><span class="pre">solution_string</span></code>) and CFG grammars</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">helix::user_propagator_base</span></code></p></td>
+<td><p>Custom theory propagator base class (<code class="docutils literal notranslate"><span class="pre">push</span></code>, <code class="docutils literal notranslate"><span class="pre">pop</span></code>, <code class="docutils literal notranslate"><span class="pre">fixed</span></code>, <code class="docutils literal notranslate"><span class="pre">final</span></code>, <code class="docutils literal notranslate"><span class="pre">eq</span></code>, <code class="docutils literal notranslate"><span class="pre">diseq</span></code>, <code class="docutils literal notranslate"><span class="pre">created</span></code>, <code class="docutils literal notranslate"><span class="pre">decide</span></code>, <code class="docutils literal notranslate"><span class="pre">on_binding</span></code>, <code class="docutils literal notranslate"><span class="pre">propagate</span></code>, <code class="docutils literal notranslate"><span class="pre">conflict</span></code>, <code class="docutils literal notranslate"><span class="pre">next_split</span></code>)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">helix::optimize</span></code></p></td>
+<td><p>Optimization Modulo Theories (<code class="docutils literal notranslate"><span class="pre">add</span></code>, <code class="docutils literal notranslate"><span class="pre">add_soft</span></code>, <code class="docutils literal notranslate"><span class="pre">maximize</span></code>, <code class="docutils literal notranslate"><span class="pre">minimize</span></code>, <code class="docutils literal notranslate"><span class="pre">check</span></code>, <code class="docutils literal notranslate"><span class="pre">lower</span></code>, <code class="docutils literal notranslate"><span class="pre">upper</span></code>, <code class="docutils literal notranslate"><span class="pre">get_model</span></code>, <code class="docutils literal notranslate"><span class="pre">from_string</span></code>)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">helix::fixedpoint</span></code></p></td>
+<td><p>CHC/Horn solver (<code class="docutils literal notranslate"><span class="pre">register_relation</span></code>, <code class="docutils literal notranslate"><span class="pre">add_rule</span></code>, <code class="docutils literal notranslate"><span class="pre">add_fact</span></code>, <code class="docutils literal notranslate"><span class="pre">query</span></code>, <code class="docutils literal notranslate"><span class="pre">get_answer</span></code>, <code class="docutils literal notranslate"><span class="pre">get_cover_delta</span></code>, <code class="docutils literal notranslate"><span class="pre">from_string</span></code>)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">helix::goal</span></code> / <code class="docutils literal notranslate"><span class="pre">helix::tactic</span></code> / <code class="docutils literal notranslate"><span class="pre">helix::probe</span></code> / <code class="docutils literal notranslate"><span class="pre">helix::apply_result</span></code></p></td>
+<td><p>Goal/tactic rewriting and probing infrastructure</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">helix::parser_context</span></code></p></td>
+<td><p>Incremental SMT-LIB 2 expression parser</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">helix::exception</span></code></p></td>
+<td><p>Exception thrown when the underlying <code class="docutils literal notranslate"><span class="pre">Helix_context</span></code> records an error</p></td>
+</tr>
+</tbody>
+</table>
+</section>
+<section id="key-idioms">
+<h2>Key Idioms<a class="headerlink" href="#key-idioms" title="Link to this heading"></a></h2>
+<section id="craig-interpolation">
+<h3>Craig Interpolation<a class="headerlink" href="#craig-interpolation" title="Link to this heading"></a></h3>
+<div class="highlight-cpp notranslate"><div class="highlight"><pre><span></span><span class="n">helix</span><span class="o">::</span><span class="n">config</span><span class="w"> </span><span class="n">cfg</span><span class="p">;</span>
+<span class="n">cfg</span><span class="p">.</span><span class="n">set</span><span class="p">(</span><span class="s">"produce_interpolants"</span><span class="p">,</span><span class="w"> </span><span class="s">"true"</span><span class="p">);</span>
+<span class="n">helix</span><span class="o">::</span><span class="n">context</span><span class="w"> </span><span class="nf">c</span><span class="p">(</span><span class="n">cfg</span><span class="p">);</span>
+<span class="n">helix</span><span class="o">::</span><span class="n">expr</span><span class="w"> </span><span class="n">a</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">c</span><span class="p">.</span><span class="n">int_const</span><span class="p">(</span><span class="s">"a"</span><span class="p">);</span>
+<span class="n">helix</span><span class="o">::</span><span class="n">expr</span><span class="w"> </span><span class="n">b</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">c</span><span class="p">.</span><span class="n">int_const</span><span class="p">(</span><span class="s">"b"</span><span class="p">);</span>
+<span class="n">helix</span><span class="o">::</span><span class="n">expr</span><span class="w"> </span><span class="n">p1</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">c</span><span class="p">.</span><span class="n">bool_const</span><span class="p">(</span><span class="s">"p1"</span><span class="p">);</span>
+<span class="n">helix</span><span class="o">::</span><span class="n">expr</span><span class="w"> </span><span class="n">p2</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">c</span><span class="p">.</span><span class="n">bool_const</span><span class="p">(</span><span class="s">"p2"</span><span class="p">);</span>
+
+<span class="n">helix</span><span class="o">::</span><span class="n">solver</span><span class="w"> </span><span class="nf">s</span><span class="p">(</span><span class="n">c</span><span class="p">);</span>
+<span class="n">s</span><span class="p">.</span><span class="n">add</span><span class="p">(</span><span class="n">a</span><span class="w"> </span><span class="o">&gt;=</span><span class="w"> </span><span class="mi">10</span><span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="n">b</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="n">a</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="mi">1</span><span class="p">,</span><span class="w"> </span><span class="n">p1</span><span class="p">);</span>
+<span class="n">s</span><span class="p">.</span><span class="n">add</span><span class="p">(</span><span class="n">b</span><span class="w"> </span><span class="o">&lt;=</span><span class="w"> </span><span class="mi">5</span><span class="p">,</span><span class="w"> </span><span class="n">p2</span><span class="p">);</span>
+<span class="n">assert</span><span class="p">(</span><span class="n">s</span><span class="p">.</span><span class="n">check</span><span class="p">()</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="n">helix</span><span class="o">::</span><span class="n">unsat</span><span class="p">);</span>
+
+<span class="n">helix</span><span class="o">::</span><span class="n">expr_vector</span><span class="w"> </span><span class="nf">parts</span><span class="p">(</span><span class="n">c</span><span class="p">);</span>
+<span class="n">parts</span><span class="p">.</span><span class="n">push_back</span><span class="p">(</span><span class="n">p1</span><span class="p">);</span>
+<span class="n">parts</span><span class="p">.</span><span class="n">push_back</span><span class="p">(</span><span class="n">p2</span><span class="p">);</span>
+<span class="c1">// Sequence interpolation (start_of_subtree = {0, 0}) or tree interpolation:</span>
+<span class="n">helix</span><span class="o">::</span><span class="n">expr_vector</span><span class="w"> </span><span class="n">itps</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">s</span><span class="p">.</span><span class="n">interpolants</span><span class="p">(</span><span class="n">parts</span><span class="p">,</span><span class="w"> </span><span class="p">{</span><span class="mi">0</span><span class="p">,</span><span class="w"> </span><span class="mi">0</span><span class="p">});</span>
+</pre></div>
+</div>
+</section>
+<section id="proof-retrieval">
+<h3>Proof Retrieval<a class="headerlink" href="#proof-retrieval" title="Link to this heading"></a></h3>
+<div class="highlight-cpp notranslate"><div class="highlight"><pre><span></span><span class="n">helix</span><span class="o">::</span><span class="n">config</span><span class="w"> </span><span class="n">cfg</span><span class="p">;</span>
+<span class="n">cfg</span><span class="p">.</span><span class="n">set</span><span class="p">(</span><span class="s">"proof"</span><span class="p">,</span><span class="w"> </span><span class="s">"true"</span><span class="p">);</span>
+<span class="n">cfg</span><span class="p">.</span><span class="n">set</span><span class="p">(</span><span class="s">"proof-format"</span><span class="p">,</span><span class="w"> </span><span class="s">"alethe"</span><span class="p">);</span><span class="w"> </span><span class="c1">// or "resolute" / "lrat"</span>
+<span class="n">helix</span><span class="o">::</span><span class="n">context</span><span class="w"> </span><span class="nf">c</span><span class="p">(</span><span class="n">cfg</span><span class="p">);</span>
+<span class="c1">// ... assert &amp; check() == unsat ...</span>
+<span class="n">helix</span><span class="o">::</span><span class="n">expr</span><span class="w"> </span><span class="n">pf_ast</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">s</span><span class="p">.</span><span class="n">proof</span><span class="p">();</span>
+<span class="n">std</span><span class="o">::</span><span class="n">string</span><span class="w"> </span><span class="n">pf_text</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">s</span><span class="p">.</span><span class="n">proof_string</span><span class="p">();</span>
+</pre></div>
+</div>
+</section>
+<section id="custom-user-propagator">
+<h3>Custom User Propagator<a class="headerlink" href="#custom-user-propagator" title="Link to this heading"></a></h3>
+<p>Subclass <code class="docutils literal notranslate"><span class="pre">helix::user_propagator_base</span></code> to attach callbacks directly to the CDCL(T) search loop (<code class="docutils literal notranslate"><span class="pre">push</span></code>, <code class="docutils literal notranslate"><span class="pre">pop</span></code>, <code class="docutils literal notranslate"><span class="pre">fixed</span></code>, <code class="docutils literal notranslate"><span class="pre">final</span></code>, <code class="docutils literal notranslate"><span class="pre">eq</span></code>, <code class="docutils literal notranslate"><span class="pre">diseq</span></code>, <code class="docutils literal notranslate"><span class="pre">created</span></code>, <code class="docutils literal notranslate"><span class="pre">decide</span></code>, <code class="docutils literal notranslate"><span class="pre">on_binding</span></code>). Callbacks can watch expressions, filter quantifier instantiations, record custom equalities/conflicts, and steer branching via <code class="docutils literal notranslate"><span class="pre">next_split</span></code>.</p>
+</section>
+<section id="multiple-solvers-per-context">
+<h3>Multiple Solvers per Context<a class="headerlink" href="#multiple-solvers-per-context" title="Link to this heading"></a></h3>
+<p>Each <code class="docutils literal notranslate"><span class="pre">helix::solver</span></code> owns its own internal <code class="docutils literal notranslate"><span class="pre">HelixSolver</span></code>/<code class="docutils literal notranslate"><span class="pre">Theory</span></code> arena, so calling <code class="docutils literal notranslate"><span class="pre">reset()</span></code>, <code class="docutils literal notranslate"><span class="pre">pop()</span></code>, <code class="docutils literal notranslate"><span class="pre">set_logic()</span></code>, or <code class="docutils literal notranslate"><span class="pre">from_string()</span></code> on one solver never invalidates ASTs owned by the parent <code class="docutils literal notranslate"><span class="pre">context</span></code> or sibling solvers.</p>
+<p>See <code class="docutils literal notranslate"><span class="pre">tests/api/test_cpp_api.cpp</span></code> and <a class="reference internal" href="../examples/examples.html"><span class="doc">Examples</span></a> for more patterns.</p>
+</section>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="api.html" class="btn btn-neutral float-left" title="API Documentation" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="c.html" class="btn btn-neutral float-right" title="C API" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2027, the authors of Helix.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

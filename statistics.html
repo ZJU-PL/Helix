@@ -1,0 +1,229 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="./">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Statistics &amp; Phase Timers &mdash; Helix 0.1.1 documentation</title>
+      <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="_static/jquery.js?v=5d32c60e"></script>
+      <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="_static/documentation_options.js?v=a58bc63e"></script>
+      <script src="_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="genindex.html" />
+    <link rel="search" title="Search" href="search.html" />
+    <link rel="next" title="Examples" href="examples/examples.html" />
+    <link rel="prev" title="Resource Limits &amp; Interruption" href="resource-limits.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="index.html" class="icon icon-home">
+            Helix
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="installation.html">Installation &amp; Building</a></li>
+<li class="toctree-l1"><a class="reference internal" href="binary/binary.html">Binary (CLI) Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="api/api.html">API Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="options.html">Options Reference</a></li>
+<li class="toctree-l1"><a class="reference internal" href="proofs/proofs.html">Proof Production &amp; Verification</a></li>
+<li class="toctree-l1"><a class="reference internal" href="resource-limits.html">Resource Limits &amp; Interruption</a></li>
+<li class="toctree-l1 current"><a class="current reference internal" href="#">Statistics &amp; Phase Timers</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="#viewing-statistics">Viewing Statistics</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="#from-the-cli-stats">From the CLI (<code class="docutils literal notranslate"><span class="pre">--stats</span></code>)</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#from-smt-lib-2-all-statistics">From SMT-LIB 2 (<code class="docutils literal notranslate"><span class="pre">:all-statistics</span></code>)</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#from-the-apis">From the APIs</a></li>
+</ul>
+</li>
+<li class="toctree-l2"><a class="reference internal" href="#timer-modes">Timer Modes</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#registered-phase-states">Registered Phase States</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="examples/examples.html">Examples</a></li>
+<li class="toctree-l1"><a class="reference internal" href="theories/theories.html">Theories, Engines &amp; Frontends Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="architecture.html">Helix Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="proof_milestones.html">Proof Milestones</a></li>
+<li class="toctree-l1"><a class="reference internal" href="references.html">References &amp; Acknowledgements</a></li>
+<li class="toctree-l1"><a class="reference internal" href="genindex.html">Index</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="index.html">Helix</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="index.html" class="icon icon-home" aria-label="Home"></a></li>
+      <li class="breadcrumb-item active">Statistics &amp; Phase Timers</li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="statistics-phase-timers">
+<h1>Statistics &amp; Phase Timers<a class="headerlink" href="#statistics-phase-timers" title="Link to this heading"></a></h1>
+<p>Helix collects per-solver counters, re-entrant wall/CPU timers, and phase state timings via <code class="docutils literal notranslate"><span class="pre">StatsRegistry</span></code> (<code class="docutils literal notranslate"><span class="pre">src/util/statistics.{hpp,cpp}</span></code>) with no global mutable state.</p>
+<section id="viewing-statistics">
+<h2>Viewing Statistics<a class="headerlink" href="#viewing-statistics" title="Link to this heading"></a></h2>
+<section id="from-the-cli-stats">
+<h3>From the CLI (<code class="docutils literal notranslate"><span class="pre">--stats</span></code>)<a class="headerlink" href="#from-the-cli-stats" title="Link to this heading"></a></h3>
+<p>Pass <code class="docutils literal notranslate"><span class="pre">--stats</span></code> (or <code class="docutils literal notranslate"><span class="pre">-stats</span></code>) to print the full human-readable report to <code class="docutils literal notranslate"><span class="pre">stderr</span></code> when <code class="docutils literal notranslate"><span class="pre">helix</span></code> exits:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>./build/release/src/helix<span class="w"> </span>-q<span class="w"> </span>--stats<span class="w"> </span>input.smt2
+</pre></div>
+</div>
+<p>Example output:</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>=== Helix Statistics ===
+Counters:
+  check_sat_calls            :            2  # total check-sat(-assuming) calls
+  sat_results                :            1  # sat answers returned
+  unsat_results              :            1  # unsat answers returned
+  unknown_results            :            0  # unknown answers returned
+  core_preproc_runs          :            0  # level-0 core preprocessing invocations
+  core_preproc_factored_disj :            0  # factored disjunctions
+  core_preproc_tidied_quants :            0  # tidied quantifier batches
+  core_preproc_elim_vars     :            0  # eliminated variables
+  core_preproc_cond_defs     :            0  # conditional linear definitions
+  core_preproc_learned_eqs   :            0  # implied equalities learned
+  core_preproc_sym_clauses   :            0  # symmetry-breaking clauses
+Timers (s):
+  time_total                 :     0.000105  [wall] # total check-sat wall time
+  cpu_time                   :     0.000103  [cpu] # total check-sat CPU time
+  time_bv_quant              :     0.000000  [wall] # quantified BV solver
+  time_bv                    :     0.000000  [wall] # BV bit-blast/SLS solver
+  time_dl                    :     0.000000  [wall] # difference-logic fast path
+  time_ef                    :     0.000000  [wall] # exists-forall CEGAR solver
+  time_mcsat                 :     0.000000  [wall] # MCSAT nonlinear arithmetic solver
+  time_nia_bv                :     0.000000  [wall] # QF_NIA BV under-approx
+  time_core_preproc          :     0.000000  [wall] # core preprocessing
+  time_clausify              :     0.000000  [wall] # clausification
+  time_solve                 :     0.000082  [wall] # CDCL(T) search
+  time_chc                   :     0.000000  [wall] # CHC solver
+  time_proof_check           :     0.000000  [wall] # internal proof checking
+  time_model_check           :     0.000000  [wall] # internal model checking
+Phases:
+  phase.init                 :     0.000292s (visits=2)
+  phase.cdcl_t               :     0.000082s (visits=2)
+  phase.done                 :     0.000291s (visits=3)
+Engine:
+  decisions            : 0
+  conflicts            : 1
+  propagations         : 4
+  restarts             : 0
+  theory_conflicts     : 1
+  theory_propagations  : 0
+  pivots               : 0
+  cuts                 : 0
+  terms                : 41
+</pre></div>
+</div>
+<p>In <code class="docutils literal notranslate"><span class="pre">--use-portfolio</span></code> mode, statistics are emitted by the winning child worker (avoiding duplicate parent output).</p>
+</section>
+<section id="from-smt-lib-2-all-statistics">
+<h3>From SMT-LIB 2 (<code class="docutils literal notranslate"><span class="pre">:all-statistics</span></code>)<a class="headerlink" href="#from-smt-lib-2-all-statistics" title="Link to this heading"></a></h3>
+<div class="highlight-lisp notranslate"><div class="highlight"><pre><span></span><span class="p">(</span><span class="nv">get-info</span><span class="w"> </span><span class="ss">:all-statistics</span><span class="p">)</span>
+</pre></div>
+</div>
+<p>Returns an S-expression containing core CDCL(T) counters (<code class="docutils literal notranslate"><span class="pre">:decisions</span></code>, <code class="docutils literal notranslate"><span class="pre">:conflicts</span></code>, <code class="docutils literal notranslate"><span class="pre">:propagations</span></code>, <code class="docutils literal notranslate"><span class="pre">:restarts</span></code>, <code class="docutils literal notranslate"><span class="pre">:theory-conflicts</span></code>, <code class="docutils literal notranslate"><span class="pre">:theory-propagations</span></code>, <code class="docutils literal notranslate"><span class="pre">:pivots</span></code>, <code class="docutils literal notranslate"><span class="pre">:cuts</span></code>, <code class="docutils literal notranslate"><span class="pre">:terms</span></code>) followed by all <code class="docutils literal notranslate"><span class="pre">StatsRegistry</span></code> counters, timers, and phase states.</p>
+</section>
+<section id="from-the-apis">
+<h3>From the APIs<a class="headerlink" href="#from-the-apis" title="Link to this heading"></a></h3>
+<ul class="simple">
+<li><p><strong>C++ API</strong>: <code class="docutils literal notranslate"><span class="pre">helix::stats</span> <span class="pre">st</span> <span class="pre">=</span> <span class="pre">s.statistics();</span></code> (iterable via <code class="docutils literal notranslate"><span class="pre">size()</span></code>, <code class="docutils literal notranslate"><span class="pre">key(i)</span></code>, <code class="docutils literal notranslate"><span class="pre">is_uint(i)</span></code>, <code class="docutils literal notranslate"><span class="pre">is_double(i)</span></code>, <code class="docutils literal notranslate"><span class="pre">get_uint_value(i)</span></code>, <code class="docutils literal notranslate"><span class="pre">get_double_value(i)</span></code>, <code class="docutils literal notranslate"><span class="pre">to_string()</span></code>).</p></li>
+<li><p><strong>C API</strong>: <code class="docutils literal notranslate"><span class="pre">Helix_solver_get_statistics(ctx,</span> <span class="pre">s)</span></code> returning <code class="docutils literal notranslate"><span class="pre">Helix_stats</span></code>.</p></li>
+<li><p><strong>Python API</strong>: <code class="docutils literal notranslate"><span class="pre">s.statistics()</span></code>.</p></li>
+</ul>
+</section>
+</section>
+<section id="timer-modes">
+<h2>Timer Modes<a class="headerlink" href="#timer-modes" title="Link to this heading"></a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">StatsRegistry</span></code> supports three timer backends:</p>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Mode</p></th>
+<th class="head"><p>Source</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">WALL</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">std::chrono::steady_clock</span></code> high-resolution monotonic wall time</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">CPU_SELF</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">getrusage(RUSAGE_SELF)</span></code> user+system time (falls back to <code class="docutils literal notranslate"><span class="pre">steady_clock</span></code>)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">CPU_ALL</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">getrusage(RUSAGE_SELF</span> <span class="pre">+</span> <span class="pre">RUSAGE_CHILDREN)</span></code> user+system time</p></td>
+</tr>
+</tbody>
+</table>
+<p>Timers are <strong>re-entrant</strong>: nested <code class="docutils literal notranslate"><span class="pre">start_timer</span></code> / <code class="docutils literal notranslate"><span class="pre">stop_timer</span></code> pairs on the same timer ID measure only the outermost span.</p>
+</section>
+<section id="registered-phase-states">
+<h2>Registered Phase States<a class="headerlink" href="#registered-phase-states" title="Link to this heading"></a></h2>
+<p>Helix tracks elapsed wall time and visit count for each top-level solver phase:
+<code class="docutils literal notranslate"><span class="pre">init</span></code>, <code class="docutils literal notranslate"><span class="pre">bv_quant</span></code>, <code class="docutils literal notranslate"><span class="pre">bv</span></code>, <code class="docutils literal notranslate"><span class="pre">diff_logic</span></code>, <code class="docutils literal notranslate"><span class="pre">ef</span></code>, <code class="docutils literal notranslate"><span class="pre">mcsat</span></code>, <code class="docutils literal notranslate"><span class="pre">nia_bv</span></code>, <code class="docutils literal notranslate"><span class="pre">core_preproc</span></code>, <code class="docutils literal notranslate"><span class="pre">clausify</span></code>, <code class="docutils literal notranslate"><span class="pre">cdcl_t</span></code>, <code class="docutils literal notranslate"><span class="pre">chc</span></code>, <code class="docutils literal notranslate"><span class="pre">proof_check</span></code>, <code class="docutils literal notranslate"><span class="pre">model_check</span></code>, and <code class="docutils literal notranslate"><span class="pre">done</span></code>.</p>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="resource-limits.html" class="btn btn-neutral float-left" title="Resource Limits &amp; Interruption" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="examples/examples.html" class="btn btn-neutral float-right" title="Examples" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2027, the authors of Helix.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

@@ -1,0 +1,179 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Proof Format: Alethe &mdash; Helix 0.1.1 documentation</title>
+      <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../_static/documentation_options.js?v=a58bc63e"></script>
+      <script src="../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../genindex.html" />
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="Proof Format: LRAT (Bit-Vectors)" href="lrat.html" />
+    <link rel="prev" title="Native Resolute Proofs" href="resolute.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../index.html" class="icon icon-home">
+            Helix
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../installation.html">Installation &amp; Building</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../binary/binary.html">Binary (CLI) Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../api/api.html">API Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../options.html">Options Reference</a></li>
+<li class="toctree-l1 current"><a class="reference internal" href="proofs.html">Proof Production &amp; Verification</a><ul class="current">
+<li class="toctree-l2"><a class="reference internal" href="proofs.html#proof-modes-simplification">Proof Modes &amp; Simplification</a></li>
+<li class="toctree-l2 current"><a class="reference internal" href="proofs.html#standalone-proof-checker-helix-proofcheck">Standalone Proof Checker (<code class="docutils literal notranslate"><span class="pre">helix_proofcheck</span></code>)</a><ul class="current">
+<li class="toctree-l3"><a class="reference internal" href="resolute.html">Native Resolute Proofs</a></li>
+<li class="toctree-l3 current"><a class="current reference internal" href="#">Proof Format: Alethe</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="#generating-checking-alethe-proofs">Generating &amp; Checking Alethe Proofs</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#api-access">API Access</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#current-scope">Current Scope</a></li>
+</ul>
+</li>
+<li class="toctree-l3"><a class="reference internal" href="lrat.html">Proof Format: LRAT (Bit-Vectors)</a></li>
+</ul>
+</li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="../resource-limits.html">Resource Limits &amp; Interruption</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../statistics.html">Statistics &amp; Phase Timers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/examples.html">Examples</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../theories/theories.html">Theories, Engines &amp; Frontends Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Helix Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proof_milestones.html">Proof Milestones</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../references.html">References &amp; Acknowledgements</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../genindex.html">Index</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../index.html">Helix</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="proofs.html">Proof Production &amp; Verification</a></li>
+      <li class="breadcrumb-item active">Proof Format: Alethe</li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="proof-format-alethe">
+<h1>Proof Format: Alethe<a class="headerlink" href="#proof-format-alethe" title="Link to this heading"></a></h1>
+<p>Helix can export its native Resolute (<code class="docutils literal notranslate"><span class="pre">ProofMode::FULL</span></code>) proof DAGs into the standard <a class="reference external" href="https://verit.gitlabpages.uliege.be/alethe/specification.pdf">Alethe proof format</a>, designed for compatibility with external proof checkers such as:</p>
+<ul class="simple">
+<li><p><a class="reference external" href="https://github.com/ufmg-smite/carcara">Carcara</a> (fast Rust checker &amp; elaborator)</p></li>
+<li><p><a class="reference external" href="https://github.com/ufmg-smite/lean-smt">lean-smt</a> (Lean 4 proof replay)</p></li>
+<li><p>Isabelle/HOL and SMTCoq conventions</p></li>
+</ul>
+<p>Implementation lives in <code class="docutils literal notranslate"><span class="pre">src/proof/alethe_proof.{hpp,cpp}</span></code> (split into <code class="docutils literal notranslate"><span class="pre">alethe_proof_core.cpp</span></code>, <code class="docutils literal notranslate"><span class="pre">alethe_proof_deriv.cpp</span></code>, <code class="docutils literal notranslate"><span class="pre">alethe_proof_bridges.cpp</span></code>, and <code class="docutils literal notranslate"><span class="pre">alethe_proof_check.cpp</span></code>).</p>
+<section id="generating-checking-alethe-proofs">
+<h2>Generating &amp; Checking Alethe Proofs<a class="headerlink" href="#generating-checking-alethe-proofs" title="Link to this heading"></a></h2>
+<p>Via the <code class="docutils literal notranslate"><span class="pre">helix</span></code> CLI:</p>
+<div class="highlight-lisp notranslate"><div class="highlight"><pre><span></span><span class="p">(</span><span class="nv">set-option</span><span class="w"> </span><span class="ss">:produce-proofs</span><span class="w"> </span><span class="nv">true</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">set-option</span><span class="w"> </span><span class="ss">:proof-format</span><span class="w"> </span><span class="nv">alethe</span><span class="p">)</span>
+</pre></div>
+</div>
+<p>Or on the command line:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>./build/release/src/helix<span class="w"> </span>-q<span class="w"> </span>-o<span class="w"> </span>produce-proofs<span class="o">=</span><span class="nb">true</span><span class="w"> </span>-o<span class="w"> </span>proof-format<span class="o">=</span>alethe<span class="w"> </span>input.smt2
+</pre></div>
+</div>
+<p>Verify with Helix’s built-in independent Alethe parser and checker:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>./build/release/src/helix_proofcheck<span class="w"> </span>--alethe<span class="w"> </span>input.smt2
+<span class="c1"># Reject any :rule hole steps:</span>
+./build/release/src/helix_proofcheck<span class="w"> </span>--alethe<span class="w"> </span>--no-oracle<span class="w"> </span>input.smt2
+</pre></div>
+</div>
+<p>Statistics reported in <code class="docutils literal notranslate"><span class="pre">;</span> <span class="pre">alethe-ok</span></code>:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">steps</span></code> — total <code class="docutils literal notranslate"><span class="pre">assume</span></code> + <code class="docutils literal notranslate"><span class="pre">step</span></code> commands</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">assume</span></code> — assumption steps referencing input assertions/assumptions</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">res</span></code> — propositional resolution steps</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">rules</span></code> — non-hole, non-resolution verified rule steps</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">hole</span></code> — unelaborated <code class="docutils literal notranslate"><span class="pre">:rule</span> <span class="pre">hole</span></code> steps (must be <code class="docutils literal notranslate"><span class="pre">0</span></code> when <code class="docutils literal notranslate"><span class="pre">--no-oracle</span></code> is passed)</p></li>
+</ul>
+</section>
+<section id="api-access">
+<h2>API Access<a class="headerlink" href="#api-access" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">AletheProof::export_from_resolute(theory,</span> <span class="pre">resolute_proof,</span> <span class="pre">&amp;stats,</span> <span class="pre">&amp;ctx)</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">AletheProof::check(alethe_text,</span> <span class="pre">err,</span> <span class="pre">&amp;stats,</span> <span class="pre">allow_hole)</span></code></p></li>
+<li><p>Through the Z3-style APIs: set <code class="docutils literal notranslate"><span class="pre">proof=true</span></code> and <code class="docutils literal notranslate"><span class="pre">proof-format=alethe</span></code>, then call <code class="docutils literal notranslate"><span class="pre">s.proof_string()</span></code>.</p></li>
+</ul>
+</section>
+<section id="current-scope">
+<h2>Current Scope<a class="headerlink" href="#current-scope" title="Link to this heading"></a></h2>
+<p>See <a class="reference internal" href="../proof_milestones.html"><span class="doc">Proof Milestones</span></a> for current hole-free Alethe progress and external Carcara / Lean / Isabelle verification goals.</p>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="resolute.html" class="btn btn-neutral float-left" title="Native Resolute Proofs" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="lrat.html" class="btn btn-neutral float-right" title="Proof Format: LRAT (Bit-Vectors)" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2027, the authors of Helix.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

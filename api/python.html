@@ -1,0 +1,239 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Python API &mdash; Helix 0.1.1 documentation</title>
+      <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../_static/documentation_options.js?v=a58bc63e"></script>
+      <script src="../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../genindex.html" />
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="Options Reference" href="../options.html" />
+    <link rel="prev" title="C API" href="c.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../index.html" class="icon icon-home">
+            Helix
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../installation.html">Installation &amp; Building</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../binary/binary.html">Binary (CLI) Documentation</a></li>
+<li class="toctree-l1 current"><a class="reference internal" href="api.html">API Documentation</a><ul class="current">
+<li class="toctree-l2"><a class="reference internal" href="api.html#architecture-of-the-apis">Architecture of the APIs</a></li>
+<li class="toctree-l2 current"><a class="reference internal" href="api.html#thread-safety-contract">Thread-Safety Contract</a><ul class="current">
+<li class="toctree-l3"><a class="reference internal" href="cpp.html">C++ API</a></li>
+<li class="toctree-l3"><a class="reference internal" href="c.html">C API</a></li>
+<li class="toctree-l3 current"><a class="current reference internal" href="#">Python API</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="#installation">Installation</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#quickstart">Quickstart</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#craig-interpolation-sequence-tree">Craig Interpolation (Sequence &amp; Tree)</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#optimization-optimize">Optimization (<code class="docutils literal notranslate"><span class="pre">Optimize</span></code>)</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#constrained-horn-clauses-fixedpoint">Constrained Horn Clauses (<code class="docutils literal notranslate"><span class="pre">Fixedpoint</span></code>)</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#floating-point-bit-vectors-strings">Floating-Point, Bit-Vectors &amp; Strings</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#thread-safety-in-python">Thread Safety in Python</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#troubleshooting">Troubleshooting</a></li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="../options.html">Options Reference</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proofs/proofs.html">Proof Production &amp; Verification</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../resource-limits.html">Resource Limits &amp; Interruption</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../statistics.html">Statistics &amp; Phase Timers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/examples.html">Examples</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../theories/theories.html">Theories, Engines &amp; Frontends Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Helix Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proof_milestones.html">Proof Milestones</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../references.html">References &amp; Acknowledgements</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../genindex.html">Index</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../index.html">Helix</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="api.html">API Documentation</a></li>
+      <li class="breadcrumb-item active">Python API</li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="python-api">
+<h1>Python API<a class="headerlink" href="#python-api" title="Link to this heading"></a></h1>
+<p>Helix provides a Python API (<code class="docutils literal notranslate"><span class="pre">src/api/python/helix</span></code>) built with <code class="docutils literal notranslate"><span class="pre">ctypes</span></code> over the <code class="docutils literal notranslate"><span class="pre">libhelix</span></code> shared library. Requires Python ≥ 3.9 and zero third-party runtime dependencies.</p>
+<section id="installation">
+<h2>Installation<a class="headerlink" href="#installation" title="Link to this heading"></a></h2>
+<p>First build <code class="docutils literal notranslate"><span class="pre">libhelix</span></code> (enabled by default in Release):</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>cmake<span class="w"> </span>--preset<span class="w"> </span>release
+cmake<span class="w"> </span>--build<span class="w"> </span>--preset<span class="w"> </span>release
+pip<span class="w"> </span>install<span class="w"> </span>-e<span class="w"> </span>src/api/python
+</pre></div>
+</div>
+<p>If <code class="docutils literal notranslate"><span class="pre">libhelix.{dylib,so,dll}</span></code> lives outside the standard build directories, set <code class="docutils literal notranslate"><span class="pre">HELIX_LIBRARY_PATH</span></code>:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">HELIX_LIBRARY_PATH</span><span class="o">=</span>/path/to/libhelix.dylib
+</pre></div>
+</div>
+</section>
+<section id="quickstart">
+<h2>Quickstart<a class="headerlink" href="#quickstart" title="Link to this heading"></a></h2>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">helix</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">hx</span>
+
+<span class="n">x</span><span class="p">,</span> <span class="n">y</span> <span class="o">=</span> <span class="n">hx</span><span class="o">.</span><span class="n">Ints</span><span class="p">(</span><span class="s2">"x y"</span><span class="p">)</span>
+<span class="n">s</span> <span class="o">=</span> <span class="n">hx</span><span class="o">.</span><span class="n">Solver</span><span class="p">()</span>
+<span class="n">s</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="n">x</span> <span class="o">&gt;</span> <span class="mi">0</span><span class="p">,</span> <span class="n">y</span> <span class="o">==</span> <span class="mi">2</span> <span class="o">*</span> <span class="n">x</span> <span class="o">+</span> <span class="mi">1</span><span class="p">,</span> <span class="n">y</span> <span class="o">&lt;</span> <span class="mi">10</span><span class="p">)</span>
+<span class="k">assert</span> <span class="n">s</span><span class="o">.</span><span class="n">check</span><span class="p">()</span> <span class="o">==</span> <span class="n">hx</span><span class="o">.</span><span class="n">sat</span>
+<span class="nb">print</span><span class="p">(</span><span class="n">s</span><span class="o">.</span><span class="n">model</span><span class="p">())</span>  <span class="c1"># e.g. [x = 1, y = 3]</span>
+</pre></div>
+</div>
+</section>
+<section id="craig-interpolation-sequence-tree">
+<h2>Craig Interpolation (Sequence &amp; Tree)<a class="headerlink" href="#craig-interpolation-sequence-tree" title="Link to this heading"></a></h2>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">helix</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">hx</span>
+
+<span class="n">ctx</span> <span class="o">=</span> <span class="n">hx</span><span class="o">.</span><span class="n">Context</span><span class="p">(</span><span class="n">produce_interpolants</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+<span class="n">a</span><span class="p">,</span> <span class="n">b</span> <span class="o">=</span> <span class="n">hx</span><span class="o">.</span><span class="n">Ints</span><span class="p">(</span><span class="s2">"a b"</span><span class="p">,</span> <span class="n">ctx</span><span class="p">)</span>
+<span class="n">p1</span><span class="p">,</span> <span class="n">p2</span><span class="p">,</span> <span class="n">p3</span> <span class="o">=</span> <span class="n">hx</span><span class="o">.</span><span class="n">Bools</span><span class="p">(</span><span class="s2">"p1 p2 p3"</span><span class="p">,</span> <span class="n">ctx</span><span class="p">)</span>
+
+<span class="n">s</span> <span class="o">=</span> <span class="n">hx</span><span class="o">.</span><span class="n">Solver</span><span class="p">(</span><span class="n">ctx</span><span class="o">=</span><span class="n">ctx</span><span class="p">)</span>
+<span class="n">s</span><span class="o">.</span><span class="n">assert_and_track</span><span class="p">(</span><span class="n">hx</span><span class="o">.</span><span class="n">And</span><span class="p">(</span><span class="n">a</span> <span class="o">&gt;=</span> <span class="mi">10</span><span class="p">,</span> <span class="n">b</span> <span class="o">==</span> <span class="n">a</span> <span class="o">+</span> <span class="mi">1</span><span class="p">),</span> <span class="n">p1</span><span class="p">)</span>
+<span class="n">s</span><span class="o">.</span><span class="n">assert_and_track</span><span class="p">(</span><span class="n">b</span> <span class="o">&lt;=</span> <span class="mi">5</span><span class="p">,</span> <span class="n">p2</span><span class="p">)</span>
+<span class="k">assert</span> <span class="n">s</span><span class="o">.</span><span class="n">check</span><span class="p">()</span> <span class="o">==</span> <span class="n">hx</span><span class="o">.</span><span class="n">unsat</span>
+<span class="nb">print</span><span class="p">(</span><span class="n">s</span><span class="o">.</span><span class="n">interpolants</span><span class="p">([</span><span class="n">p1</span><span class="p">,</span> <span class="n">p2</span><span class="p">]))</span>
+
+<span class="c1"># Tree interpolation with start_of_subtree:</span>
+<span class="n">st</span> <span class="o">=</span> <span class="n">hx</span><span class="o">.</span><span class="n">Solver</span><span class="p">(</span><span class="n">ctx</span><span class="o">=</span><span class="n">ctx</span><span class="p">)</span>
+<span class="n">st</span><span class="o">.</span><span class="n">assert_and_track</span><span class="p">(</span><span class="n">a</span> <span class="o">&gt;=</span> <span class="mi">10</span><span class="p">,</span> <span class="n">p1</span><span class="p">)</span>
+<span class="n">st</span><span class="o">.</span><span class="n">assert_and_track</span><span class="p">(</span><span class="n">b</span> <span class="o">==</span> <span class="n">a</span> <span class="o">+</span> <span class="mi">1</span><span class="p">,</span> <span class="n">p2</span><span class="p">)</span>
+<span class="n">st</span><span class="o">.</span><span class="n">assert_and_track</span><span class="p">(</span><span class="n">b</span> <span class="o">&lt;=</span> <span class="mi">5</span><span class="p">,</span> <span class="n">p3</span><span class="p">)</span>
+<span class="k">assert</span> <span class="n">st</span><span class="o">.</span><span class="n">check</span><span class="p">()</span> <span class="o">==</span> <span class="n">hx</span><span class="o">.</span><span class="n">unsat</span>
+<span class="nb">print</span><span class="p">(</span><span class="n">st</span><span class="o">.</span><span class="n">interpolants</span><span class="p">([</span><span class="n">p1</span><span class="p">,</span> <span class="n">p2</span><span class="p">,</span> <span class="n">p3</span><span class="p">],</span> <span class="n">start_of_subtree</span><span class="o">=</span><span class="p">[</span><span class="mi">0</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="mi">0</span><span class="p">]))</span>
+</pre></div>
+</div>
+</section>
+<section id="optimization-optimize">
+<h2>Optimization (<code class="docutils literal notranslate"><span class="pre">Optimize</span></code>)<a class="headerlink" href="#optimization-optimize" title="Link to this heading"></a></h2>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">helix</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">hx</span>
+
+<span class="n">x</span> <span class="o">=</span> <span class="n">hx</span><span class="o">.</span><span class="n">Int</span><span class="p">(</span><span class="s2">"x"</span><span class="p">)</span>
+<span class="n">opt</span> <span class="o">=</span> <span class="n">hx</span><span class="o">.</span><span class="n">Optimize</span><span class="p">()</span>
+<span class="n">opt</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="n">x</span> <span class="o">&gt;=</span> <span class="mi">0</span><span class="p">,</span> <span class="n">x</span> <span class="o">&lt;=</span> <span class="mi">10</span><span class="p">)</span>
+<span class="n">h</span> <span class="o">=</span> <span class="n">opt</span><span class="o">.</span><span class="n">maximize</span><span class="p">(</span><span class="mi">2</span> <span class="o">*</span> <span class="n">x</span> <span class="o">+</span> <span class="mi">1</span><span class="p">)</span>
+<span class="k">assert</span> <span class="n">opt</span><span class="o">.</span><span class="n">check</span><span class="p">()</span> <span class="o">==</span> <span class="n">hx</span><span class="o">.</span><span class="n">sat</span>
+<span class="nb">print</span><span class="p">(</span><span class="n">opt</span><span class="o">.</span><span class="n">upper</span><span class="p">(</span><span class="n">h</span><span class="p">),</span> <span class="n">opt</span><span class="o">.</span><span class="n">model</span><span class="p">())</span>
+</pre></div>
+</div>
+</section>
+<section id="constrained-horn-clauses-fixedpoint">
+<h2>Constrained Horn Clauses (<code class="docutils literal notranslate"><span class="pre">Fixedpoint</span></code>)<a class="headerlink" href="#constrained-horn-clauses-fixedpoint" title="Link to this heading"></a></h2>
+<p>See <code class="docutils literal notranslate"><span class="pre">tests/api/test_python_api_fixedpoint.py</span></code> for full <code class="docutils literal notranslate"><span class="pre">Fixedpoint</span></code> examples with <code class="docutils literal notranslate"><span class="pre">register_relation</span></code>, <code class="docutils literal notranslate"><span class="pre">rule</span></code>, <code class="docutils literal notranslate"><span class="pre">fact</span></code>, <code class="docutils literal notranslate"><span class="pre">query</span></code>, <code class="docutils literal notranslate"><span class="pre">get_answer</span></code>, and cover/frame inspection.</p>
+</section>
+<section id="floating-point-bit-vectors-strings">
+<h2>Floating-Point, Bit-Vectors &amp; Strings<a class="headerlink" href="#floating-point-bit-vectors-strings" title="Link to this heading"></a></h2>
+<p>Helix’s Python API exports Z3-compatible constructors and helpers across theories:</p>
+<ul class="simple">
+<li><p><strong>Core / Arithmetic</strong>: <code class="docutils literal notranslate"><span class="pre">Bool</span></code>, <code class="docutils literal notranslate"><span class="pre">Bools</span></code>, <code class="docutils literal notranslate"><span class="pre">Int</span></code>, <code class="docutils literal notranslate"><span class="pre">Ints</span></code>, <code class="docutils literal notranslate"><span class="pre">Real</span></code>, <code class="docutils literal notranslate"><span class="pre">Reals</span></code>, <code class="docutils literal notranslate"><span class="pre">And</span></code>, <code class="docutils literal notranslate"><span class="pre">Or</span></code>, <code class="docutils literal notranslate"><span class="pre">Not</span></code>, <code class="docutils literal notranslate"><span class="pre">Implies</span></code>, <code class="docutils literal notranslate"><span class="pre">Xor</span></code>, <code class="docutils literal notranslate"><span class="pre">If</span></code>, <code class="docutils literal notranslate"><span class="pre">Distinct</span></code>, <code class="docutils literal notranslate"><span class="pre">ToReal</span></code>, <code class="docutils literal notranslate"><span class="pre">ToInt</span></code>, <code class="docutils literal notranslate"><span class="pre">IsInt</span></code></p></li>
+<li><p><strong>Bit-Vectors</strong>: <code class="docutils literal notranslate"><span class="pre">BitVec</span></code>, <code class="docutils literal notranslate"><span class="pre">BitVecs</span></code>, <code class="docutils literal notranslate"><span class="pre">BitVecVal</span></code>, <code class="docutils literal notranslate"><span class="pre">Concat</span></code>, <code class="docutils literal notranslate"><span class="pre">Extract</span></code>, <code class="docutils literal notranslate"><span class="pre">ZeroExt</span></code>, <code class="docutils literal notranslate"><span class="pre">SignExt</span></code>, <code class="docutils literal notranslate"><span class="pre">RotateLeft</span></code>, <code class="docutils literal notranslate"><span class="pre">RotateRight</span></code>, <code class="docutils literal notranslate"><span class="pre">ULT</span></code>, <code class="docutils literal notranslate"><span class="pre">ULE</span></code>, <code class="docutils literal notranslate"><span class="pre">UGT</span></code>, <code class="docutils literal notranslate"><span class="pre">UGE</span></code>, <code class="docutils literal notranslate"><span class="pre">BV2Int</span></code>, <code class="docutils literal notranslate"><span class="pre">Int2BV</span></code></p></li>
+<li><p><strong>Arrays &amp; Datatypes</strong>: <code class="docutils literal notranslate"><span class="pre">Array</span></code>, <code class="docutils literal notranslate"><span class="pre">Select</span></code>, <code class="docutils literal notranslate"><span class="pre">Store</span></code>, <code class="docutils literal notranslate"><span class="pre">K</span></code> (constant array), <code class="docutils literal notranslate"><span class="pre">Datatype</span></code>, <code class="docutils literal notranslate"><span class="pre">EnumSort</span></code>, <code class="docutils literal notranslate"><span class="pre">TupleSort</span></code></p></li>
+<li><p><strong>Floating-Point</strong>: <code class="docutils literal notranslate"><span class="pre">FPSort</span></code>, <code class="docutils literal notranslate"><span class="pre">Float16</span></code>, <code class="docutils literal notranslate"><span class="pre">Float32</span></code>, <code class="docutils literal notranslate"><span class="pre">Float64</span></code>, <code class="docutils literal notranslate"><span class="pre">FP</span></code>, <code class="docutils literal notranslate"><span class="pre">FPVal</span></code>, <code class="docutils literal notranslate"><span class="pre">RNE</span></code>, <code class="docutils literal notranslate"><span class="pre">RNA</span></code>, <code class="docutils literal notranslate"><span class="pre">RTP</span></code>, <code class="docutils literal notranslate"><span class="pre">RTN</span></code>, <code class="docutils literal notranslate"><span class="pre">RTZ</span></code>, <code class="docutils literal notranslate"><span class="pre">fpAdd</span></code>, <code class="docutils literal notranslate"><span class="pre">fpSub</span></code>, <code class="docutils literal notranslate"><span class="pre">fpMul</span></code>, <code class="docutils literal notranslate"><span class="pre">fpDiv</span></code>, <code class="docutils literal notranslate"><span class="pre">fpFMA</span></code>, <code class="docutils literal notranslate"><span class="pre">fpSqrt</span></code></p></li>
+<li><p><strong>Finite Fields</strong>: <code class="docutils literal notranslate"><span class="pre">FiniteFieldSort</span></code>, <code class="docutils literal notranslate"><span class="pre">FiniteFieldVal</span></code>, <code class="docutils literal notranslate"><span class="pre">FiniteField</span></code>, <code class="docutils literal notranslate"><span class="pre">FiniteFields</span></code>, <code class="docutils literal notranslate"><span class="pre">FiniteFieldVector</span></code>, <code class="docutils literal notranslate"><span class="pre">FFNeg</span></code>, <code class="docutils literal notranslate"><span class="pre">FFAdd</span></code>, <code class="docutils literal notranslate"><span class="pre">FFSub</span></code>, <code class="docutils literal notranslate"><span class="pre">FFMul</span></code>, <code class="docutils literal notranslate"><span class="pre">FFBitsum</span></code>, <code class="docutils literal notranslate"><span class="pre">is_ff_sort</span></code>, <code class="docutils literal notranslate"><span class="pre">is_ff</span></code>, <code class="docutils literal notranslate"><span class="pre">is_ff_value</span></code></p></li>
+<li><p><strong>Special Relations</strong>: <code class="docutils literal notranslate"><span class="pre">PartialOrder</span></code>, <code class="docutils literal notranslate"><span class="pre">LinearOrder</span></code>, <code class="docutils literal notranslate"><span class="pre">PiecewiseLinearOrder</span></code>, <code class="docutils literal notranslate"><span class="pre">TreeOrder</span></code>, <code class="docutils literal notranslate"><span class="pre">TransitiveClosure</span></code> (see <a class="reference internal" href="../theories/special-relations.html"><span class="doc">Special Relations</span></a>)</p></li>
+<li><p><strong>SyGuS &amp; Abduction</strong>: <code class="docutils literal notranslate"><span class="pre">SyGuS</span></code>, <code class="docutils literal notranslate"><span class="pre">SyGuSGrammar</span></code> (<code class="docutils literal notranslate"><span class="pre">add_nt</span></code>, <code class="docutils literal notranslate"><span class="pre">add_rule</span></code>, <code class="docutils literal notranslate"><span class="pre">add_rules</span></code>, <code class="docutils literal notranslate"><span class="pre">add_op_rule</span></code>, <code class="docutils literal notranslate"><span class="pre">add_any_constant</span></code>, <code class="docutils literal notranslate"><span class="pre">add_any_variable</span></code>), <code class="docutils literal notranslate"><span class="pre">synth_solution</span></code>, <code class="docutils literal notranslate"><span class="pre">synth_no_solution</span></code>, <code class="docutils literal notranslate"><span class="pre">synth_unknown</span></code>, <code class="docutils literal notranslate"><span class="pre">Solver.abduct</span></code>, <code class="docutils literal notranslate"><span class="pre">Solver.abduct_next</span></code></p></li>
+<li><p><strong>Model Projection, Cores &amp; Blocking</strong>: <code class="docutils literal notranslate"><span class="pre">ModelRef.project</span></code>, <code class="docutils literal notranslate"><span class="pre">ModelRef.project_skolem</span></code>, <code class="docutils literal notranslate"><span class="pre">ModelRef.project_with_witness</span></code>, <code class="docutils literal notranslate"><span class="pre">ModelRef.extrapolate</span></code> / <code class="docutils literal notranslate"><span class="pre">model_extrapolate</span></code>, <code class="docutils literal notranslate"><span class="pre">Solver.block_model</span></code>, <code class="docutils literal notranslate"><span class="pre">Solver.block_model_values</span></code>, <code class="docutils literal notranslate"><span class="pre">Solver.model_core_string</span></code>, <code class="docutils literal notranslate"><span class="pre">Solver.timeout_core</span></code></p></li>
+<li><p><strong>Search Guidance, Cubes, Consequences &amp; Propagators</strong>: <code class="docutils literal notranslate"><span class="pre">Solver.consequences</span></code>, <code class="docutils literal notranslate"><span class="pre">Solver.cube</span></code>, <code class="docutils literal notranslate"><span class="pre">Solver.set_initial_value</span></code>, <code class="docutils literal notranslate"><span class="pre">Solver.prefer</span></code>, <code class="docutils literal notranslate"><span class="pre">Solver.reset_preferences</span></code>, <code class="docutils literal notranslate"><span class="pre">UserPropagateBase</span></code> (<code class="docutils literal notranslate"><span class="pre">add_fixed</span></code>, <code class="docutils literal notranslate"><span class="pre">add_final</span></code>, <code class="docutils literal notranslate"><span class="pre">add_eq</span></code>, <code class="docutils literal notranslate"><span class="pre">add_diseq</span></code>, <code class="docutils literal notranslate"><span class="pre">add_created</span></code>, <code class="docutils literal notranslate"><span class="pre">add_decide</span></code>, <code class="docutils literal notranslate"><span class="pre">add_on_binding</span></code>)</p></li>
+<li><p><strong>Quantifiers &amp; Solvers</strong>: <code class="docutils literal notranslate"><span class="pre">ForAll</span></code>, <code class="docutils literal notranslate"><span class="pre">Exists</span></code>, <code class="docutils literal notranslate"><span class="pre">Solver</span></code>, <code class="docutils literal notranslate"><span class="pre">SolverFor(logic)</span></code>, <code class="docutils literal notranslate"><span class="pre">Optimize</span></code>, <code class="docutils literal notranslate"><span class="pre">Fixedpoint</span></code>, <code class="docutils literal notranslate"><span class="pre">Tactic</span></code>, <code class="docutils literal notranslate"><span class="pre">Goal</span></code>, <code class="docutils literal notranslate"><span class="pre">Probe</span></code></p></li>
+<li><p><strong>Contexts &amp; Params</strong>: <code class="docutils literal notranslate"><span class="pre">Context</span></code>, <code class="docutils literal notranslate"><span class="pre">main_ctx()</span></code>, <code class="docutils literal notranslate"><span class="pre">set_param</span></code>, <code class="docutils literal notranslate"><span class="pre">get_param</span></code>, <code class="docutils literal notranslate"><span class="pre">reset_params</span></code></p></li>
+</ul>
+</section>
+<section id="thread-safety-in-python">
+<h2>Thread Safety in Python<a class="headerlink" href="#thread-safety-in-python" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p>Always pass an explicit <code class="docutils literal notranslate"><span class="pre">ctx=hx.Context(...)</span></code> per worker thread when solving concurrently; do <strong>not</strong> share the default <code class="docutils literal notranslate"><span class="pre">main_ctx()</span></code> across threads.</p></li>
+<li><p>Cross-thread GC finalization is handled safely because <code class="docutils literal notranslate"><span class="pre">helix</span></code> enables <code class="docutils literal notranslate"><span class="pre">Helix_enable_concurrent_dec_ref</span></code>.</p></li>
+<li><p>Calling <code class="docutils literal notranslate"><span class="pre">ctx.interrupt()</span></code> or <code class="docutils literal notranslate"><span class="pre">s.interrupt()</span></code> from another thread is safe.</p></li>
+</ul>
+</section>
+<section id="troubleshooting">
+<h2>Troubleshooting<a class="headerlink" href="#troubleshooting" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p><strong>Library not found</strong>: Confirm <code class="docutils literal notranslate"><span class="pre">libhelix</span></code> is built (<code class="docutils literal notranslate"><span class="pre">HELIX_BUILD_SHARED=ON</span></code>) or export <code class="docutils literal notranslate"><span class="pre">HELIX_LIBRARY_PATH</span></code>.</p></li>
+<li><p><strong>Running Python API tests</strong>: Run <code class="docutils literal notranslate"><span class="pre">ctest</span> <span class="pre">--preset</span> <span class="pre">release</span> <span class="pre">-R</span> <span class="pre">python</span></code> after building.</p></li>
+<li><p><strong>API tests reference</strong>: Browse <code class="docutils literal notranslate"><span class="pre">tests/api/test_python_api_*.py</span></code> (<code class="docutils literal notranslate"><span class="pre">core</span></code>, <code class="docutils literal notranslate"><span class="pre">solver</span></code>, <code class="docutils literal notranslate"><span class="pre">ff</span></code>, <code class="docutils literal notranslate"><span class="pre">fp</span></code>, <code class="docutils literal notranslate"><span class="pre">opt</span></code>, <code class="docutils literal notranslate"><span class="pre">fixedpoint</span></code>, <code class="docutils literal notranslate"><span class="pre">parity_and_stress</span></code>).</p></li>
+</ul>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="c.html" class="btn btn-neutral float-left" title="C API" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="../options.html" class="btn btn-neutral float-right" title="Options Reference" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2027, the authors of Helix.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

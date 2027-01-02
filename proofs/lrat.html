@@ -1,0 +1,166 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Proof Format: LRAT (Bit-Vectors) &mdash; Helix 0.1.1 documentation</title>
+      <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../_static/documentation_options.js?v=a58bc63e"></script>
+      <script src="../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../genindex.html" />
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="Resource Limits &amp; Interruption" href="../resource-limits.html" />
+    <link rel="prev" title="Proof Format: Alethe" href="alethe.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../index.html" class="icon icon-home">
+            Helix
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../installation.html">Installation &amp; Building</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../binary/binary.html">Binary (CLI) Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../api/api.html">API Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../options.html">Options Reference</a></li>
+<li class="toctree-l1 current"><a class="reference internal" href="proofs.html">Proof Production &amp; Verification</a><ul class="current">
+<li class="toctree-l2"><a class="reference internal" href="proofs.html#proof-modes-simplification">Proof Modes &amp; Simplification</a></li>
+<li class="toctree-l2 current"><a class="reference internal" href="proofs.html#standalone-proof-checker-helix-proofcheck">Standalone Proof Checker (<code class="docutils literal notranslate"><span class="pre">helix_proofcheck</span></code>)</a><ul class="current">
+<li class="toctree-l3"><a class="reference internal" href="resolute.html">Native Resolute Proofs</a></li>
+<li class="toctree-l3"><a class="reference internal" href="alethe.html">Proof Format: Alethe</a></li>
+<li class="toctree-l3 current"><a class="current reference internal" href="#">Proof Format: LRAT (Bit-Vectors)</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="#usage">Usage</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#verification-details">Verification Details</a></li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="../resource-limits.html">Resource Limits &amp; Interruption</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../statistics.html">Statistics &amp; Phase Timers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/examples.html">Examples</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../theories/theories.html">Theories, Engines &amp; Frontends Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Helix Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proof_milestones.html">Proof Milestones</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../references.html">References &amp; Acknowledgements</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../genindex.html">Index</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../index.html">Helix</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="proofs.html">Proof Production &amp; Verification</a></li>
+      <li class="breadcrumb-item active">Proof Format: LRAT (Bit-Vectors)</li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="proof-format-lrat-bit-vectors">
+<h1>Proof Format: LRAT (Bit-Vectors)<a class="headerlink" href="#proof-format-lrat-bit-vectors" title="Link to this heading"></a></h1>
+<p>For <code class="docutils literal notranslate"><span class="pre">QF_BV</span></code> queries solved via the standalone bit-vector stack with <strong>CaDiCaL ≥ 3.0</strong>, Helix supports ASCII <strong>LRAT</strong> proof extraction and exact RUP/RAT verification (<code class="docutils literal notranslate"><span class="pre">src/sat/lrat_proof.{hpp,cpp}</span></code>).</p>
+<section id="usage">
+<h2>Usage<a class="headerlink" href="#usage" title="Link to this heading"></a></h2>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>./build/release/src/helix_proofcheck<span class="w"> </span>--lrat<span class="w"> </span>bv_unsat.smt2
+</pre></div>
+</div>
+<p>Via options:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>./build/release/src/helix<span class="w"> </span>-q<span class="w"> </span>-o<span class="w"> </span>produce-proofs<span class="o">=</span><span class="nb">true</span><span class="w"> </span>-o<span class="w"> </span>proof-format<span class="o">=</span>lrat<span class="w"> </span>-o<span class="w"> </span>sat-solver<span class="o">=</span>cadical<span class="w"> </span>bv_unsat.smt2
+</pre></div>
+</div>
+<div class="admonition important">
+<p class="admonition-title">Important</p>
+<p>LRAT checking currently requires <code class="docutils literal notranslate"><span class="pre">QF_BV</span></code> and the CaDiCaL SAT backend (<code class="docutils literal notranslate"><span class="pre">lrat=1,</span> <span class="pre">binary=0</span></code>). If another backend or logic is active, <code class="docutils literal notranslate"><span class="pre">helix_proofcheck</span> <span class="pre">--lrat</span></code> reports:
+<code class="docutils literal notranslate"><span class="pre">(error</span> <span class="pre">&quot;LRAT</span> <span class="pre">proof</span> <span class="pre">unavailable</span> <span class="pre">for</span> <span class="pre">this</span> <span class="pre">query</span> <span class="pre">(requires</span> <span class="pre">QF_BV</span> <span class="pre">+</span> <span class="pre">CaDiCaL)&quot;)</span></code>.</p>
+</div>
+</section>
+<section id="verification-details">
+<h2>Verification Details<a class="headerlink" href="#verification-details" title="Link to this heading"></a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">verify_lrat_indexed(...)</span></code> verifies each step strictly against explicit clause IDs (supporting incremental SAT solving where derived clauses interleave with newly added original clauses):</p>
+<ol class="arabic simple">
+<li><p>Parses ASCII LRAT addition and deletion steps (<code class="docutils literal notranslate"><span class="pre">parse_lrat_text</span></code>).</p></li>
+<li><p>Checks every derived clause by exact <strong>RUP</strong> (Reverse Unit Propagation) and <strong>RAT</strong> (Resolution Asymmetric Tautology) antecedent witnesses.</p></li>
+<li><p>Confirms the proof concludes with either the empty clause (<code class="docutils literal notranslate"><span class="pre">empty=1</span></code>) or a clause consisting solely of negated assumptions (<code class="docutils literal notranslate"><span class="pre">assump=1</span></code>).</p></li>
+</ol>
+<p>Statistics emitted by <code class="docutils literal notranslate"><span class="pre">helix_proofcheck</span> <span class="pre">--lrat</span></code>:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">orig</span></code> — number of traced original CNF clauses</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">added</span></code> — added LRAT clause steps</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">del</span></code> — deletion steps</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">rat</span></code> — RAT witness steps</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">empty</span></code> / <code class="docutils literal notranslate"><span class="pre">assump</span></code> — whether the empty clause or assumption conflict was concluded</p></li>
+</ul>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="alethe.html" class="btn btn-neutral float-left" title="Proof Format: Alethe" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="../resource-limits.html" class="btn btn-neutral float-right" title="Resource Limits &amp; Interruption" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2027, the authors of Helix.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

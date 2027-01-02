@@ -1,0 +1,270 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Special Relations &mdash; Helix 0.1.1 documentation</title>
+      <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../_static/documentation_options.js?v=a58bc63e"></script>
+      <script src="../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
+      <script defer="defer" src="https://cdn.jsdelivr.net/npm/mathjax@4/tex-mml-chtml.js"></script>
+    <script src="../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../genindex.html" />
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="Quantifiers, Exists-Forall, QSAT &amp; FO Engines" href="quantifiers.html" />
+    <link rel="prev" title="UF, Arrays, Datatypes &amp; Finite Fields" href="arrays-uf-datatypes.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../index.html" class="icon icon-home">
+            Helix
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../installation.html">Installation &amp; Building</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../binary/binary.html">Binary (CLI) Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../api/api.html">API Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../options.html">Options Reference</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proofs/proofs.html">Proof Production &amp; Verification</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../resource-limits.html">Resource Limits &amp; Interruption</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../statistics.html">Statistics &amp; Phase Timers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/examples.html">Examples</a></li>
+<li class="toctree-l1 current"><a class="reference internal" href="theories.html">Theories, Engines &amp; Frontends Overview</a><ul class="current">
+<li class="toctree-l2"><a class="reference internal" href="theories.html#logic-parsing-feature-flags">Logic Parsing &amp; Feature Flags</a></li>
+<li class="toctree-l2 current"><a class="reference internal" href="theories.html#engine-dispatch-overview">Engine Dispatch Overview</a><ul class="current">
+<li class="toctree-l3"><a class="reference internal" href="arithmetic.html">Arithmetic &amp; MCSAT</a></li>
+<li class="toctree-l3"><a class="reference internal" href="bitvectors.html">Bit-Vectors</a></li>
+<li class="toctree-l3"><a class="reference internal" href="floatingpoint.html">Floating-Point Arithmetic</a></li>
+<li class="toctree-l3"><a class="reference internal" href="strings.html">Strings &amp; Regular Languages</a></li>
+<li class="toctree-l3"><a class="reference internal" href="arrays-uf-datatypes.html">UF, Arrays, Datatypes &amp; Finite Fields</a></li>
+<li class="toctree-l3 current"><a class="current reference internal" href="#">Special Relations</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="#no-special-sort-declarations-required">No Special Sort Declarations Required</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#supported-relations-smt-lib-2-syntax">Supported Relations &amp; SMT-LIB 2 Syntax</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#decision-procedure-soundness-features">Decision Procedure &amp; Soundness Features</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#examples">Examples</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#supported-commands-limitations">Supported Commands &amp; Limitations</a></li>
+</ul>
+</li>
+<li class="toctree-l3"><a class="reference internal" href="quantifiers.html">Quantifiers, Exists-Forall, QSAT &amp; FO Engines</a></li>
+<li class="toctree-l3"><a class="reference internal" href="sygus.html">SyGuS, Abduction &amp; <code class="docutils literal notranslate"><span class="pre">find-synth</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="tptp.html">TPTP Frontend (CNF / FOF / TFF / TF1)</a></li>
+<li class="toctree-l3"><a class="reference internal" href="interpolation.html">Craig Interpolation</a></li>
+<li class="toctree-l3"><a class="reference internal" href="optimization.html">Optimization (MaxSMT &amp; OMT)</a></li>
+<li class="toctree-l3"><a class="reference internal" href="chc.html">Constrained Horn Clauses (CHC / Horn)</a></li>
+</ul>
+</li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Helix Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proof_milestones.html">Proof Milestones</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../references.html">References &amp; Acknowledgements</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../genindex.html">Index</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../index.html">Helix</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="theories.html">Theories, Engines &amp; Frontends Overview</a></li>
+      <li class="breadcrumb-item active">Special Relations</li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="special-relations">
+<h1>Special Relations<a class="headerlink" href="#special-relations" title="Link to this heading"></a></h1>
+<p>Helix implements a Z3-compatible <strong>Special Relations</strong> theory plugin inside the core CDCL(T) engine (<code class="docutils literal notranslate"><span class="pre">src/theory/specrels/special_relations_theory.{hpp,cpp}</span></code>), supporting four built-in order relation families and irreflexive transitive closure over arbitrary sorts.</p>
+<section id="no-special-sort-declarations-required">
+<h2>No Special Sort Declarations Required<a class="headerlink" href="#no-special-sort-declarations-required" title="Link to this heading"></a></h2>
+<p>Special relations are <strong>sort-polymorphic binary predicates</strong> of signature <code class="docutils literal notranslate"><span class="pre">(S,</span> <span class="pre">S)</span> <span class="pre">-&gt;</span> <span class="pre">Bool</span></code>. They can be applied directly to terms of any existing sort—uninterpreted sorts (<code class="docutils literal notranslate"><span class="pre">declare-sort</span></code>), <code class="docutils literal notranslate"><span class="pre">Int</span></code>, <code class="docutils literal notranslate"><span class="pre">Real</span></code>, <code class="docutils literal notranslate"><span class="pre">Bool</span></code>, <code class="docutils literal notranslate"><span class="pre">BitVec</span></code>, <code class="docutils literal notranslate"><span class="pre">String</span></code>, algebraic <code class="docutils literal notranslate"><span class="pre">Datatype</span></code>, or <code class="docutils literal notranslate"><span class="pre">Array</span></code>—without declaring a special domain sort. Use <code class="docutils literal notranslate"><span class="pre">(set-logic</span> <span class="pre">ALL)</span></code> (or omit <code class="docutils literal notranslate"><span class="pre">set-logic</span></code>, which defaults to <code class="docutils literal notranslate"><span class="pre">ALL</span></code>).</p>
+</section>
+<section id="supported-relations-smt-lib-2-syntax">
+<h2>Supported Relations &amp; SMT-LIB 2 Syntax<a class="headerlink" href="#supported-relations-smt-lib-2-syntax" title="Link to this heading"></a></h2>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>SMT-LIB 2 Syntax</p></th>
+<th class="head"><p>Semantics</p></th>
+<th class="head"><p>Key Axioms</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">(_</span> <span class="pre">partial-order</span> <span class="pre">k)</span></code></p></td>
+<td><p>Partial order (index <code class="docutils literal notranslate"><span class="pre">k</span></code>)</p></td>
+<td><p>Reflexive, transitive, antisymmetric (<span class="math notranslate nohighlight">\(R(x,y) \land R(y,x) \Rightarrow x = y\)</span>)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">(_</span> <span class="pre">linear-order</span> <span class="pre">k)</span></code></p></td>
+<td><p>Linear (total) order</p></td>
+<td><p>Partial order + totality (<span class="math notranslate nohighlight">\(R(x,y) \lor R(y,x)\)</span>)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">(_</span> <span class="pre">piecewise-linear-order</span> <span class="pre">k)</span></code></p></td>
+<td><p>Piecewise-linear order</p></td>
+<td><p>Disjoint union of linear orders (elements in the same undirected component are totally ordered; separate components may be incomparable)</p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">(_</span> <span class="pre">tree-order</span> <span class="pre">k)</span></code></p></td>
+<td><p>Tree / forest order</p></td>
+<td><p>Partial order + linearly ordered predecessor chains (<span class="math notranslate nohighlight">\(R(x,z) \land R(y,z) \Rightarrow R(x,y) \lor R(y,x)\)</span>)</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">(_</span> <span class="pre">transitive-closure</span> <span class="pre">R)</span></code></p></td>
+<td><p>Irreflexive transitive closure <span class="math notranslate nohighlight">\(R^+\)</span></p></td>
+<td><p>Non-empty finite paths over any binary predicate <code class="docutils literal notranslate"><span class="pre">R</span> <span class="pre">:</span> <span class="pre">(S,</span> <span class="pre">S)</span> <span class="pre">-&gt;</span> <span class="pre">Bool</span></code> (uninterpreted <code class="docutils literal notranslate"><span class="pre">declare-fun</span></code>, <code class="docutils literal notranslate"><span class="pre">define-fun</span></code>, or another special relation)</p></td>
+</tr>
+</tbody>
+</table>
+<ul class="simple">
+<li><p>Distinct integer indices <code class="docutils literal notranslate"><span class="pre">k</span> <span class="pre">=</span> <span class="pre">0,</span> <span class="pre">1,</span> <span class="pre">...</span></code> denote independent relations on the same sort.</p></li>
+<li><p>Unindexed shorthands (<code class="docutils literal notranslate"><span class="pre">partial-order</span></code>, <code class="docutils literal notranslate"><span class="pre">linear-order</span></code>, <code class="docutils literal notranslate"><span class="pre">piecewise-linear-order</span></code>, <code class="docutils literal notranslate"><span class="pre">tree-order</span></code>) are also accepted.</p></li>
+<li><p>Nested qualified base relations are supported for transitive closure, e.g. <code class="docutils literal notranslate"><span class="pre">((_</span> <span class="pre">transitive-closure</span> <span class="pre">((_</span> <span class="pre">tree-order</span> <span class="pre">0)</span> <span class="pre">(S</span> <span class="pre">S)</span> <span class="pre">Bool))</span> <span class="pre">a</span> <span class="pre">c)</span></code>.</p></li>
+</ul>
+</section>
+<section id="decision-procedure-soundness-features">
+<h2>Decision Procedure &amp; Soundness Features<a class="headerlink" href="#decision-procedure-soundness-features" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p><strong>Congruence-Closure Quotient Graphs</strong>: Runs iterative Tarjan SCC negative-cycle detection and antisymmetry equality propagation into <code class="docutils literal notranslate"><span class="pre">CClosure</span></code> and arithmetic/theory solvers (e.g. <code class="docutils literal notranslate"><span class="pre">PO(x,</span> <span class="pre">y)</span> <span class="pre">/\</span> <span class="pre">PO(y,</span> <span class="pre">x)</span> <span class="pre">/\</span> <span class="pre">y</span> <span class="pre">=</span> <span class="pre">x</span> <span class="pre">+</span> <span class="pre">1</span></code> is <code class="docutils literal notranslate"><span class="pre">unsat</span></code>).</p></li>
+<li><p><strong>Sound Piecewise-Linear Explanations</strong>: Uses shortest undirected-path BFS within connected components so <code class="docutils literal notranslate"><span class="pre">piecewise-linear-order</span></code> conflicts never over-strengthen into <code class="docutils literal notranslate"><span class="pre">linear-order</span></code> across backtracking.</p></li>
+<li><p><strong>Three-Stage Tree-Order Solving</strong>: Combines fixpoint predecessor deduction, SCC antisymmetry merging, and post-order Euler-interval forest construction with opposite-polarity choice-axiom splitting <code class="docutils literal notranslate"><span class="pre">R(v1,</span> <span class="pre">v2)</span> <span class="pre">\/</span> <span class="pre">R(v2,</span> <span class="pre">v1)</span></code>.</p></li>
+<li><p><strong>Shortest-Path Transitive Closure</strong>: Enforces <span class="math notranslate nohighlight">\(R \Rightarrow R^+\)</span>, equivalence <span class="math notranslate nohighlight">\(TC(f) \Leftrightarrow f\)</span> when <span class="math notranslate nohighlight">\(f\)</span> is already transitive, contrapositive <span class="math notranslate nohighlight">\(\neg TC(f)(u,v) \Rightarrow \neg f(u,v)\)</span>, non-empty path negative consistency, and lazy <code class="docutils literal notranslate"><span class="pre">&#64;specrel.next</span></code> witness unfolding with acyclicity disequalities. For pure uninterpreted <code class="docutils literal notranslate"><span class="pre">R</span></code>, models fix <code class="docutils literal notranslate"><span class="pre">R</span></code>’s default value to <code class="docutils literal notranslate"><span class="pre">false</span></code> (finite table semantics) and verify concrete finite paths; for negative <code class="docutils literal notranslate"><span class="pre">TC</span></code> over infinite <code class="docutils literal notranslate"><span class="pre">define-fun</span></code> base relations, Helix conservatively returns <code class="docutils literal notranslate"><span class="pre">unknown</span></code> unless a concrete refutation is found.</p></li>
+<li><p><strong>Interpreted-Domain Strict-Separation Disequalities</strong>: For every negated order atom <code class="docutils literal notranslate"><span class="pre">(not</span> <span class="pre">R(a,</span> <span class="pre">b))</span></code> over interpreted domains (<code class="docutils literal notranslate"><span class="pre">Bool</span></code>, <code class="docutils literal notranslate"><span class="pre">Int</span></code>, <code class="docutils literal notranslate"><span class="pre">Real</span></code>, <code class="docutils literal notranslate"><span class="pre">BitVec</span></code>, <code class="docutils literal notranslate"><span class="pre">Datatype</span></code>, <code class="docutils literal notranslate"><span class="pre">String</span></code>, <code class="docutils literal notranslate"><span class="pre">Array</span></code>, <code class="docutils literal notranslate"><span class="pre">FiniteField</span></code>), propagates <code class="docutils literal notranslate"><span class="pre">u</span> <span class="pre">!=</span> <span class="pre">v</span></code> for all <span class="math notranslate nohighlight">\((u, v) \in \mathrm{Reach}(a) \times \mathrm{Pre}(b)\)</span>, deciding finite-domain cardinality bounds (such as 3-chains over <code class="docutils literal notranslate"><span class="pre">Bool</span></code> or <code class="docutils literal notranslate"><span class="pre">(_</span> <span class="pre">BitVec</span> <span class="pre">1)</span></code>) and ensuring collision-free models.</p></li>
+<li><p><strong>Model Construction &amp; Validation</strong>: Full <code class="docutils literal notranslate"><span class="pre">get-value</span></code>, <code class="docutils literal notranslate"><span class="pre">--check-models</span></code> (<code class="docutils literal notranslate"><span class="pre">:model-check-mode</span> <span class="pre">true</span></code>), and snapshot/translated C/C++/Python <code class="docutils literal notranslate"><span class="pre">model.eval(...)</span></code> support.</p></li>
+</ul>
+</section>
+<section id="examples">
+<h2>Examples<a class="headerlink" href="#examples" title="Link to this heading"></a></h2>
+<section id="smt-lib-2">
+<h3>SMT-LIB 2<a class="headerlink" href="#smt-lib-2" title="Link to this heading"></a></h3>
+<div class="highlight-lisp notranslate"><div class="highlight"><pre><span></span><span class="p">(</span><span class="nv">set-logic</span><span class="w"> </span><span class="nv">ALL</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">set-option</span><span class="w"> </span><span class="ss">:produce-models</span><span class="w"> </span><span class="nv">true</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-sort</span><span class="w"> </span><span class="nv">Node</span><span class="w"> </span><span class="mi">0</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-fun</span><span class="w"> </span><span class="nv">edge</span><span class="w"> </span><span class="p">(</span><span class="nv">Node</span><span class="w"> </span><span class="nv">Node</span><span class="p">)</span><span class="w"> </span><span class="nv">Bool</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-const</span><span class="w"> </span><span class="nv">a</span><span class="w"> </span><span class="nv">Node</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-const</span><span class="w"> </span><span class="nv">b</span><span class="w"> </span><span class="nv">Node</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">declare-const</span><span class="w"> </span><span class="nv">c</span><span class="w"> </span><span class="nv">Node</span><span class="p">)</span>
+
+<span class="c1">; Tree-order branching is satisfiable; inverted diamond is unsat</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">((</span><span class="nv">_</span><span class="w"> </span><span class="nv">tree-order</span><span class="w"> </span><span class="mi">0</span><span class="p">)</span><span class="w"> </span><span class="nv">a</span><span class="w"> </span><span class="nv">b</span><span class="p">))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">((</span><span class="nv">_</span><span class="w"> </span><span class="nv">tree-order</span><span class="w"> </span><span class="mi">0</span><span class="p">)</span><span class="w"> </span><span class="nv">a</span><span class="w"> </span><span class="nv">c</span><span class="p">))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nb">not</span><span class="w"> </span><span class="p">((</span><span class="nv">_</span><span class="w"> </span><span class="nv">tree-order</span><span class="w"> </span><span class="mi">0</span><span class="p">)</span><span class="w"> </span><span class="nv">b</span><span class="w"> </span><span class="nv">c</span><span class="p">)))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nb">not</span><span class="w"> </span><span class="p">((</span><span class="nv">_</span><span class="w"> </span><span class="nv">tree-order</span><span class="w"> </span><span class="mi">0</span><span class="p">)</span><span class="w"> </span><span class="nv">c</span><span class="w"> </span><span class="nv">b</span><span class="p">)))</span>
+
+<span class="c1">; Multi-step reachability without direct edge or cycle</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">((</span><span class="nv">_</span><span class="w"> </span><span class="nv">transitive-closure</span><span class="w"> </span><span class="nv">edge</span><span class="p">)</span><span class="w"> </span><span class="nv">a</span><span class="w"> </span><span class="nv">c</span><span class="p">))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nb">not</span><span class="w"> </span><span class="p">(</span><span class="nv">edge</span><span class="w"> </span><span class="nv">a</span><span class="w"> </span><span class="nv">c</span><span class="p">)))</span>
+<span class="p">(</span><span class="nb">assert</span><span class="w"> </span><span class="p">(</span><span class="nb">not</span><span class="w"> </span><span class="p">((</span><span class="nv">_</span><span class="w"> </span><span class="nv">transitive-closure</span><span class="w"> </span><span class="nv">edge</span><span class="p">)</span><span class="w"> </span><span class="nv">c</span><span class="w"> </span><span class="nv">a</span><span class="p">)))</span>
+<span class="p">(</span><span class="nv">check-sat</span><span class="p">)</span>
+<span class="p">(</span><span class="nv">get-value</span><span class="w"> </span><span class="p">(((</span><span class="nv">_</span><span class="w"> </span><span class="nv">tree-order</span><span class="w"> </span><span class="mi">0</span><span class="p">)</span><span class="w"> </span><span class="nv">a</span><span class="w"> </span><span class="nv">b</span><span class="p">)</span><span class="w"> </span><span class="p">((</span><span class="nv">_</span><span class="w"> </span><span class="nv">transitive-closure</span><span class="w"> </span><span class="nv">edge</span><span class="p">)</span><span class="w"> </span><span class="nv">a</span><span class="w"> </span><span class="nv">c</span><span class="p">)))</span>
+</pre></div>
+</div>
+</section>
+<section id="c-api">
+<h3>C++ API<a class="headerlink" href="#c-api" title="Link to this heading"></a></h3>
+<div class="highlight-cpp notranslate"><div class="highlight"><pre><span></span><span class="n">helix</span><span class="o">::</span><span class="n">context</span><span class="w"> </span><span class="n">c</span><span class="p">;</span>
+<span class="n">helix</span><span class="o">::</span><span class="n">sort</span><span class="w"> </span><span class="n">S</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">c</span><span class="p">.</span><span class="n">uninterpreted_sort</span><span class="p">(</span><span class="s">"Node"</span><span class="p">);</span>
+<span class="n">helix</span><span class="o">::</span><span class="n">expr</span><span class="w"> </span><span class="n">a</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">c</span><span class="p">.</span><span class="n">constant</span><span class="p">(</span><span class="s">"a"</span><span class="p">,</span><span class="w"> </span><span class="n">S</span><span class="p">),</span><span class="w"> </span><span class="n">b</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">c</span><span class="p">.</span><span class="n">constant</span><span class="p">(</span><span class="s">"b"</span><span class="p">,</span><span class="w"> </span><span class="n">S</span><span class="p">);</span>
+<span class="n">helix</span><span class="o">::</span><span class="n">func_decl</span><span class="w"> </span><span class="n">po</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">helix</span><span class="o">::</span><span class="n">partial_order</span><span class="p">(</span><span class="n">S</span><span class="p">,</span><span class="w"> </span><span class="mi">0</span><span class="p">);</span>
+<span class="n">helix</span><span class="o">::</span><span class="n">func_decl</span><span class="w"> </span><span class="n">R</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">c</span><span class="p">.</span><span class="n">function</span><span class="p">(</span><span class="s">"edge"</span><span class="p">,</span><span class="w"> </span><span class="n">S</span><span class="p">,</span><span class="w"> </span><span class="n">S</span><span class="p">,</span><span class="w"> </span><span class="n">c</span><span class="p">.</span><span class="n">bool_sort</span><span class="p">());</span>
+<span class="n">helix</span><span class="o">::</span><span class="n">func_decl</span><span class="w"> </span><span class="n">tcR</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">helix</span><span class="o">::</span><span class="n">transitive_closure</span><span class="p">(</span><span class="n">R</span><span class="p">);</span><span class="w"> </span><span class="c1">// or R.transitive_closure()</span>
+
+<span class="n">helix</span><span class="o">::</span><span class="n">solver</span><span class="w"> </span><span class="n">s</span><span class="p">(</span><span class="n">c</span><span class="p">,</span><span class="w"> </span><span class="s">"ALL"</span><span class="p">);</span>
+<span class="n">s</span><span class="p">.</span><span class="n">add</span><span class="p">(</span><span class="n">po</span><span class="p">(</span><span class="n">a</span><span class="p">,</span><span class="w"> </span><span class="n">b</span><span class="p">)</span><span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="n">tcR</span><span class="p">(</span><span class="n">a</span><span class="p">,</span><span class="w"> </span><span class="n">b</span><span class="p">)</span><span class="w"> </span><span class="o">&amp;&amp;</span><span class="w"> </span><span class="o">!</span><span class="n">R</span><span class="p">(</span><span class="n">a</span><span class="p">,</span><span class="w"> </span><span class="n">b</span><span class="p">));</span>
+<span class="n">assert</span><span class="p">(</span><span class="n">s</span><span class="p">.</span><span class="n">check</span><span class="p">()</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="n">helix</span><span class="o">::</span><span class="n">sat</span><span class="p">);</span>
+<span class="n">helix</span><span class="o">::</span><span class="n">model</span><span class="w"> </span><span class="n">m</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">s</span><span class="p">.</span><span class="n">get_model</span><span class="p">();</span>
+<span class="n">assert</span><span class="p">(</span><span class="n">m</span><span class="p">.</span><span class="n">eval</span><span class="p">(</span><span class="n">tcR</span><span class="p">(</span><span class="n">a</span><span class="p">,</span><span class="w"> </span><span class="n">b</span><span class="p">),</span><span class="w"> </span><span class="nb">true</span><span class="p">).</span><span class="n">is_true</span><span class="p">());</span>
+</pre></div>
+</div>
+</section>
+<section id="python-api">
+<h3>Python API<a class="headerlink" href="#python-api" title="Link to this heading"></a></h3>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="kn">import</span><span class="w"> </span><span class="nn">helix</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">hx</span>
+
+<span class="n">S</span> <span class="o">=</span> <span class="n">hx</span><span class="o">.</span><span class="n">DeclareSort</span><span class="p">(</span><span class="s2">"Node"</span><span class="p">)</span>
+<span class="n">a</span><span class="p">,</span> <span class="n">b</span><span class="p">,</span> <span class="n">c</span> <span class="o">=</span> <span class="n">hx</span><span class="o">.</span><span class="n">Consts</span><span class="p">(</span><span class="s2">"a b c"</span><span class="p">,</span> <span class="n">S</span><span class="p">)</span>
+<span class="n">po</span> <span class="o">=</span> <span class="n">hx</span><span class="o">.</span><span class="n">PartialOrder</span><span class="p">(</span><span class="n">S</span><span class="p">,</span> <span class="mi">0</span><span class="p">)</span>       <span class="c1"># also LinearOrder, PiecewiseLinearOrder, TreeOrder</span>
+<span class="n">R</span> <span class="o">=</span> <span class="n">hx</span><span class="o">.</span><span class="n">Function</span><span class="p">(</span><span class="s2">"edge"</span><span class="p">,</span> <span class="n">S</span><span class="p">,</span> <span class="n">S</span><span class="p">,</span> <span class="n">hx</span><span class="o">.</span><span class="n">BoolSort</span><span class="p">())</span>
+<span class="n">tcR</span> <span class="o">=</span> <span class="n">hx</span><span class="o">.</span><span class="n">TransitiveClosure</span><span class="p">(</span><span class="n">R</span><span class="p">)</span>
+
+<span class="n">s</span> <span class="o">=</span> <span class="n">hx</span><span class="o">.</span><span class="n">Solver</span><span class="p">()</span>
+<span class="n">s</span><span class="o">.</span><span class="n">add</span><span class="p">(</span><span class="n">po</span><span class="p">(</span><span class="n">a</span><span class="p">,</span> <span class="n">b</span><span class="p">),</span> <span class="n">tcR</span><span class="p">(</span><span class="n">b</span><span class="p">,</span> <span class="n">c</span><span class="p">),</span> <span class="n">hx</span><span class="o">.</span><span class="n">Not</span><span class="p">(</span><span class="n">R</span><span class="p">(</span><span class="n">b</span><span class="p">,</span> <span class="n">c</span><span class="p">)))</span>
+<span class="k">assert</span> <span class="n">s</span><span class="o">.</span><span class="n">check</span><span class="p">()</span> <span class="o">==</span> <span class="n">hx</span><span class="o">.</span><span class="n">sat</span>
+<span class="n">m</span> <span class="o">=</span> <span class="n">s</span><span class="o">.</span><span class="n">model</span><span class="p">()</span>
+<span class="k">assert</span> <span class="n">hx</span><span class="o">.</span><span class="n">is_true</span><span class="p">(</span><span class="n">m</span><span class="o">.</span><span class="n">eval</span><span class="p">(</span><span class="n">tcR</span><span class="p">(</span><span class="n">b</span><span class="p">,</span> <span class="n">c</span><span class="p">),</span> <span class="kc">True</span><span class="p">))</span>
+</pre></div>
+</div>
+</section>
+</section>
+<section id="supported-commands-limitations">
+<h2>Supported Commands &amp; Limitations<a class="headerlink" href="#supported-commands-limitations" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p>Fully supports incremental <code class="docutils literal notranslate"><span class="pre">push</span></code>/<code class="docutils literal notranslate"><span class="pre">pop</span></code>, <code class="docutils literal notranslate"><span class="pre">check-sat-assuming</span></code>, <code class="docutils literal notranslate"><span class="pre">get-unsat-core</span></code>, <code class="docutils literal notranslate"><span class="pre">get-unsat-assumptions</span></code>, <code class="docutils literal notranslate"><span class="pre">get-value</span></code>, <code class="docutils literal notranslate"><span class="pre">:model-check-mode</span> <span class="pre">true</span></code>, and <code class="docutils literal notranslate"><span class="pre">--use-portfolio</span></code> (automatically selects single-stage Core CDCL(T)).</p></li>
+<li><p>Proof generation (<code class="docutils literal notranslate"><span class="pre">:produce-proofs</span></code>) and Craig interpolation (<code class="docutils literal notranslate"><span class="pre">:produce-interpolants</span></code>) are not currently supported for formulas containing special relations.</p></li>
+</ul>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="arrays-uf-datatypes.html" class="btn btn-neutral float-left" title="UF, Arrays, Datatypes &amp; Finite Fields" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="quantifiers.html" class="btn btn-neutral float-right" title="Quantifiers, Exists-Forall, QSAT &amp; FO Engines" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2027, the authors of Helix.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

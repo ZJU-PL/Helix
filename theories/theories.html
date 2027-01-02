@@ -1,0 +1,217 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Theories, Engines &amp; Frontends Overview &mdash; Helix 0.1.1 documentation</title>
+      <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../_static/documentation_options.js?v=a58bc63e"></script>
+      <script src="../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../genindex.html" />
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="Arithmetic &amp; MCSAT" href="arithmetic.html" />
+    <link rel="prev" title="Examples" href="../examples/examples.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../index.html" class="icon icon-home">
+            Helix
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../installation.html">Installation &amp; Building</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../binary/binary.html">Binary (CLI) Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../api/api.html">API Documentation</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../options.html">Options Reference</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proofs/proofs.html">Proof Production &amp; Verification</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../resource-limits.html">Resource Limits &amp; Interruption</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../statistics.html">Statistics &amp; Phase Timers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/examples.html">Examples</a></li>
+<li class="toctree-l1 current"><a class="current reference internal" href="#">Theories, Engines &amp; Frontends Overview</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="#logic-parsing-feature-flags">Logic Parsing &amp; Feature Flags</a></li>
+<li class="toctree-l2"><a class="reference internal" href="#engine-dispatch-overview">Engine Dispatch Overview</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="arithmetic.html">Arithmetic &amp; MCSAT</a></li>
+<li class="toctree-l3"><a class="reference internal" href="bitvectors.html">Bit-Vectors</a></li>
+<li class="toctree-l3"><a class="reference internal" href="floatingpoint.html">Floating-Point Arithmetic</a></li>
+<li class="toctree-l3"><a class="reference internal" href="strings.html">Strings &amp; Regular Languages</a></li>
+<li class="toctree-l3"><a class="reference internal" href="arrays-uf-datatypes.html">UF, Arrays, Datatypes &amp; Finite Fields</a></li>
+<li class="toctree-l3"><a class="reference internal" href="special-relations.html">Special Relations</a></li>
+<li class="toctree-l3"><a class="reference internal" href="quantifiers.html">Quantifiers, Exists-Forall, QSAT &amp; FO Engines</a></li>
+<li class="toctree-l3"><a class="reference internal" href="sygus.html">SyGuS, Abduction &amp; <code class="docutils literal notranslate"><span class="pre">find-synth</span></code></a></li>
+<li class="toctree-l3"><a class="reference internal" href="tptp.html">TPTP Frontend (CNF / FOF / TFF / TF1)</a></li>
+<li class="toctree-l3"><a class="reference internal" href="interpolation.html">Craig Interpolation</a></li>
+<li class="toctree-l3"><a class="reference internal" href="optimization.html">Optimization (MaxSMT &amp; OMT)</a></li>
+<li class="toctree-l3"><a class="reference internal" href="chc.html">Constrained Horn Clauses (CHC / Horn)</a></li>
+</ul>
+</li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Helix Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proof_milestones.html">Proof Milestones</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../references.html">References &amp; Acknowledgements</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../genindex.html">Index</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../index.html">Helix</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../index.html" class="icon icon-home" aria-label="Home"></a></li>
+      <li class="breadcrumb-item active">Theories, Engines &amp; Frontends Overview</li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="theories-engines-frontends-overview">
+<h1>Theories, Engines &amp; Frontends Overview<a class="headerlink" href="#theories-engines-frontends-overview" title="Link to this heading"></a></h1>
+<p>Helix supports quantifier-free and quantified combinations of the SMT-LIB 2.6 theories listed below, plus SyGuS-IF 2.1 synthesis/abduction, TPTP (CNF/FOF/TFF/TF1), Constrained Horn Clauses (<code class="docutils literal notranslate"><span class="pre">HORN</span></code>), Craig interpolation, and Optimization Modulo Theories.</p>
+<section id="logic-parsing-feature-flags">
+<h2>Logic Parsing &amp; Feature Flags<a class="headerlink" href="#logic-parsing-feature-flags" title="Link to this heading"></a></h2>
+<p>Supported logic names are parsed in <code class="docutils literal notranslate"><span class="pre">src/logic/logics.cpp</span></code>:</p>
+<ul class="simple">
+<li><p>Special logics: <code class="docutils literal notranslate"><span class="pre">CORE</span></code>, <code class="docutils literal notranslate"><span class="pre">ALL</span></code>, <code class="docutils literal notranslate"><span class="pre">HORN</span></code></p></li>
+<li><p>Optional prefix: <code class="docutils literal notranslate"><span class="pre">QF_</span></code> (quantifier-free)</p></li>
+<li><p>Theory feature letters (combinable in standard SMT-LIB order): <code class="docutils literal notranslate"><span class="pre">A</span></code> (Arrays, or standalone <code class="docutils literal notranslate"><span class="pre">AX</span></code>), <code class="docutils literal notranslate"><span class="pre">UF</span></code>, <code class="docutils literal notranslate"><span class="pre">BV</span></code>, <code class="docutils literal notranslate"><span class="pre">FP</span></code>, <code class="docutils literal notranslate"><span class="pre">DT</span></code>, <code class="docutils literal notranslate"><span class="pre">S</span></code> (Strings), <code class="docutils literal notranslate"><span class="pre">FF</span></code> (Finite Fields)</p></li>
+<li><p>Arithmetic suffix: <code class="docutils literal notranslate"><span class="pre">LIA</span></code>, <code class="docutils literal notranslate"><span class="pre">LRA</span></code>, <code class="docutils literal notranslate"><span class="pre">LIRA</span></code>, <code class="docutils literal notranslate"><span class="pre">NIA</span></code>, <code class="docutils literal notranslate"><span class="pre">NRA</span></code>, <code class="docutils literal notranslate"><span class="pre">NIRA</span></code>, <code class="docutils literal notranslate"><span class="pre">IDL</span></code>, <code class="docutils literal notranslate"><span class="pre">RDL</span></code></p></li>
+</ul>
+<p>Examples: <code class="docutils literal notranslate"><span class="pre">QF_UF</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_LIA</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_LRA</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_LIRA</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_IDL</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_RDL</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_NIA</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_NRA</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_NIRA</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_AX</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_BV</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_ABV</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_UFBV</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_AUFBV</span></code>, <code class="docutils literal notranslate"><span class="pre">UFBV</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_FP</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_BVFP</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_S</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_SLIA</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_SNIA</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_DT</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_FF</span></code>, <code class="docutils literal notranslate"><span class="pre">AUFLIA</span></code>, <code class="docutils literal notranslate"><span class="pre">AUFLIRA</span></code>, <code class="docutils literal notranslate"><span class="pre">UFDT</span></code>, <code class="docutils literal notranslate"><span class="pre">UFDTLIA</span></code>, <code class="docutils literal notranslate"><span class="pre">HORN</span></code>, <code class="docutils literal notranslate"><span class="pre">ALL</span></code>.</p>
+<p>When <code class="docutils literal notranslate"><span class="pre">:strict-logic-check</span></code> is <code class="docutils literal notranslate"><span class="pre">true</span></code> (default), sorts and declarations outside the declared logic are rejected.</p>
+</section>
+<section id="engine-dispatch-overview">
+<h2>Engine Dispatch Overview<a class="headerlink" href="#engine-dispatch-overview" title="Link to this heading"></a></h2>
+<table class="docutils align-default">
+<thead>
+<tr class="row-odd"><th class="head"><p>Theory / Extension</p></th>
+<th class="head"><p>Primary Engine</p></th>
+<th class="head"><p>Documentation</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">LIA</span></code>, <code class="docutils literal notranslate"><span class="pre">LRA</span></code>, <code class="docutils literal notranslate"><span class="pre">LIRA</span></code>, <code class="docutils literal notranslate"><span class="pre">IDL</span></code>, <code class="docutils literal notranslate"><span class="pre">RDL</span></code></p></td>
+<td><p>Core CDCL(T) (<code class="docutils literal notranslate"><span class="pre">LinArSolve</span></code>, <code class="docutils literal notranslate"><span class="pre">DiffLogicTheory</span></code> fast path)</p></td>
+<td><p><a class="reference internal" href="arithmetic.html"><span class="doc">Arithmetic &amp; MCSAT</span></a></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">NIA</span></code>, <code class="docutils literal notranslate"><span class="pre">NRA</span></code>, <code class="docutils literal notranslate"><span class="pre">NIRA</span></code></p></td>
+<td><p>LibPoly-backed MCSAT (<code class="docutils literal notranslate"><span class="pre">src/mcsat/</span></code>) + <code class="docutils literal notranslate"><span class="pre">src/theory/nl/</span></code> fallback</p></td>
+<td><p><a class="reference internal" href="arithmetic.html"><span class="doc">Arithmetic &amp; MCSAT</span></a></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">BV</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_BV</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_ABV</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_UFBV</span></code>, <code class="docutils literal notranslate"><span class="pre">QF_AUFBV</span></code>, <code class="docutils literal notranslate"><span class="pre">UFBV</span></code></p></td>
+<td><p>Standalone AIG/bit-blasting stack (<code class="docutils literal notranslate"><span class="pre">src/theory/bv/</span></code>) + CaDiCaL/Kissat/CMS</p></td>
+<td><p><a class="reference internal" href="bitvectors.html"><span class="doc">Bit-Vectors</span></a></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">FP</span></code>, <code class="docutils literal notranslate"><span class="pre">BVFP</span></code>, <code class="docutils literal notranslate"><span class="pre">FPLRA</span></code>, etc.</p></td>
+<td><p>SymFPU word-blasting (<code class="docutils literal notranslate"><span class="pre">src/theory/fp/</span></code>) + optional MPFR concrete evaluation</p></td>
+<td><p><a class="reference internal" href="floatingpoint.html"><span class="doc">Floating-Point</span></a></p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">S</span></code>, <code class="docutils literal notranslate"><span class="pre">SLIA</span></code>, <code class="docutils literal notranslate"><span class="pre">SNIA</span></code></p></td>
+<td><p>Native CDCL(T) <code class="docutils literal notranslate"><span class="pre">StringTheory</span></code> (<code class="docutils literal notranslate"><span class="pre">src/theory/strings/</span></code>)</p></td>
+<td><p><a class="reference internal" href="strings.html"><span class="doc">Strings &amp; Regular Languages</span></a></p></td>
+</tr>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">UF</span></code>, <code class="docutils literal notranslate"><span class="pre">AX</span></code>, <code class="docutils literal notranslate"><span class="pre">DT</span></code>, <code class="docutils literal notranslate"><span class="pre">FF</span></code></p></td>
+<td><p>Congruence closure, weak equivalence paths, datatypes, MCSAT <code class="docutils literal notranslate"><span class="pre">FfPlugin</span></code> (<code class="docutils literal notranslate"><span class="pre">QF_FF</span></code>)</p></td>
+<td><p><a class="reference internal" href="arrays-uf-datatypes.html"><span class="doc">UF, Arrays, Datatypes &amp; Finite Fields</span></a></p></td>
+</tr>
+<tr class="row-even"><td><p>Special Relations (<code class="docutils literal notranslate"><span class="pre">PO</span></code>, <code class="docutils literal notranslate"><span class="pre">LO</span></code>, <code class="docutils literal notranslate"><span class="pre">PLO</span></code>, <code class="docutils literal notranslate"><span class="pre">TO</span></code>, <code class="docutils literal notranslate"><span class="pre">TC</span></code>)</p></td>
+<td><p>Native CDCL(T) <code class="docutils literal notranslate"><span class="pre">SpecialRelationsTheory</span></code> (<code class="docutils literal notranslate"><span class="pre">src/theory/specrels/</span></code>)</p></td>
+<td><p><a class="reference internal" href="special-relations.html"><span class="doc">Special Relations</span></a></p></td>
+</tr>
+<tr class="row-odd"><td><p>Quantifiers, <code class="docutils literal notranslate"><span class="pre">EF</span></code>, <code class="docutils literal notranslate"><span class="pre">QSAT</span></code>, FO ATP</p></td>
+<td><p>DAWG E-matching, <code class="docutils literal notranslate"><span class="pre">CegqiEngine</span></code>, <code class="docutils literal notranslate"><span class="pre">SygusInstEngine</span></code>, MBQI/CEGAR, <code class="docutils literal notranslate"><span class="pre">EfSolver</span></code>, <code class="docutils literal notranslate"><span class="pre">QsatSolver</span></code>, <code class="docutils literal notranslate"><span class="pre">BvQuant</span></code>, <code class="docutils literal notranslate"><span class="pre">FoSolver</span></code>, <code class="docutils literal notranslate"><span class="pre">InductSolver</span></code>, <code class="docutils literal notranslate"><span class="pre">FmbSolver</span></code></p></td>
+<td><p><a class="reference internal" href="quantifiers.html"><span class="doc">Quantifiers, EF, QSAT &amp; FO Engines</span></a></p></td>
+</tr>
+<tr class="row-even"><td><p>SyGuS, Abduction &amp; <code class="docutils literal notranslate"><span class="pre">find-synth</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">SygusSolver</span></code>, <code class="docutils literal notranslate"><span class="pre">SygusAbductSolver</span></code>, <code class="docutils literal notranslate"><span class="pre">FindSynthSolver</span></code>, <code class="docutils literal notranslate"><span class="pre">SygusInferenceSolver</span></code> (<code class="docutils literal notranslate"><span class="pre">src/sygus/</span></code>)</p></td>
+<td><p><a class="reference internal" href="sygus.html"><span class="doc">SyGuS &amp; Abduction</span></a></p></td>
+</tr>
+<tr class="row-odd"><td><p>TPTP (CNF / FOF / TFF / TF1)</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">TptpDriver</span></code> with <code class="docutils literal notranslate"><span class="pre">Tf1Monomorphizer</span></code> and SZS/TSTP output (<code class="docutils literal notranslate"><span class="pre">src/tptp/</span></code>)</p></td>
+<td><p><a class="reference internal" href="tptp.html"><span class="doc">TPTP Frontend</span></a></p></td>
+</tr>
+<tr class="row-even"><td><p>Craig Interpolation</p></td>
+<td><p>Proof-level sequence &amp; tree interpolation (<code class="docutils literal notranslate"><span class="pre">src/interpolate/</span></code>)</p></td>
+<td><p><a class="reference internal" href="interpolation.html"><span class="doc">Craig Interpolation</span></a></p></td>
+</tr>
+<tr class="row-odd"><td><p>MaxSMT &amp; OMT</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">OptContext</span></code> (<code class="docutils literal notranslate"><span class="pre">MaxSmt</span></code>, <code class="docutils literal notranslate"><span class="pre">OptSmt</span></code>, <code class="docutils literal notranslate"><span class="pre">WCNF</span></code>/<code class="docutils literal notranslate"><span class="pre">OPB</span></code>/<code class="docutils literal notranslate"><span class="pre">LP</span></code>)</p></td>
+<td><p><a class="reference internal" href="optimization.html"><span class="doc">Optimization</span></a></p></td>
+</tr>
+<tr class="row-even"><td><p>Constrained Horn Clauses</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">ChcSolver</span></code> portfolio (<code class="docutils literal notranslate"><span class="pre">Spacer</span></code>, <code class="docutils literal notranslate"><span class="pre">CEGAR</span></code>, <code class="docutils literal notranslate"><span class="pre">SymEx</span></code>, <code class="docutils literal notranslate"><span class="pre">k-Ind</span></code>, <code class="docutils literal notranslate"><span class="pre">TPA</span></code>, <code class="docutils literal notranslate"><span class="pre">Bit-IC3</span></code>, <code class="docutils literal notranslate"><span class="pre">QuIC3</span></code>)</p></td>
+<td><p><a class="reference internal" href="chc.html"><span class="doc">Constrained Horn Clauses</span></a></p></td>
+</tr>
+</tbody>
+</table>
+<div class="toctree-wrapper compound">
+</div>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="../examples/examples.html" class="btn btn-neutral float-left" title="Examples" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="arithmetic.html" class="btn btn-neutral float-right" title="Arithmetic &amp; MCSAT" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2027, the authors of Helix.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

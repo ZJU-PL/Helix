@@ -1,0 +1,219 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>C API &mdash; Helix 0.1.1 documentation</title>
+      <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../_static/documentation_options.js?v=a58bc63e"></script>
+      <script src="../_static/doctools.js?v=fd6eb6e6"></script>
+      <script src="../_static/sphinx_highlight.js?v=6ffebe34"></script>
+    <script src="../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../genindex.html" />
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="Python API" href="python.html" />
+    <link rel="prev" title="C++ API" href="cpp.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../index.html" class="icon icon-home">
+            Helix
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../installation.html">Installation &amp; Building</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../binary/binary.html">Binary (CLI) Documentation</a></li>
+<li class="toctree-l1 current"><a class="reference internal" href="api.html">API Documentation</a><ul class="current">
+<li class="toctree-l2"><a class="reference internal" href="api.html#architecture-of-the-apis">Architecture of the APIs</a></li>
+<li class="toctree-l2 current"><a class="reference internal" href="api.html#thread-safety-contract">Thread-Safety Contract</a><ul class="current">
+<li class="toctree-l3"><a class="reference internal" href="cpp.html">C++ API</a></li>
+<li class="toctree-l3 current"><a class="current reference internal" href="#">C API</a><ul>
+<li class="toctree-l4"><a class="reference internal" href="#quickstart">Quickstart</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#reference-counting-contexts">Reference Counting &amp; Contexts</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#error-handling">Error Handling</a></li>
+<li class="toctree-l4"><a class="reference internal" href="#major-function-groups">Major Function Groups</a></li>
+</ul>
+</li>
+<li class="toctree-l3"><a class="reference internal" href="python.html">Python API</a></li>
+</ul>
+</li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="../options.html">Options Reference</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proofs/proofs.html">Proof Production &amp; Verification</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../resource-limits.html">Resource Limits &amp; Interruption</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../statistics.html">Statistics &amp; Phase Timers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../examples/examples.html">Examples</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../theories/theories.html">Theories, Engines &amp; Frontends Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../architecture.html">Helix Architecture</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../proof_milestones.html">Proof Milestones</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../references.html">References &amp; Acknowledgements</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../genindex.html">Index</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../index.html">Helix</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="api.html">API Documentation</a></li>
+      <li class="breadcrumb-item active">C API</li>
+      <li class="wy-breadcrumbs-aside">
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="c-api">
+<h1>C API<a class="headerlink" href="#c-api" title="Link to this heading"></a></h1>
+<p>The C API is exposed through <code class="docutils literal notranslate"><span class="pre">&lt;helix/helix.h&gt;</span></code> (which includes <code class="docutils literal notranslate"><span class="pre">include/helix/helix_api.h</span></code>, <code class="docutils literal notranslate"><span class="pre">helix_macros.h</span></code>, and <code class="docutils literal notranslate"><span class="pre">helix_ast_containers.h</span></code>). It mirrors Z3’s C API conventions and provides a stable ABI for C applications and language bindings.</p>
+<section id="quickstart">
+<h2>Quickstart<a class="headerlink" href="#quickstart" title="Link to this heading"></a></h2>
+<div class="highlight-c notranslate"><div class="highlight"><pre><span></span><span class="cp">#include</span><span class="w"> </span><span class="cpf">&lt;helix/helix.h&gt;</span>
+<span class="cp">#include</span><span class="w"> </span><span class="cpf">&lt;assert.h&gt;</span>
+<span class="cp">#include</span><span class="w"> </span><span class="cpf">&lt;stdio.h&gt;</span>
+
+<span class="kt">int</span><span class="w"> </span><span class="nf">main</span><span class="p">(</span><span class="kt">void</span><span class="p">)</span><span class="w"> </span><span class="p">{</span>
+<span class="w">    </span><span class="n">Helix_config</span><span class="w"> </span><span class="n">cfg</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">Helix_mk_config</span><span class="p">();</span>
+<span class="w">    </span><span class="n">Helix_set_param_value</span><span class="p">(</span><span class="n">cfg</span><span class="p">,</span><span class="w"> </span><span class="s">"model"</span><span class="p">,</span><span class="w"> </span><span class="s">"true"</span><span class="p">);</span>
+<span class="w">    </span><span class="n">Helix_context</span><span class="w"> </span><span class="n">ctx</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">Helix_mk_context_rc</span><span class="p">(</span><span class="n">cfg</span><span class="p">);</span>
+<span class="w">    </span><span class="n">Helix_del_config</span><span class="p">(</span><span class="n">cfg</span><span class="p">);</span>
+
+<span class="w">    </span><span class="n">Helix_sort</span><span class="w"> </span><span class="n">int_s</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">Helix_mk_int_sort</span><span class="p">(</span><span class="n">ctx</span><span class="p">);</span>
+<span class="w">    </span><span class="n">Helix_ast</span><span class="w"> </span><span class="n">x</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">Helix_mk_const</span><span class="p">(</span><span class="n">ctx</span><span class="p">,</span><span class="w"> </span><span class="n">Helix_mk_string_symbol</span><span class="p">(</span><span class="n">ctx</span><span class="p">,</span><span class="w"> </span><span class="s">"x"</span><span class="p">),</span><span class="w"> </span><span class="n">int_s</span><span class="p">);</span>
+<span class="w">    </span><span class="n">Helix_inc_ref</span><span class="p">(</span><span class="n">ctx</span><span class="p">,</span><span class="w"> </span><span class="n">x</span><span class="p">);</span>
+<span class="w">    </span><span class="n">Helix_ast</span><span class="w"> </span><span class="n">ten</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">Helix_mk_int</span><span class="p">(</span><span class="n">ctx</span><span class="p">,</span><span class="w"> </span><span class="mi">10</span><span class="p">,</span><span class="w"> </span><span class="n">int_s</span><span class="p">);</span>
+<span class="w">    </span><span class="n">Helix_inc_ref</span><span class="p">(</span><span class="n">ctx</span><span class="p">,</span><span class="w"> </span><span class="n">ten</span><span class="p">);</span>
+
+<span class="w">    </span><span class="n">Helix_ast</span><span class="w"> </span><span class="n">args</span><span class="p">[</span><span class="mi">2</span><span class="p">]</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">x</span><span class="p">,</span><span class="w"> </span><span class="n">ten</span><span class="w"> </span><span class="p">};</span>
+<span class="w">    </span><span class="n">Helix_ast</span><span class="w"> </span><span class="n">eq</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">Helix_mk_eq</span><span class="p">(</span><span class="n">ctx</span><span class="p">,</span><span class="w"> </span><span class="n">x</span><span class="p">,</span><span class="w"> </span><span class="n">ten</span><span class="p">);</span>
+<span class="w">    </span><span class="n">Helix_inc_ref</span><span class="p">(</span><span class="n">ctx</span><span class="p">,</span><span class="w"> </span><span class="n">eq</span><span class="p">);</span>
+
+<span class="w">    </span><span class="n">Helix_solver</span><span class="w"> </span><span class="n">s</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">Helix_mk_solver</span><span class="p">(</span><span class="n">ctx</span><span class="p">);</span>
+<span class="w">    </span><span class="n">Helix_solver_inc_ref</span><span class="p">(</span><span class="n">ctx</span><span class="p">,</span><span class="w"> </span><span class="n">s</span><span class="p">);</span>
+<span class="w">    </span><span class="n">Helix_solver_assert</span><span class="p">(</span><span class="n">ctx</span><span class="p">,</span><span class="w"> </span><span class="n">s</span><span class="p">,</span><span class="w"> </span><span class="n">eq</span><span class="p">);</span>
+<span class="w">    </span><span class="n">assert</span><span class="p">(</span><span class="n">Helix_solver_check</span><span class="p">(</span><span class="n">ctx</span><span class="p">,</span><span class="w"> </span><span class="n">s</span><span class="p">)</span><span class="w"> </span><span class="o">==</span><span class="w"> </span><span class="n">HELIX_L_TRUE</span><span class="p">);</span>
+
+<span class="w">    </span><span class="n">Helix_model</span><span class="w"> </span><span class="n">m</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">Helix_solver_get_model</span><span class="p">(</span><span class="n">ctx</span><span class="p">,</span><span class="w"> </span><span class="n">s</span><span class="p">);</span>
+<span class="w">    </span><span class="n">Helix_model_inc_ref</span><span class="p">(</span><span class="n">ctx</span><span class="p">,</span><span class="w"> </span><span class="n">m</span><span class="p">);</span>
+<span class="w">    </span><span class="n">printf</span><span class="p">(</span><span class="s">"%s</span><span class="se">\n</span><span class="s">"</span><span class="p">,</span><span class="w"> </span><span class="n">Helix_model_to_string</span><span class="p">(</span><span class="n">ctx</span><span class="p">,</span><span class="w"> </span><span class="n">m</span><span class="p">));</span>
+
+<span class="w">    </span><span class="n">Helix_model_dec_ref</span><span class="p">(</span><span class="n">ctx</span><span class="p">,</span><span class="w"> </span><span class="n">m</span><span class="p">);</span>
+<span class="w">    </span><span class="n">Helix_solver_dec_ref</span><span class="p">(</span><span class="n">ctx</span><span class="p">,</span><span class="w"> </span><span class="n">s</span><span class="p">);</span>
+<span class="w">    </span><span class="n">Helix_dec_ref</span><span class="p">(</span><span class="n">ctx</span><span class="p">,</span><span class="w"> </span><span class="n">eq</span><span class="p">);</span>
+<span class="w">    </span><span class="n">Helix_dec_ref</span><span class="p">(</span><span class="n">ctx</span><span class="p">,</span><span class="w"> </span><span class="n">ten</span><span class="p">);</span>
+<span class="w">    </span><span class="n">Helix_dec_ref</span><span class="p">(</span><span class="n">ctx</span><span class="p">,</span><span class="w"> </span><span class="n">x</span><span class="p">);</span>
+<span class="w">    </span><span class="n">Helix_del_context</span><span class="p">(</span><span class="n">ctx</span><span class="p">);</span>
+<span class="w">    </span><span class="k">return</span><span class="w"> </span><span class="mi">0</span><span class="p">;</span>
+<span class="p">}</span>
+</pre></div>
+</div>
+</section>
+<section id="reference-counting-contexts">
+<h2>Reference Counting &amp; Contexts<a class="headerlink" href="#reference-counting-contexts" title="Link to this heading"></a></h2>
+<p>Helix provides two context constructors:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">Helix_mk_context(cfg)</span></code>: Context owns returned ASTs until <code class="docutils literal notranslate"><span class="pre">Helix_del_context(ctx)</span></code> (simple lifecycle for short-lived queries).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">Helix_mk_context_rc(cfg)</span></code>: Explicit reference counting. Call <code class="docutils literal notranslate"><span class="pre">Helix_inc_ref</span></code> / <code class="docutils literal notranslate"><span class="pre">Helix_dec_ref</span></code> for ASTs and the matching <code class="docutils literal notranslate"><span class="pre">Helix_&lt;type&gt;_inc_ref</span></code> / <code class="docutils literal notranslate"><span class="pre">Helix_&lt;type&gt;_dec_ref</span></code> for <code class="docutils literal notranslate"><span class="pre">solver</span></code>, <code class="docutils literal notranslate"><span class="pre">model</span></code>, <code class="docutils literal notranslate"><span class="pre">params</span></code>, <code class="docutils literal notranslate"><span class="pre">ast_vector</span></code>, <code class="docutils literal notranslate"><span class="pre">ast_map</span></code>, <code class="docutils literal notranslate"><span class="pre">stats</span></code>, <code class="docutils literal notranslate"><span class="pre">optimize</span></code>, <code class="docutils literal notranslate"><span class="pre">fixedpoint</span></code>, <code class="docutils literal notranslate"><span class="pre">sygus</span></code>, <code class="docutils literal notranslate"><span class="pre">sygus_grammar</span></code>, <code class="docutils literal notranslate"><span class="pre">goal</span></code>, <code class="docutils literal notranslate"><span class="pre">tactic</span></code>, etc.</p></li>
+</ul>
+<p>For managed runtimes where GC finalizers run on background threads, call:</p>
+<div class="highlight-c notranslate"><div class="highlight"><pre><span></span><span class="n">Helix_enable_concurrent_dec_ref</span><span class="p">(</span><span class="n">ctx</span><span class="p">);</span>
+</pre></div>
+</div>
+<p>This makes cross-thread <code class="docutils literal notranslate"><span class="pre">dec_ref</span></code> calls safely defer release work to the owning thread.</p>
+</section>
+<section id="error-handling">
+<h2>Error Handling<a class="headerlink" href="#error-handling" title="Link to this heading"></a></h2>
+<p>Query and clear context error state using:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">Helix_get_error_code(ctx)</span></code> → returns <code class="docutils literal notranslate"><span class="pre">Helix_error_code</span></code> (<code class="docutils literal notranslate"><span class="pre">HELIX_OK</span></code>, <code class="docutils literal notranslate"><span class="pre">HELIX_INVALID_ARG</span></code>, <code class="docutils literal notranslate"><span class="pre">HELIX_SORT_ERROR</span></code>, etc.)</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">Helix_get_error_msg(ctx,</span> <span class="pre">code)</span></code> → static human-readable message string</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">Helix_context_reset_error_code(ctx)</span></code> → clears the last error code</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">Helix_set_error_handler(ctx,</span> <span class="pre">handler)</span></code> → registers <code class="docutils literal notranslate"><span class="pre">void</span> <span class="pre">(*handler)(Helix_context,</span> <span class="pre">Helix_error_code)</span></code> (pass <code class="docutils literal notranslate"><span class="pre">NULL</span></code> to suppress the default handler and poll error codes manually)</p></li>
+</ul>
+</section>
+<section id="major-function-groups">
+<h2>Major Function Groups<a class="headerlink" href="#major-function-groups" title="Link to this heading"></a></h2>
+<p>All functions live in <code class="docutils literal notranslate"><span class="pre">include/helix/helix_api.h</span></code>:</p>
+<ul class="simple">
+<li><p><strong>Version &amp; Config</strong>: <code class="docutils literal notranslate"><span class="pre">Helix_get_version</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_get_full_version</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_mk_config</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_set_param_value</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_global_param_*</span></code></p></li>
+<li><p><strong>Context &amp; Printing</strong>: <code class="docutils literal notranslate"><span class="pre">Helix_mk_context</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_mk_context_rc</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_del_context</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_interrupt</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_set_ast_print_mode</span></code> (<code class="docutils literal notranslate"><span class="pre">HELIX_PRINT_SMTLIB2_COMPLIANT</span></code>, <code class="docutils literal notranslate"><span class="pre">HELIX_PRINT_SMTLIB2_CSE</span></code>)</p></li>
+<li><p><strong>Symbols, Params &amp; Containers</strong>: <code class="docutils literal notranslate"><span class="pre">Helix_mk_int_symbol</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_mk_string_symbol</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_mk_params</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_mk_ast_vector</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_mk_ast_map</span></code></p></li>
+<li><p><strong>Sorts &amp; Datatypes</strong>: Bool, Int, Real, BitVec, Array, Uninterpreted, Tuple, Enumeration, recursive Datatypes (<code class="docutils literal notranslate"><span class="pre">Helix_mk_constructor</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_mk_datatype</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_mk_datatypes</span></code>), FloatingPoint, String, RegLan, FiniteField (<code class="docutils literal notranslate"><span class="pre">Helix_mk_finite_field_sort</span></code>)</p></li>
+<li><p><strong>Terms &amp; Operators</strong>: Core Boolean &amp; PB (<code class="docutils literal notranslate"><span class="pre">at-most</span></code>, <code class="docutils literal notranslate"><span class="pre">at-least</span></code>, <code class="docutils literal notranslate"><span class="pre">pble</span></code>, <code class="docutils literal notranslate"><span class="pre">pbge</span></code>, <code class="docutils literal notranslate"><span class="pre">pbeq</span></code>), Arithmetic (<code class="docutils literal notranslate"><span class="pre">+</span></code>, <code class="docutils literal notranslate"><span class="pre">-</span></code>, <code class="docutils literal notranslate"><span class="pre">*</span></code>, <code class="docutils literal notranslate"><span class="pre">/</span></code>, <code class="docutils literal notranslate"><span class="pre">div</span></code>, <code class="docutils literal notranslate"><span class="pre">mod</span></code>, <code class="docutils literal notranslate"><span class="pre">abs</span></code>, <code class="docutils literal notranslate"><span class="pre">to_real</span></code>, <code class="docutils literal notranslate"><span class="pre">to_int</span></code>, <code class="docutils literal notranslate"><span class="pre">is_int</span></code>), Bit-Vectors (including <code class="docutils literal notranslate"><span class="pre">bv*o</span></code> overflow ops), Floating-Point, Strings/Regex, Arrays, FiniteField (<code class="docutils literal notranslate"><span class="pre">Helix_mk_ff_numeral</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_mk_ff_neg</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_mk_ff_add</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_mk_ff_sub</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_mk_ff_mul</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_mk_ff_bitsum</span></code>), Special Relations (<code class="docutils literal notranslate"><span class="pre">Helix_mk_partial_order</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_mk_linear_order</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_mk_piecewise_linear_order</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_mk_tree_order</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_mk_transitive_closure</span></code>), Quantifiers</p></li>
+<li><p><strong>Solver</strong>: <code class="docutils literal notranslate"><span class="pre">Helix_mk_solver</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_mk_solver_for_logic</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_solver_assert</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_solver_assert_and_track</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_solver_check</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_solver_get_consequences</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_solver_cube</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_solver_set_initial_value</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_solver_prefer</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_solver_reset_preferences</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_solver_get_model</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_solver_get_model_core_string</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_solver_block_model</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_solver_block_model_values</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_solver_get_timeout_core</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_solver_get_unsat_core</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_solver_get_proof</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_solver_get_proof_string</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_solver_get_interpolants</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_solver_get_abduct</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_solver_get_abduct_next</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_solver_interrupt</span></code></p></li>
+<li><p><strong>Models &amp; Projection</strong>: <code class="docutils literal notranslate"><span class="pre">Helix_model_eval</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_model_extrapolate</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_qe_model_project</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_qe_model_project_skolem</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_qe_model_project_with_witness</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_qe_lite</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_model_translate</span></code></p></li>
+<li><p><strong>SyGuS &amp; Grammars</strong>: <code class="docutils literal notranslate"><span class="pre">Helix_mk_sygus</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_mk_sygus_for_logic</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_mk_sygus_grammar</span></code> (<code class="docutils literal notranslate"><span class="pre">add_nt</span></code>, <code class="docutils literal notranslate"><span class="pre">add_rule</span></code>, <code class="docutils literal notranslate"><span class="pre">add_op_rule</span></code>, <code class="docutils literal notranslate"><span class="pre">add_any_constant</span></code>, <code class="docutils literal notranslate"><span class="pre">add_any_variable</span></code>, <code class="docutils literal notranslate"><span class="pre">to_string</span></code>), <code class="docutils literal notranslate"><span class="pre">Helix_sygus_declare_var</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_sygus_synth_fun</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_sygus_synth_inv</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_sygus_define_fun</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_sygus_add_constraint</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_sygus_add_assume</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_sygus_add_inv_constraint</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_sygus_push</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_sygus_pop</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_sygus_reset</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_sygus_check_synth</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_sygus_check_synth_next</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_sygus_get_num_solutions</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_sygus_get_solution</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_sygus_get_solution_string</span></code></p></li>
+<li><p><strong>User Propagator</strong>: callback registration (<code class="docutils literal notranslate"><span class="pre">fixed</span></code>, <code class="docutils literal notranslate"><span class="pre">final</span></code>, <code class="docutils literal notranslate"><span class="pre">eq</span></code>, <code class="docutils literal notranslate"><span class="pre">diseq</span></code>, <code class="docutils literal notranslate"><span class="pre">created</span></code>, <code class="docutils literal notranslate"><span class="pre">decide</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_solver_propagate_on_binding</span></code>) and <code class="docutils literal notranslate"><span class="pre">next_split</span></code> / <code class="docutils literal notranslate"><span class="pre">propagate_consequence</span></code> hooks</p></li>
+<li><p><strong>Optimization</strong>: <code class="docutils literal notranslate"><span class="pre">Helix_mk_optimize</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_optimize_assert_soft</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_optimize_maximize</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_optimize_minimize</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_optimize_check</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_optimize_get_lower</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_optimize_get_upper</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_optimize_get_model</span></code></p></li>
+<li><p><strong>Fixedpoint (CHC)</strong>: <code class="docutils literal notranslate"><span class="pre">Helix_mk_fixedpoint</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_fixedpoint_register_relation</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_fixedpoint_add_rule</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_fixedpoint_add_fact</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_fixedpoint_query</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_fixedpoint_get_answer</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_fixedpoint_get_cover_delta</span></code></p></li>
+<li><p><strong>Tactics / Goals / Probes</strong>: <code class="docutils literal notranslate"><span class="pre">Helix_mk_goal</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_mk_tactic</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_tactic_apply</span></code>, <code class="docutils literal notranslate"><span class="pre">Helix_mk_probe</span></code></p></li>
+</ul>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="cpp.html" class="btn btn-neutral float-left" title="C++ API" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="python.html" class="btn btn-neutral float-right" title="Python API" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2027, the authors of Helix.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>
