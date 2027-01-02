@@ -1,0 +1,187 @@
+// Official Soufflé benchmark: nfsa2fsa/nfsa2fsa.dl
+// Full NFA-to-DFA powerset construction with Vector, Automaton (Nfsa & Fsa),
+// max aggregation, double stratified negation, and stringified state/word outputs.
+%{
+#include <cstdint>
+#include <string>
+#ifndef LATTIX_SOUFFLE_NFSA_HELPERS_DEFINED
+#define LATTIX_SOUFFLE_NFSA_HELPERS_DEFINED
+namespace souffle_nfsa {
+// Bijective 32-bit encoding of binary cons-lists (length <= 30):
+// nil = 1u; cons(h, t) = (t << 1) | (h & 1). Matches Soufflé's 32-bit record IDs.
+inline constexpr uint32_t kBitNil = 1u;
+inline uint32_t bcons(int32_t h, uint32_t t) {
+    return (t << 1u) | (static_cast<uint32_t>(h) & 1u);
+}
+inline uint32_t btail(uint32_t x) { return x >> 1u; }
+
+// Bijective 64-bit encoding of Letter words of length <= 7 (alphabet < 256):
+// high byte = length; low 56 bits = packed 8-bit letters.
+inline constexpr uint64_t kWordNil = 0ULL;
+inline uint64_t wcons(int32_t h, uint64_t t) {
+    const uint64_t len = (t >> 56u) + 1ULL;
+    const uint64_t payload = ((t & 0x00FFFFFFFFFFFFFFULL) << 8u) | (static_cast<uint64_t>(h) & 0xFFULL);
+    return (len << 56u) | payload;
+}
+inline uint64_t wtail(uint64_t w) {
+    const uint64_t len = (w >> 56u) - 1ULL;
+    const uint64_t payload = (w & 0x00FFFFFFFFFFFFFFULL) >> 8u;
+    return (len << 56u) | payload;
+}
+} // namespace souffle_nfsa
+#endif
+}%
+
+// Input transition relation: tr(s1, s2, letter)
+relation tr(int32_t, int32_t, int32_t);
+
+relation state(int32_t);
+state(x) <-- tr(x, _, _);
+state(x) <-- tr(_, x, _);
+
+relation alphabet(int32_t);
+alphabet(x) <-- tr(_, _, x);
+
+// --- Nfsa = Automaton<N, Letter, Word> ---
+relation nfsa_state(int32_t);
+relation nfsa_start_state(int32_t);
+relation nfsa_final(int32_t);
+relation nfsa_alphabet(int32_t);
+relation nfsa_tr(int32_t, int32_t, int32_t);
+relation nfsa_max_acc(int32_t);
+
+nfsa_start_state(1);
+nfsa_state(s) <-- state(s);
+nfsa_final(fs) <-- agg fs = lattix::agg::max(s) in state(s);
+nfsa_alphabet(c) <-- alphabet(c);
+nfsa_max_acc(5);
+nfsa_tr(s, q, c) <-- tr(s, q, c);
+
+// Nfsa.Word = Vector<Letter, Word>
+relation nw_len(uint64_t, int32_t);
+relation nw_sublist(uint64_t);
+
+nw_len(souffle_nfsa::kWordNil, 0);
+nw_len(w, l + 1) <-- nw_sublist(w), if w != souffle_nfsa::kWordNil, nw_len(souffle_nfsa::wtail(w), l);
+
+nw_sublist(souffle_nfsa::kWordNil);
+nw_sublist(souffle_nfsa::wcons(h, t)) <--
+    nfsa_alphabet(h), nw_sublist(t), nw_len(t, l), nfsa_max_acc(max_size), if l < max_size;
+
+relation nfsa_accepts_from(uint64_t, int32_t);
+relation nfsa_accepts(uint64_t);
+
+nfsa_accepts_from(souffle_nfsa::kWordNil, s) <-- nfsa_final(s);
+nfsa_accepts_from(souffle_nfsa::wcons(h, t), s) <--
+    nfsa_alphabet(h), nfsa_state(s), nw_sublist(t),
+    nfsa_tr(s, q, h), nfsa_accepts_from(t, q);
+
+nfsa_accepts(w) <-- nw_sublist(w), nfsa_start_state(s), nfsa_accepts_from(w, s);
+
+// --- FsaState = Vector<number, NumberList> ---
+relation fs_size(int32_t);
+relation fs_element(int32_t);
+relation fs_len(uint32_t, int32_t);
+relation fs_sublist(uint32_t);
+relation fs_vector(uint32_t);
+relation fs_member_at(uint32_t, int32_t, int32_t);
+
+fs_size(sz) <-- nfsa_final(sz);
+fs_element(0);
+fs_element(1);
+
+fs_len(souffle_nfsa::kBitNil, 0);
+fs_len(x, l + 1) <-- fs_sublist(x), if x > souffle_nfsa::kBitNil, fs_len(souffle_nfsa::btail(x), l);
+
+fs_sublist(souffle_nfsa::kBitNil);
+fs_sublist(souffle_nfsa::bcons(h, t)) <--
+    fs_element(h), fs_sublist(t), fs_len(t, l), fs_size(max_size), if l < max_size;
+
+fs_vector(list) <-- fs_sublist(list), fs_size(max_size), fs_len(list, max_size);
+
+fs_member_at(souffle_nfsa::bcons(h, t), idx, member) <--
+    fs_element(h), fs_sublist(t), fs_element(member),
+    fs_member_at(t, idx, member);
+
+fs_member_at(ht, idx, member) <--
+    fs_element(h), fs_sublist(t), fs_element(member),
+    fs_size(max_size), if h == member,
+    let ht = souffle_nfsa::bcons(h, t),
+    fs_len(ht, idx), if idx <= max_size;
+
+// --- Conversion NFSA -> FSA ---
+relation not_fsa_start_state(uint32_t);
+not_fsa_start_state(s) <-- fs_member_at(s, x, 1), !nfsa_start_state(x);
+
+relation has_x(uint32_t, int32_t, int32_t);
+has_x(s, y, a) <-- fs_member_at(s, x, 1), nfsa_tr(x, y, a);
+
+relation not_fsa_tr(uint32_t, uint32_t, int32_t);
+not_fsa_tr(s, q, a) <--
+    fs_vector(s), fs_vector(q), nfsa_alphabet(a),
+    nfsa_tr(x, y, a), fs_member_at(s, x, 1), !fs_member_at(q, y, 1);
+
+not_fsa_tr(s, q, a) <--
+    fs_vector(s), fs_vector(q), nfsa_alphabet(a),
+    fs_member_at(q, y, 1), !has_x(s, y, a);
+
+// --- Fsa = Automaton<NumberList, Letter, Word> ---
+relation fsa_state(uint32_t);
+relation fsa_start_state(uint32_t);
+relation fsa_final(uint32_t);
+relation fsa_alphabet(int32_t);
+relation fsa_tr_rel(uint32_t, uint32_t, int32_t);
+relation fsa_max_acc(int32_t);
+
+fsa_state(s) <-- fs_vector(s);
+fsa_start_state(s) <-- fs_member_at(s, nfsa_init, 1), nfsa_start_state(nfsa_init), !not_fsa_start_state(s);
+fsa_final(s) <-- nfsa_final(fin), fs_member_at(s, fin, 1);
+fsa_alphabet(c) <-- alphabet(c);
+fsa_max_acc(5);
+
+fsa_tr_rel(s, q, a) <--
+    fs_vector(s), fs_vector(q), nfsa_alphabet(a),
+    !not_fsa_tr(s, q, a),
+    nfsa_tr(x, y, a),
+    fs_member_at(s, x, 1), fs_member_at(q, y, 1);
+
+// Fsa.Word = Vector<Letter, Word>
+relation fw_len(uint64_t, int32_t);
+relation fw_sublist(uint64_t);
+
+fw_len(souffle_nfsa::kWordNil, 0);
+fw_len(w, l + 1) <-- fw_sublist(w), if w != souffle_nfsa::kWordNil, fw_len(souffle_nfsa::wtail(w), l);
+
+fw_sublist(souffle_nfsa::kWordNil);
+fw_sublist(souffle_nfsa::wcons(h, t)) <--
+    fsa_alphabet(h), fw_sublist(t), fw_len(t, l), fsa_max_acc(max_size), if l < max_size;
+
+relation fsa_accepts_from(uint64_t, uint32_t);
+relation fsa_accepts(uint64_t);
+
+fsa_accepts_from(souffle_nfsa::kWordNil, s) <-- fsa_final(s);
+fsa_accepts_from(souffle_nfsa::wcons(h, t), s) <--
+    fsa_alphabet(h), fsa_state(s), fw_sublist(t),
+    fsa_tr_rel(s, q, h), fsa_accepts_from(t, q);
+
+fsa_accepts(w) <-- fw_sublist(w), fsa_start_state(s), fsa_accepts_from(w, s);
+
+// --- Debug / Stringified Outputs ---
+relation fsa_state_to_str(uint32_t, std::string);
+fsa_state_to_str(souffle_nfsa::kBitNil, std::string(" "));
+fsa_state_to_str(souffle_nfsa::bcons(0, t), std::string("0") + str) <-- fs_sublist(t), fsa_state_to_str(t, str);
+fsa_state_to_str(souffle_nfsa::bcons(1, t), std::string("1") + str) <-- fs_sublist(t), fsa_state_to_str(t, str);
+
+relation word_to_str(uint64_t, std::string);
+word_to_str(souffle_nfsa::kWordNil, std::string(" "));
+word_to_str(souffle_nfsa::wcons(h, t), std::to_string(h) + str) <--
+    fsa_alphabet(h), fw_sublist(t), word_to_str(t, str);
+
+relation fsa_accepted(std::string);
+fsa_accepted(w) <-- fsa_accepts(list), word_to_str(list, w);
+
+relation nfsa_accepted(std::string);
+nfsa_accepted(w) <-- nfsa_accepts(list), word_to_str(list, w);
+
+relation fsa_tr(std::string, std::string, int32_t);
+fsa_tr(s_str, q_str, c) <-- fsa_tr_rel(s, q, c), fsa_state_to_str(s, s_str), fsa_state_to_str(q, q_str);

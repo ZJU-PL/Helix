@@ -1,0 +1,24 @@
+// Field-sensitive Andersen points-to analysis with indirect virtual call resolution
+// (default hash-indexed relations, step-by-step copy/call edge propagation).
+%{
+#include <cstdint>
+}%
+
+relation alloc(uint32_t, uint32_t);
+relation assign(uint32_t, uint32_t);
+relation load(uint32_t, uint32_t, uint32_t);
+relation store(uint32_t, uint32_t, uint32_t);
+relation vcall(uint32_t, uint32_t, uint32_t, uint32_t);
+relation dispatch(uint32_t, uint32_t, uint32_t, uint32_t);
+
+relation edge(uint32_t, uint32_t);
+relation pts(uint32_t, uint32_t);
+relation fpts(uint32_t, uint32_t, uint32_t);
+
+edge(src, dst) <-- assign(dst, src);
+pts(v, o) <-- alloc(v, o);
+pts(dst, o) <-- pts(src, o), edge(src, dst);
+fpts(o1, f, o2) <-- store(base, f, src), pts(base, o1), pts(src, o2);
+pts(dst, o2) <-- load(dst, base, f), pts(base, o1), fpts(o1, f, o2);
+edge(actual, formal) <-- vcall(recv, sig, actual, _), pts(recv, o), dispatch(o, sig, formal, _);
+edge(mret, ret) <-- vcall(recv, sig, _, ret), pts(recv, o), dispatch(o, sig, _, mret);

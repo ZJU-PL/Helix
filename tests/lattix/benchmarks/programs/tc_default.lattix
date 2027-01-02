@@ -1,0 +1,9 @@
+// TC, linear rule, default hash-indexed relations.
+%{
+#include <cstdint>
+}%
+
+relation inp(uint32_t, uint32_t);
+relation tc(uint32_t, uint32_t);
+tc(x, y) <-- inp(x, y);
+tc(x, z) <-- inp(x, y), tc(y, z);

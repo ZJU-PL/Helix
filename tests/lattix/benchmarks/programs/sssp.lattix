@@ -1,0 +1,12 @@
+// Multi-source single-source shortest paths with the Dual<uint32_t> lattice.
+// Compiled serially and with --par (scaling across LATTIX_NUM_THREADS=1,2,4,8,16).
+%{
+#include <cstdint>
+}%
+
+relation edge(uint32_t, uint32_t, uint32_t);
+relation source(uint32_t);
+lattice dist(uint32_t, uint32_t, lattix::Dual<uint32_t>);
+
+dist(s, s, lattix::Dual<uint32_t>(0u)) <-- source(s);
+dist(s, y, lattix::Dual<uint32_t>(d + w)) <-- dist(s, x, ?Dual(d)), edge(x, y, w);

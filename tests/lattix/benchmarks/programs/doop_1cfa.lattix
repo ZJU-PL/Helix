@@ -1,0 +1,103 @@
+// Doop-style 1-CFA context-sensitive, field-sensitive points-to analysis with
+// type-filtered casts and on-the-fly virtual call-graph construction (14 rules).
+// Compiled both serially and with --par.
+%{
+#include <cstdint>
+}%
+
+// Input program EDB relations
+relation entry_method(uint32_t);
+relation alloc_in(uint32_t, uint32_t, uint32_t, uint32_t);       // (m, var, heap, type)
+relation move_in(uint32_t, uint32_t, uint32_t);                  // (m, dst, src)
+relation load_in(uint32_t, uint32_t, uint32_t, uint32_t);        // (m, dst, base, fld)
+relation store_in(uint32_t, uint32_t, uint32_t, uint32_t);       // (m, base, fld, src)
+relation cast_in(uint32_t, uint32_t, uint32_t, uint32_t);        // (m, dst, src, target_type)
+relation subtype(uint32_t, uint32_t);                            // (sub, sup)
+relation vcall_in(uint32_t, uint32_t, uint32_t, uint32_t);       // (m, cs, recv, sig)
+relation actual_arg(uint32_t, uint32_t, uint32_t);               // (cs, idx, var)
+relation call_ret(uint32_t, uint32_t);                           // (cs, ret_var)
+relation dispatch_table(uint32_t, uint32_t, uint32_t);           // (type, sig, target_m)
+relation this_var(uint32_t, uint32_t);                           // (m, this_v)
+relation formal_arg(uint32_t, uint32_t, uint32_t);               // (m, idx, formal_v)
+relation method_ret(uint32_t, uint32_t);                         // (m, ret_v)
+
+// Stratified helper relations
+relation sub_closure(uint32_t, uint32_t);
+relation heap_type(uint32_t, uint32_t);
+
+sub_closure(t, t) <-- subtype(t, _);
+sub_closure(t, t) <-- subtype(_, t);
+sub_closure(a, b) <-- subtype(a, b);
+sub_closure(a, c) <-- subtype(a, b), sub_closure(b, c);
+heap_type(h, ty) <-- alloc_in(_, _, h, ty);
+
+// Mutually recursive 1-CFA points-to & call-graph relations
+relation reachable(uint32_t, uint32_t);                                     // (ctx, m)
+relation var_pts(uint32_t, uint32_t, uint32_t, uint32_t);                   // (ctx, v, hctx, h)
+relation field_pts(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);       // (hctx, base_h, fld, thctx, th)
+relation call_graph(uint32_t, uint32_t, uint32_t, uint32_t);                // (cctx, cs, mctx, target_m)
+
+// 1. Entry points (root context 0)
+reachable(0u, m) <-- entry_method(m);
+
+// 2. Object allocation (1-call-site heap context = caller ctx)
+var_pts(ctx, v, ctx, h) <-- reachable(ctx, m), alloc_in(m, v, h, _);
+
+// 3. Intra-procedural copy
+var_pts(ctx, dst, hctx, h) <-- reachable(ctx, m), move_in(m, dst, src), var_pts(ctx, src, hctx, h);
+
+// 4. Type-filtered cast
+var_pts(ctx, dst, hctx, h) <--
+    reachable(ctx, m),
+    cast_in(m, dst, src, ty),
+    var_pts(ctx, src, hctx, h),
+    heap_type(h, hty),
+    sub_closure(hty, ty);
+
+// 5. Field-sensitive heap store
+field_pts(bhctx, bh, fld, vhctx, vh) <--
+    reachable(ctx, m),
+    store_in(m, base, fld, src),
+    var_pts(ctx, base, bhctx, bh),
+    var_pts(ctx, src, vhctx, vh);
+
+// 6. Field-sensitive heap load
+var_pts(ctx, dst, thctx, th) <--
+    reachable(ctx, m),
+    load_in(m, dst, base, fld),
+    var_pts(ctx, base, bhctx, bh),
+    field_pts(bhctx, bh, fld, thctx, th);
+
+// 7. On-the-fly virtual dispatch -> 1-CFA call graph (callee ctx = callsite cs)
+call_graph(ctx, cs, cs, target_m) <--
+    reachable(ctx, m),
+    vcall_in(m, cs, recv, sig),
+    var_pts(ctx, recv, _, h),
+    heap_type(h, ty),
+    dispatch_table(ty, sig, target_m);
+
+// 8. Callee reachability
+reachable(mctx, target_m) <-- call_graph(_, _, mctx, target_m);
+
+// 9. Receiver `this` binding
+var_pts(cs, tv, hctx, h) <--
+    reachable(ctx, m),
+    vcall_in(m, cs, recv, sig),
+    var_pts(ctx, recv, hctx, h),
+    heap_type(h, ty),
+    dispatch_table(ty, sig, target_m),
+    this_var(target_m, tv);
+
+// 10. Interprocedural actual -> formal argument flow
+var_pts(mctx, fv, hctx, h) <--
+    call_graph(cctx, cs, mctx, target_m),
+    actual_arg(cs, idx, av),
+    formal_arg(target_m, idx, fv),
+    var_pts(cctx, av, hctx, h);
+
+// 11. Interprocedural return value flow
+var_pts(cctx, rv, hctx, h) <--
+    call_graph(cctx, cs, mctx, target_m),
+    call_ret(cs, rv),
+    method_ret(target_m, mrv),
+    var_pts(mctx, mrv, hctx, h);

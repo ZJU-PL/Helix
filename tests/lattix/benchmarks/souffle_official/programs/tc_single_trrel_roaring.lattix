@@ -1,0 +1,10 @@
+// Official Soufflé tc/base.facts single transitive closure (BYODS trrel_roaring)
+%{
+#include <cstdint>
+}%
+
+relation base(uint32_t, uint32_t);
+#[ds(lattix::byods::trrel_roaring)]
+relation tc(uint32_t, uint32_t);
+
+tc(x, y) <-- base(x, y);

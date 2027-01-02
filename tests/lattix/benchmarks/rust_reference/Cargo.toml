@@ -1,0 +1,17 @@
+[package]
+name = "ascent_rust_bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+ascent = { path = "/Users/rainoftime/Downloads/ascent/ascent" }
+ascent-byods-rels = { path = "/Users/rainoftime/Downloads/ascent/byods/ascent-byods-rels" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = false

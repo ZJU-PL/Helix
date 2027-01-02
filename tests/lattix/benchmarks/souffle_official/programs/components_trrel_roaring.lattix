@@ -1,0 +1,123 @@
+// Official Soufflé benchmark: components/components.dl with BYODS trrel_roaring
+// Uses lattix::byods::trrel_roaring (exact R+) for all 6 transitive reachability
+// relations across SocialNet, Equal, London.{train,ship,cap}, and London.
+%{
+#include <cstdint>
+}%
+
+relation snet(uint32_t, uint32_t);
+relation train_in(uint32_t, uint32_t);
+relation ship_in(uint32_t, uint32_t);
+relation cap_in(uint32_t, uint32_t);
+
+// --- SocialNet : DiGraph ---
+relation sn_edge(uint32_t, uint32_t);
+relation sn_node(uint32_t);
+#[ds(lattix::byods::trrel_roaring)]
+relation sn_reachable(uint32_t, uint32_t);
+relation sn_roots(uint32_t);
+relation sn_leafs(uint32_t);
+relation sn_clique(uint32_t, uint32_t);
+
+sn_edge(x, y) <-- snet(x, y);
+sn_edge(1000000001u, 1000000002u);
+sn_edge(1000000003u, 1000000001u);
+
+sn_node(x) <-- sn_edge(x, _);
+sn_node(x) <-- sn_edge(_, x);
+sn_reachable(x, y) <-- sn_edge(x, y);
+sn_roots(x) <-- sn_node(x), !sn_edge(_, x);
+sn_leafs(x) <-- sn_node(x), !sn_edge(x, _);
+sn_clique(x, y) <-- sn_reachable(x, y), sn_reachable(y, x);
+
+// --- Equal : Graph ---
+relation eq_edge(uint32_t, uint32_t);
+relation eq_node(uint32_t);
+#[ds(lattix::byods::trrel_roaring)]
+relation eq_reachable(uint32_t, uint32_t);
+relation eq_roots(uint32_t);
+relation eq_leafs(uint32_t);
+relation eq_clique(uint32_t, uint32_t);
+
+eq_edge(5u, 1000000004u);
+eq_edge(5u, 1000000005u);
+eq_edge(x, y) <-- eq_edge(y, x);
+
+eq_node(x) <-- eq_edge(x, _);
+eq_node(x) <-- eq_edge(_, x);
+eq_reachable(x, y) <-- eq_edge(x, y);
+eq_roots(x) <-- eq_node(x), !eq_edge(_, x);
+eq_leafs(x) <-- eq_node(x), !eq_edge(x, _);
+eq_clique(x, y) <-- eq_reachable(x, y), eq_reachable(y, x);
+
+// --- London.train : DiGraph ---
+relation tr_edge(uint32_t, uint32_t);
+relation tr_node(uint32_t);
+#[ds(lattix::byods::trrel_roaring)]
+relation tr_reachable(uint32_t, uint32_t);
+relation tr_roots(uint32_t);
+relation tr_leafs(uint32_t);
+relation tr_clique(uint32_t, uint32_t);
+
+tr_edge(1000000006u, 1000000007u);
+tr_edge(x, y) <-- train_in(x, y);
+
+tr_node(x) <-- tr_edge(x, _);
+tr_node(x) <-- tr_edge(_, x);
+tr_reachable(x, y) <-- tr_edge(x, y);
+tr_roots(x) <-- tr_node(x), !tr_edge(_, x);
+tr_leafs(x) <-- tr_node(x), !tr_edge(x, _);
+tr_clique(x, y) <-- tr_reachable(x, y), tr_reachable(y, x);
+
+// --- London.ship : DiGraph ---
+relation sh_edge(uint32_t, uint32_t);
+relation sh_node(uint32_t);
+#[ds(lattix::byods::trrel_roaring)]
+relation sh_reachable(uint32_t, uint32_t);
+relation sh_roots(uint32_t);
+relation sh_leafs(uint32_t);
+relation sh_clique(uint32_t, uint32_t);
+
+sh_edge(1000000007u, 1000000008u);
+sh_edge(x, y) <-- ship_in(x, y);
+
+sh_node(x) <-- sh_edge(x, _);
+sh_node(x) <-- sh_edge(_, x);
+sh_reachable(x, y) <-- sh_edge(x, y);
+sh_roots(x) <-- sh_node(x), !sh_edge(_, x);
+sh_leafs(x) <-- sh_node(x), !sh_edge(x, _);
+sh_clique(x, y) <-- sh_reachable(x, y), sh_reachable(y, x);
+
+// --- London.cap : DiGraph ---
+relation cp_edge(uint32_t, uint32_t);
+relation cp_node(uint32_t);
+#[ds(lattix::byods::trrel_roaring)]
+relation cp_reachable(uint32_t, uint32_t);
+relation cp_roots(uint32_t);
+relation cp_leafs(uint32_t);
+relation cp_clique(uint32_t, uint32_t);
+
+cp_edge(1000000008u, 1000000009u);
+cp_edge(x, y) <-- cap_in(x, y);
+
+cp_node(x) <-- cp_edge(x, _);
+cp_node(x) <-- cp_edge(_, x);
+cp_reachable(x, y) <-- cp_edge(x, y);
+cp_roots(x) <-- cp_node(x), !cp_edge(_, x);
+cp_leafs(x) <-- cp_node(x), !cp_edge(x, _);
+cp_clique(x, y) <-- cp_reachable(x, y), cp_reachable(y, x);
+
+// --- London : Traffic ---
+#[ds(lattix::byods::trrel_roaring)]
+relation lon_reachable(uint32_t, uint32_t);
+lon_reachable(x, y) <-- tr_edge(x, y);
+lon_reachable(x, y) <-- sh_edge(x, y);
+lon_reachable(x, y) <-- cp_edge(x, y);
+
+// --- Output result ---
+relation result(uint32_t);
+result(1u) <-- sn_reachable(1000000003u, 1000000002u);
+result(2u) <-- !sn_reachable(1000000002u, 1000000003u);
+result(3u) <-- eq_reachable(1000000005u, 1000000004u);
+result(4u) <-- eq_reachable(1000000004u, 1000000005u);
+result(5u) <-- lon_reachable(1000000006u, 1000000009u);

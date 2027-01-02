@@ -1,0 +1,33 @@
+// Official Soufflé benchmark: po1/po1.dl
+// Partial-order multi-index selection benchmark (19 distinct join subsets on 6/7-col EDBs).
+%{
+#include <cstdint>
+}%
+
+relation check(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+relation in_rel(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+relation a_out(uint32_t, uint32_t);
+
+a_out(1u, i)  <-- check(_, b, c, d, e, f), in_rel(_, b, c, d, e, f, i);
+a_out(2u, i)  <-- check(a, _, c, d, e, f), in_rel(a, _, c, d, e, f, i);
+a_out(3u, i)  <-- check(a, b, _, d, e, f), in_rel(a, b, _, d, e, f, i);
+a_out(4u, i)  <-- check(a, b, c, _, e, f), in_rel(a, b, c, _, e, f, i);
+a_out(5u, i)  <-- check(a, b, c, d, _, f), in_rel(a, b, c, d, _, f, i);
+a_out(6u, i)  <-- check(a, b, c, d, e, _), in_rel(a, b, c, d, e, _, i);
+
+a_out(7u, i)  <-- check(_, _, c, d, e, f), in_rel(_, _, c, d, e, f, i);
+a_out(8u, i)  <-- check(a, _, _, d, e, f), in_rel(a, _, _, d, e, f, i);
+a_out(9u, i)  <-- check(a, b, _, _, e, f), in_rel(a, b, _, _, e, f, i);
+a_out(10u, i) <-- check(a, b, c, _, _, f), in_rel(a, b, c, _, _, f, i);
+a_out(11u, i) <-- check(a, b, c, d, _, _), in_rel(a, b, c, d, _, _, i);
+
+a_out(12u, i) <-- check(_, _, _, d, e, f), in_rel(_, _, _, d, e, f, i);
+a_out(13u, i) <-- check(a, _, _, _, e, f), in_rel(a, _, _, _, e, f, i);
+a_out(14u, i) <-- check(a, b, _, _, _, f), in_rel(a, b, _, _, _, f, i);
+a_out(15u, i) <-- check(a, b, c, _, _, _), in_rel(a, b, c, _, _, _, i);
+
+a_out(16u, i) <-- check(_, _, _, _, e, f), in_rel(_, _, _, _, e, f, i);
+a_out(17u, i) <-- check(a, _, _, _, _, f), in_rel(a, _, _, _, _, f, i);
+a_out(18u, i) <-- check(a, b, _, _, _, _), in_rel(a, b, _, _, _, _, i);
+
+a_out(19u, i) <-- check(a, b, c, d, e, f), in_rel(a, b, c, d, e, f, i);

@@ -1,0 +1,46 @@
+// Interprocedural Constant Propagation over CFG + Call Graph using the
+// ConstProp<int64_t> flat lattice (Bottom < Constant(v) < Top).
+// Compiled both serially and with --par (scaling over LATTIX_NUM_THREADS=1..16).
+%{
+#include <cstdint>
+}%
+
+relation cfg_edge(uint32_t, uint32_t);                           // (u, v)
+relation call_edge(uint32_t, uint32_t, uint32_t, uint32_t);      // (call_pt, entry, exit, ret_pt)
+relation assign_const(uint32_t, uint32_t, int64_t);              // (pt, var, imm)
+relation assign_copy(uint32_t, uint32_t, uint32_t);              // (pt, dst, src)
+relation assign_add_const(uint32_t, uint32_t, uint32_t, int64_t);// (pt, dst, src, delta)
+relation assign_binop_add(uint32_t, uint32_t, uint32_t, uint32_t);// (pt, dst, x, y)
+relation param_map(uint32_t, uint32_t, uint32_t);                // (call_pt, actual_v, formal_v)
+relation ret_map(uint32_t, uint32_t, uint32_t);                  // (call_pt, callee_ret_v, caller_ret_v)
+
+lattice val(uint32_t, uint32_t, lattix::ConstProp<int64_t>);
+
+// Seed constant definitions
+val(pt, v, lattix::ConstProp<int64_t>::constant(c)) <-- assign_const(pt, v, c);
+
+// Flow-sensitive propagation along CFG edges
+val(v, var, cp) <-- val(u, var, cp), cfg_edge(u, v);
+
+// Intra-point copy
+val(pt, dst, cp) <-- assign_copy(pt, dst, src), val(pt, src, cp);
+
+// Affine constant transform: dst = src + delta
+val(pt, dst, lattix::ConstProp<int64_t>::constant(c + d)) <--
+    assign_add_const(pt, dst, src, d), val(pt, src, ?Constant(c));
+val(pt, dst, lattix::ConstProp<int64_t>::top()) <--
+    assign_add_const(pt, dst, src, _), val(pt, src, ?Top);
+
+// Binary addition: dst = x + y
+val(pt, dst, lattix::ConstProp<int64_t>::constant(a + b)) <--
+    assign_binop_add(pt, dst, x, y), val(pt, x, ?Constant(a)), val(pt, y, ?Constant(b));
+val(pt, dst, lattix::ConstProp<int64_t>::top()) <--
+    assign_binop_add(pt, dst, x, _), val(pt, x, ?Top);
+val(pt, dst, lattix::ConstProp<int64_t>::top()) <--
+    assign_binop_add(pt, dst, _, y), val(pt, y, ?Top);
+
+// Interprocedural argument & return propagation
+val(entry, fv, cp) <--
+    call_edge(cpt, entry, _, _), param_map(cpt, av, fv), val(cpt, av, cp);
+val(ret_pt, rv, cp) <--
+    call_edge(cpt, _, exit_pt, ret_pt), ret_map(cpt, mrv, rv), val(exit_pt, mrv, cp);

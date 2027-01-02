@@ -1,0 +1,17 @@
+// Official Soufflé benchmark: orbits/orbits.dl
+// Cosmological object orbits (Caballero-Roldán, 2007): non-linear TC + stratified negation.
+%{
+#include <cstdint>
+}%
+
+relation orbits_in(uint32_t, uint32_t);
+relation orbits(uint32_t, uint32_t);
+relation intermediate(uint32_t, uint32_t);
+relation satellite(uint32_t, uint32_t);
+
+orbits(x, y) <-- orbits_in(x, y);
+orbits(x, y) <-- orbits(x, z), orbits(z, y);
+
+intermediate(x, y) <-- orbits(x, z), orbits(z, y);
+
+satellite(x, y) <-- orbits(x, y), !intermediate(x, y);

@@ -1,0 +1,91 @@
+// Hygienic macros (macro-local bindings, macros calling macros, macros in heads),
+// include_source! and for-clause generators.
+%{
+#include <cstdint>
+#include <ranges>
+#include <string>
+#include <utility>
+#include <vector>
+}%
+
+// --------------------------------------------------------------- include_source!
+include_source!("inc/tc_base.lattix");
+
+// Make `edge` symmetric on top of the included fragment.
+edge(x, y) <-- edge(y, x);
+edge(1, 2); edge(2, 3); edge(3, 4);
+
+// --------------------------------------------------------- for-clause generators
+relation seed(int32_t);
+seed(0); seed(10);
+
+relation number(int32_t);
+number(x + y) <-- seed(x), for y in std::views::iota(0, 3);
+
+relation pair_gen(int32_t, int32_t);
+pair_gen(a, b) <-- for (a, b) in std::vector<std::pair<int32_t, int32_t>>{{1, 10}, {2, 20}, {3, 30}};
+
+relation grid(int32_t, int32_t);
+grid(x, y) <-- for x in std::views::iota(0, 4), for y in std::views::iota(0, 4), if x < y;
+
+// ---------------------------------------- hygienic macros (MACROS.MD example)
+relation compiler(std::string, std::string, std::string);
+relation bad_compiler(std::string);
+relation can_compile_to(std::string, std::string);
+
+compiler("Rustc", "Rust", "X86");
+compiler("Rustc", "Rust", "WASM");
+compiler("MyRandomCompiler", "Python", "Rust");
+compiler("Cython", "Python", "C");
+compiler("Clang", "C", "X86");
+bad_compiler("MyRandomCompiler");
+
+macro compiler($from: expr, $to: expr) {
+    compiler(name, $from, $to), !bad_compiler(name)
+}
+
+can_compile_to(a, b) <-- compiler!(a, b);
+can_compile_to(a, c) <-- compiler!(a, b), can_compile_to(b, c);
+
+// `name` is private to each expansion, so the two compilers may differ.
+relation compiles_in_two_steps(std::string, std::string);
+compiles_in_two_steps(a, c) <-- compiler!(a, b), compiler!(b, c);
+
+// ------------------------------------------------ macros calling macros / heads
+relation foo1(int32_t, int32_t);
+relation foo2(int32_t, int32_t);
+relation bar(int32_t, int32_t);
+foo1(1, 2); foo1(2, 1);
+foo2(11, 12); foo2(12, 11);
+
+macro foo($x: ident, $y: ident) {
+    (foo1($x, $y) | foo2($x, $y)), if $x < $y
+}
+
+bar(x, y) <-- foo!(x, y);
+
+relation baz(int32_t);
+relation quax(int32_t);
+baz(1); baz(2); baz(11); baz(12);
+quax(y) <-- baz(x), foo!(x, y);
+
+relation dir_edge(int32_t, int32_t);
+relation dir_edge_rev(int32_t, int32_t);
+
+macro dir_edge($x: expr, $y: expr) {
+    dir_edge($x, $y), dir_edge_rev($y, $x)
+}
+
+dir_edge!(100, 200);
+dir_edge!(x, x + 1) <-- for x in std::views::iota(0, 10);
+
+relation chain(int32_t, int32_t);
+chain(0, 1); chain(1, 2); chain(2, 3); chain(3, 4);
+
+macro chain_($x: expr, $y: expr) { chain($x, $y) }
+macro chain_shift($x: expr, $y: expr) {
+    let _x = $x, let _y = $y, chain_!(_x, _y)
+}
+
+relation chain4(int32_t, int32_t);
+chain4(x, y) <-- chain(x, y), chain_shift!(x + 1, y + 1), chain_shift!(x + 2, y + 2), chain_shift!(x + 3, y + 3);

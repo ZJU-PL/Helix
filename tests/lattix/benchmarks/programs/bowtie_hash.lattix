@@ -1,0 +1,13 @@
+// Adversarial NPRR worst-case bowtie/hub-spoke cyclic 3-way join (hash nested-loop).
+// Binary joins materialize Omega(H * L^2) intermediate pairs across hubs, while true
+// triangles are sparse.
+%{
+#include <cstdint>
+}%
+
+relation r(uint32_t, uint32_t);
+relation s(uint32_t, uint32_t);
+relation t(uint32_t, uint32_t);
+relation tri(uint32_t, uint32_t, uint32_t);
+
+tri(x, y, z) <-- r(x, y), s(y, z), t(z, x);

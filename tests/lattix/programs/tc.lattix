@@ -1,0 +1,77 @@
+// Transitive closure over a small cyclic graph plus a generated chain.
+// The same closure is computed through every transitive-closure-capable storage
+// provider so test_e2e.cpp can check that they agree.
+//
+//   reachable  : default hash-indexed relation (linear TC rule)
+//   reach_nl   : default relation, non-linear TC rule
+//   reach_bt   : btree_rel (covering B-Tree) backed linear TC
+//   tr         : lattix::byods::trrel          (incremental TC, R+)
+//   tr_uf      : lattix::byods::trrel_uf       (SCC-collapsing reflexive TC, R*)
+//   tr_roar    : lattix::byods::trrel_roaring  (bitset TC, R+)
+//
+// The *_mat relations materialise BYODS relations into default relations.
+%{
+#include <cstdint>
+#include <ranges>
+}%
+
+relation edge(uint32_t, uint32_t);
+
+// Hand-written cyclic component: 1 -> 2 -> 3 -> 1, 3 -> 4 -> 5, 6 -> 7 -> 8
+edge(1, 2); edge(2, 3); edge(3, 1); edge(3, 4); edge(4, 5);
+edge(6, 7); edge(7, 8);
+
+// Generated chain 100 -> 101 -> ... -> 150
+edge(x, x + 1) <-- for x in std::views::iota(100u, 150u);
+
+// Linear TC on the default provider.
+relation reachable(uint32_t, uint32_t);
+reachable(x, y) <-- edge(x, y);
+reachable(x, z) <-- reachable(x, y), edge(y, z);
+
+// Non-linear TC on the default provider.
+relation reach_nl(uint32_t, uint32_t);
+reach_nl(x, y) <-- edge(x, y);
+reach_nl(x, z) <-- reach_nl(x, y), reach_nl(y, z);
+
+// Linear TC on the covering B-Tree provider.
+#[ds(lattix::byods::btree_rel)]
+relation reach_bt(uint32_t, uint32_t);
+reach_bt(x, y) <-- edge(x, y);
+reach_bt(x, z) <-- reach_bt(x, y), edge(y, z);
+
+// BYODS transitive relations: inserting the edges is enough.
+#[ds(lattix::byods::trrel)]
+relation tr(uint32_t, uint32_t);
+tr(x, y) <-- edge(x, y);
+
+#[ds(lattix::byods::trrel_uf)]
+relation tr_uf(uint32_t, uint32_t);
+tr_uf(x, y) <-- edge(x, y);
+
+#[ds(lattix::byods::trrel_roaring)]
+relation tr_roar(uint32_t, uint32_t);
+tr_roar(x, y) <-- edge(x, y);
+
+// Materialisations into the default provider.
+relation reach_bt_mat(uint32_t, uint32_t);
+reach_bt_mat(x, y) <-- reach_bt(x, y);
+
+relation tr_mat(uint32_t, uint32_t);
+tr_mat(x, y) <-- tr(x, y);
+
+relation tr_uf_mat(uint32_t, uint32_t);
+tr_uf_mat(x, y) <-- tr_uf(x, y);
+
+relation tr_roar_mat(uint32_t, uint32_t);
+tr_roar_mat(x, y) <-- tr_roar(x, y);
+
+// Bound-column lookups on BYODS relations (index [0] and [1]).
+relation from_one_tr(uint32_t);
+from_one_tr(y) <-- tr(1, y);
+
+relation into_five_roar(uint32_t);
+into_five_roar(x) <-- tr_roar(x, 5);
+
+relation closure_of_1(uint32_t);
+closure_of_1(y) <-- reachable(1, y);

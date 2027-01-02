@@ -1,0 +1,36 @@
+// Official Soufflé benchmark: tak/tak.dl
+// Takeuchi recursive function memoization (4-way self-join on 5-column relation).
+// Note: Q uses uint64_t (unsigned wrapping mod 2^64, matching Soufflé's wrapping
+// arithmetic without C++ signed overflow UB or Rust overflow panic at N=30/40).
+%{
+#include <cstdint>
+}%
+
+relation low1(int32_t);
+relation low2(int32_t);
+relation high1(int32_t);
+relation high2(int32_t);
+
+relation natural(int32_t);
+relation tak(int32_t, int32_t, int32_t, int32_t, uint64_t);
+relation tak_query(int32_t, uint64_t);
+
+natural(x) <-- low1(x);
+natural(n + 1) <-- natural(n), high1(h), if n < h;
+
+tak(x, y, z, y, 0ULL) <--
+    natural(x), natural(y), natural(z), if y >= x;
+
+tak(x, y, z, v, q1 + q2 + q3 + q4 + 1ULL) <--
+    tak(xm1, y, z, v1, q1),
+    let x = xm1 + 1,
+    if y < x,
+    tak(y - 1, z, x, v2, q2),
+    tak(z - 1, x, y, v3, q3),
+    tak(v1, v2, v3, v, q4);
+
+tak_query(n, q) <--
+    tak(n, 0, np1, _, q),
+    if np1 == n + 1,
+    low2(l), high2(h),
+    if n >= l, if n < h;

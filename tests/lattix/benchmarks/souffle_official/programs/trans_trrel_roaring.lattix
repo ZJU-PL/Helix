@@ -1,0 +1,10 @@
+// Official Soufflé benchmark: trans/trans.dl (BYODS trrel_roaring)
+%{
+#include <cstdint>
+}%
+
+relation a_in(uint32_t, uint32_t);
+#[ds(lattix::byods::trrel_roaring)]
+relation a(uint32_t, uint32_t);
+
+a(x, y) <-- a_in(x, y);

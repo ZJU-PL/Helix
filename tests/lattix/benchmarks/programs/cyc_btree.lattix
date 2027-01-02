@@ -1,0 +1,27 @@
+// Cyclic joins over covering B-Tree relations: triangles, 4-cliques, and 5-cliques.
+// Compiled twice: --covering (nested-loop B-Tree joins) and --covering --wcoj
+// (Leapfrog Triejoin + SIMD worst-case-optimal evaluation).
+%{
+#include <cstdint>
+}%
+
+#[ds(lattix::byods::btree_rel)]
+relation e(uint32_t, uint32_t);
+#[ds(lattix::byods::default_ds)]
+relation triangle(uint32_t, uint32_t, uint32_t);
+triangle(x, y, z) <-- e(x, y), e(y, z), e(z, x);
+
+#[ds(lattix::byods::btree_rel)]
+relation ce(uint32_t, uint32_t);
+#[ds(lattix::byods::default_ds)]
+relation clique4(uint32_t, uint32_t, uint32_t, uint32_t);
+clique4(a, b, c, d) <-- ce(a, b), ce(a, c), ce(b, c), ce(a, d), ce(b, d), ce(c, d);
+
+#[ds(lattix::byods::btree_rel)]
+relation c5e(uint32_t, uint32_t);
+#[ds(lattix::byods::default_ds)]
+relation clique5(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+clique5(a, b, c, d, f) <--
+    c5e(a, b), c5e(a, c), c5e(b, c),
+    c5e(a, d), c5e(b, d), c5e(c, d),
+    c5e(a, f), c5e(b, f), c5e(c, f), c5e(d, f);

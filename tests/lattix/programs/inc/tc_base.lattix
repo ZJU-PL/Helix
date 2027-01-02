@@ -1,0 +1,6 @@
+// Reusable transitive-closure fragment pulled in by macros_and_gen.lattix via
+// include_source!. It declares `edge` and `path` (path = edge+).
+relation edge(int32_t, int32_t);
+relation path(int32_t, int32_t);
+path(x, y) <-- edge(x, y);
+path(x, z) <-- edge(x, y), path(y, z);

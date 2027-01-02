@@ -1,0 +1,104 @@
+// Stratified negation, aggregation, nested disjunctions, multi-head rules,
+// if / let / if let clauses and ?pat destructuring.
+%{
+#include <cstdint>
+#include <optional>
+#include <ranges>
+#include <tuple>
+}%
+
+relation number(int32_t);
+number(x) <-- for x in std::views::iota(1, 11);
+
+// ----------------------------------------------------------- if + disjunctions
+relation square(int32_t);
+square(y * y) <-- number(y), number(y * y);
+
+relation even(int32_t);
+even(x) <-- number(x), if x % 2 == 0;
+
+relation even_or_square(int32_t);
+even_or_square(x) <-- (even(x) | square(x));
+
+relation small(int32_t);
+small(x) <-- number(x), if x <= 3;
+
+relation big(int32_t);
+big(x) <-- number(x), if x >= 9;
+
+relation nested(int32_t);
+nested(x) <-- ((small(x) | big(x)) | even(x), if x == 6);
+
+// ---------------------------------------------------------- stratified negation
+relation odd_nonsquare(int32_t);
+odd_nonsquare(x) <-- number(x), !even(x), !square(x);
+
+relation link(int32_t, int32_t);
+link(1, 2); link(2, 3); link(3, 1); link(4, 5); link(7, 8); link(8, 7);
+
+relation reach1(int32_t);
+reach1(1);
+reach1(y) <-- reach1(x), link(x, y);
+
+relation unreached(int32_t);
+unreached(x) <-- number(x), !reach1(x);
+
+// Explicit form of negation through the not_agg aggregator.
+relation unreached2(int32_t);
+unreached2(x) <-- number(x), agg () = lattix::agg::not_agg() in reach1(x);
+
+// ----------------------------------------------------------------- aggregators
+relation lowest(int32_t);
+lowest(y) <-- agg y = lattix::agg::min(x) in number(x);
+
+relation greatest(int32_t);
+greatest(y) <-- agg y = lattix::agg::max(x) in number(x);
+
+relation total(int32_t);
+total(y) <-- agg y = lattix::agg::sum(x) in number(x);
+
+relation cardinality(std::size_t);
+cardinality(c) <-- agg c = lattix::agg::count() in number(_);
+
+relation average_x10(int32_t);
+average_x10(static_cast<int32_t>(m * 10.0)) <-- agg m = lattix::agg::mean(x) in number(x);
+
+relation sample(int32_t, int32_t);
+sample(1, x) <-- for x in std::views::iota(1, 100);
+sample(2, x * 10) <-- for x in std::views::iota(1, 100);
+
+relation group(int32_t);
+group(1); group(2); group(3);
+
+relation group_p75(int32_t, int32_t);
+group_p75(g, p) <-- group(g), agg p = (lattix::agg::percentile(75.0))(x) in sample(g, x);
+
+relation group_sum(int32_t, int32_t);
+group_sum(g, s) <-- group(g), agg s = lattix::agg::sum(x) in sample(g, x);
+
+relation group_count(int32_t, std::size_t);
+group_count(g, c) <-- group(g), agg c = lattix::agg::count() in sample(g, _);
+
+// ------------------------------------------------------------ multi-head rules
+relation doubled(int32_t);
+relation tripled(int32_t);
+doubled(x * 2), tripled(x * 3) <-- number(x), if x <= 3;
+
+// -------------------------------------------------- let / if let / ?pat clauses
+relation plus_let(int32_t, int32_t);
+plus_let(x, y) <-- number(x), let y = x * x + 1, if y < 20;
+
+relation maybe(int32_t, std::optional<int32_t>);
+maybe(x, (x % 3 == 0) ? std::optional<int32_t>(x / 3) : std::optional<int32_t>()) <-- number(x);
+
+relation thirds(int32_t, int32_t);
+thirds(x, t) <-- maybe(x, ?Some(t));
+
+relation thirds2(int32_t, int32_t);
+thirds2(x, t) <-- maybe(x, o), if let Some(t) = o;
+
+relation pair_rel(int32_t, std::tuple<int32_t, int32_t>);
+pair_rel(x, std::tuple<int32_t, int32_t>(x, x + 1)) <-- number(x), if x <= 2;
+
+relation pair_sum(int32_t);
+pair_sum(a + b) <-- pair_rel(_, ?(a, b));

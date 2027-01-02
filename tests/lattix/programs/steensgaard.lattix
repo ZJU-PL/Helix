@@ -1,0 +1,66 @@
+// Steensgaard-style (unification based) points-to analysis, adapted from the
+// Souffle eqrel paper and Rust Ascent's byods examples/steensgaard/main.rs.
+//
+//   vpt           : lattix::byods::eqrel backed equivalence relation
+//   vpt_explicit  : the same analysis with explicit symmetry/reflexivity/transitivity
+//
+// Plus an inclusion-based flow analysis backed by lattix::byods::trrel_uf (reflexive
+// transitive closure with SCC collapsing) checked against an explicit closure.
+%{
+#include <cstdint>
+#include <ranges>
+}%
+
+relation alloc(uint32_t, uint32_t);          // v = new o
+relation assign(uint32_t, uint32_t);         // x := y
+relation load(uint32_t, uint32_t, uint32_t); // x := y.f
+relation store(uint32_t, uint32_t, uint32_t);// x.f := y
+
+alloc(1, 101); alloc(2, 102); alloc(3, 103); alloc(4, 104);
+assign(5, 1); assign(6, 5); assign(7, 2); assign(8, 9);
+store(1, 201, 3); store(7, 202, 4);
+load(10, 6, 201); load(11, 2, 202); load(12, 5, 203);
+
+// Generated part: variables 1000..1199 with chained assignments broken every 10
+// variables, allocations every 7 variables and some field traffic.
+assign(x, x + 1) <-- for x in std::views::iota(1000u, 1199u), if x % 10u != 9u;
+alloc(x, x + 5000u) <-- for x in std::views::iota(1000u, 1200u), if x % 7u == 0u;
+store(x, 300u + x % 3u, x + 20u) <-- for x in std::views::iota(1000u, 1180u), if x % 11u == 0u;
+load(x + 40u, x, 300u + x % 3u) <-- for x in std::views::iota(1000u, 1160u), if x % 13u == 0u;
+
+// ---------------------------------------------------------------- eqrel version
+#[ds(lattix::byods::eqrel)]
+relation vpt(uint32_t, uint32_t);
+
+vpt(x, y) <-- assign(x, y);
+vpt(x, y) <-- alloc(x, y);
+vpt(y, p) <-- store(x, f, y), load(p, q, f), vpt(x, q);
+
+relation vpt_mat(uint32_t, uint32_t);
+vpt_mat(x, y) <-- vpt(x, y);
+
+// ------------------------------------------------------------- explicit version
+relation vpt_explicit(uint32_t, uint32_t);
+
+vpt_explicit(y, x), vpt_explicit(x, x) <-- vpt_explicit(x, y);
+vpt_explicit(x, z) <-- vpt_explicit(x, y), vpt_explicit(y, z);
+vpt_explicit(x, y) <-- assign(x, y);
+vpt_explicit(x, y) <-- alloc(x, y);
+vpt_explicit(y, p) <-- store(x, f, y), load(p, q, f), vpt_explicit(x, q);
+
+// ------------------------------------------------ trrel_uf inclusion flow graph
+#[ds(lattix::byods::trrel_uf)]
+relation flows(uint32_t, uint32_t);          // value flows from col0 into col1
+flows(y, x) <-- assign(x, y);
+
+relation pts_uf(uint32_t, uint32_t);
+pts_uf(x, o) <-- alloc(x, o);
+pts_uf(x, o) <-- alloc(y, o), flows(y, x);
+
+relation flows_explicit(uint32_t, uint32_t);
+flows_explicit(y, x) <-- assign(x, y);
+flows_explicit(x, z) <-- flows_explicit(x, y), flows_explicit(y, z);
+
+relation pts_explicit(uint32_t, uint32_t);
+pts_explicit(x, o) <-- alloc(x, o);
+pts_explicit(x, o) <-- alloc(y, o), flows_explicit(y, x);

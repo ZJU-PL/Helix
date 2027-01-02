@@ -1,0 +1,17 @@
+// Parallel Steensgaard points-to analysis using lattix::byods::ceqrel
+// (sharded parallel-safe equivalence relation, compiled with --par).
+%{
+#include <cstdint>
+}%
+
+relation alloc(uint32_t, uint32_t);
+relation assign(uint32_t, uint32_t);
+relation load(uint32_t, uint32_t, uint32_t);
+relation store(uint32_t, uint32_t, uint32_t);
+
+#[ds(lattix::byods::ceqrel)]
+relation vpt(uint32_t, uint32_t);
+
+vpt(x, y) <-- assign(x, y);
+vpt(x, y) <-- alloc(x, y);
+vpt(y, p) <-- store(x, f, y), load(p, q, f), vpt(x, q);

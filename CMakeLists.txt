@@ -33,6 +33,8 @@ option(HELIX_BUILD_PROOFCHECK "Build the helix_proofcheck standalone proof check
 option(HELIX_BUILD_C_API "Build the Z3-style C API library (Helix::api)" ON)
 option(HELIX_BUILD_SHARED "Build the shared library target (libhelix)" ON)
 option(HELIX_BUILD_PYTHON "Enable the Z3-style Python API (requires HELIX_BUILD_SHARED)" ON)
+option(HELIX_BUILD_LATTIX "Build standalone C++20 Lattix AOT Datalog/Lattice/BYODS/Souffle engine and lattixc compiler" ON)
+option(HELIX_BUILD_LATTIX_BENCHMARKS "Build Lattix benchmark executables" OFF)
 option(HELIX_BUILD_TESTS "Build Helix unit tests" ${PROJECT_IS_TOP_LEVEL})
 option(HELIX_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
 

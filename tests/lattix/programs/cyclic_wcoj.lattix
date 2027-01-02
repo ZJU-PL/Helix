@@ -1,0 +1,50 @@
+// Cyclic multi-way joins: triangles R(x,y), S(y,z), T(z,x) and 4-cliques.
+// The B-Tree backed relations are eligible for worst-case-optimal Leapfrog
+// Triejoin plans under --wcoj / #![wcoj]; the *_hash variants use default
+// hash-indexed relations and ordinary nested-loop joins.
+%{
+#include <cstdint>
+#include <ranges>
+}%
+
+#[ds(lattix::byods::btree_rel)]
+relation r(uint32_t, uint32_t);
+#[ds(lattix::byods::btree_rel)]
+relation s(uint32_t, uint32_t);
+#[ds(lattix::byods::btree_rel)]
+relation t(uint32_t, uint32_t);
+
+// Deterministic pseudo-random sparse graphs over 60 nodes.
+r(x, y) <-- for x in std::views::iota(0u, 60u), for y in std::views::iota(0u, 60u), if (x * 31u + y * 17u) % 7u == 0u;
+s(x, y) <-- for x in std::views::iota(0u, 60u), for y in std::views::iota(0u, 60u), if (x * 13u + y * 29u) % 6u == 1u;
+t(x, y) <-- for x in std::views::iota(0u, 60u), for y in std::views::iota(0u, 60u), if (x * 7u + y * 11u) % 5u == 2u;
+
+relation triangle(uint32_t, uint32_t, uint32_t);
+triangle(x, y, z) <-- r(x, y), s(y, z), t(z, x);
+
+// Orientated undirected graph (x < y) for clique enumeration.
+#[ds(lattix::byods::btree_rel)]
+relation e(uint32_t, uint32_t);
+e(x, y) <-- for x in std::views::iota(0u, 40u), for y in std::views::iota(0u, 40u), if x < y, if (x * 5u + y * 3u) % 4u != 1u;
+
+relation clique4(uint32_t, uint32_t, uint32_t, uint32_t);
+clique4(a, b, c, d) <-- e(a, b), e(a, c), e(b, c), e(a, d), e(b, d), e(c, d);
+
+// Hash-indexed (nested-loop) copies.
+relation r_hash(uint32_t, uint32_t);
+relation s_hash(uint32_t, uint32_t);
+relation t_hash(uint32_t, uint32_t);
+relation e_hash(uint32_t, uint32_t);
+r_hash(x, y) <-- r(x, y);
+s_hash(x, y) <-- s(x, y);
+t_hash(x, y) <-- t(x, y);
+e_hash(x, y) <-- e(x, y);
+
+relation triangle_hash(uint32_t, uint32_t, uint32_t);
+triangle_hash(x, y, z) <-- r_hash(x, y), s_hash(y, z), t_hash(z, x);
+
+relation clique4_hash(uint32_t, uint32_t, uint32_t, uint32_t);
+clique4_hash(a, b, c, d) <-- e_hash(a, b), e_hash(a, c), e_hash(b, c), e_hash(a, d), e_hash(b, d), e_hash(c, d);
+
+relation triangle_count(std::size_t);
+triangle_count(c) <-- agg c = lattix::agg::count() in triangle(_, _, _);

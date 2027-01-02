@@ -1,0 +1,27 @@
+// Ancestor queries over a complete binary "heap" tree with nodes 1..1023
+// (parent(x, 2x), parent(x, 2x + 1)). Only descendants of 5 and ancestors of 700
+// are asked for, so Magic Sets (--magic / #![magic_sets]) can prune the
+// ancestor relation to the demanded bindings while producing identical answers.
+%{
+#include <cstdint>
+#include <ranges>
+}%
+
+relation parent(uint32_t, uint32_t);
+parent(x, 2u * x) <-- for x in std::views::iota(1u, 512u);
+parent(x, 2u * x + 1u) <-- for x in std::views::iota(1u, 512u);
+
+relation ancestor(uint32_t, uint32_t);
+ancestor(x, y) <-- parent(x, y);
+ancestor(x, z) <-- parent(x, y), ancestor(y, z);
+
+// Descendants of 5 (ancestor adorned bf).
+relation target(uint32_t);
+target(y) <-- ancestor(5, y);
+
+// Ancestors of 700 (ancestor adorned fb).
+relation anc_of_700(uint32_t);
+anc_of_700(x) <-- ancestor(x, 700);
+
+query target;
+query anc_of_700;

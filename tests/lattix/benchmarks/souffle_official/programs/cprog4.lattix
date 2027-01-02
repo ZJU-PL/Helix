@@ -1,0 +1,29 @@
+// Official Soufflé benchmark: cprog4/cprog4.dl
+// C program state-space reachability: while (x > z || z > y) { if (x > z) z++; else y++; }
+%{
+#include <cstdint>
+}%
+
+relation low(int32_t);
+relation med(int32_t);
+relation high(int32_t);
+
+relation loop_st(int32_t, int32_t, int32_t, int32_t);
+relation r_out(uint8_t);
+
+loop_st(0, 0, 0, 0);
+
+loop_st(1, h, y, z) <-- loop_st(0, _, y, z), high(h);
+loop_st(2, x, y, m) <-- loop_st(1, x, y, _), med(m);
+loop_st(3, x, l, z) <-- loop_st(0, _, _, z), loop_st(1, x, _, _), low(l);
+loop_st(7, x, y, z) <-- loop_st(3, x, y, z), if x <= z, if z <= y;
+
+loop_st(4, x, y, z) <-- loop_st(3, x, y, z), if x > z;
+loop_st(4, x, y, z) <-- loop_st(3, x, y, z), if z > y;
+
+loop_st(5, x, y, z + 1) <-- loop_st(4, x, y, z), if x > z;
+loop_st(5, x, y + 1, z) <-- loop_st(4, x, y, z), if z > y, if z <= z;
+
+loop_st(3, x, y, z) <-- loop_st(5, x, y, z);
+
+r_out(1u) <-- loop_st(7, x, y, z), if x == z, if y == z;

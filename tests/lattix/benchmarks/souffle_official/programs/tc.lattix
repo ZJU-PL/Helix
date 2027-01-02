@@ -1,0 +1,23 @@
+// Official Soufflé benchmark: tc/tc.dl (Reproduced from [FD92], adopted from DES)
+// Computes left-recursive (tcl), right-recursive (tcr), and double-recursive (tc)
+// transitive closures over base(node1, node2).
+%{
+#include <cstdint>
+}%
+
+relation base(uint32_t, uint32_t);
+relation tcl(uint32_t, uint32_t);
+relation tcr(uint32_t, uint32_t);
+relation tc(uint32_t, uint32_t);
+
+// Left-Recursive Transitive Closure
+tcl(x, y) <-- base(x, y);
+tcl(x, y) <-- tcl(x, z), base(z, y);
+
+// Right-Recursive Transitive Closure
+tcr(x, y) <-- base(x, y);
+tcr(x, y) <-- base(x, z), tcr(z, y);
+
+// Double-Recursive Transitive Closure
+tc(x, y) <-- base(x, y);
+tc(x, y) <-- tc(x, z), tc(z, y);

@@ -1,0 +1,21 @@
+// Cyclic joins over default hash-indexed relations:
+//   e  : directed graph for triangle counting
+//   ce : oriented graph (u < v) for 4-clique & 5-clique enumeration.
+%{
+#include <cstdint>
+}%
+
+relation e(uint32_t, uint32_t);
+relation triangle(uint32_t, uint32_t, uint32_t);
+triangle(x, y, z) <-- e(x, y), e(y, z), e(z, x);
+
+relation ce(uint32_t, uint32_t);
+relation clique4(uint32_t, uint32_t, uint32_t, uint32_t);
+clique4(a, b, c, d) <-- ce(a, b), ce(a, c), ce(b, c), ce(a, d), ce(b, d), ce(c, d);
+
+relation c5e(uint32_t, uint32_t);
+relation clique5(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+clique5(a, b, c, d, f) <--
+    c5e(a, b), c5e(a, c), c5e(b, c),
+    c5e(a, d), c5e(b, d), c5e(c, d),
+    c5e(a, f), c5e(b, f), c5e(c, f), c5e(d, f);

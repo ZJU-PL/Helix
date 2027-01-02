@@ -1,0 +1,18 @@
+// Adversarial NPRR worst-case bowtie/hub-spoke cyclic 3-way join over covering B-Trees.
+// Compiled twice: plain --covering (nested-loop B-Tree join) and --covering --wcoj
+// (Leapfrog Triejoin + SIMD worst-case-optimal evaluation).
+%{
+#include <cstdint>
+}%
+
+#[ds(lattix::byods::btree_rel)]
+relation r(uint32_t, uint32_t);
+#[ds(lattix::byods::btree_rel)]
+relation s(uint32_t, uint32_t);
+#[ds(lattix::byods::btree_rel)]
+relation t(uint32_t, uint32_t);
+
+#[ds(lattix::byods::default_ds)]
+relation tri(uint32_t, uint32_t, uint32_t);
+
+tri(x, y, z) <-- r(x, y), s(y, z), t(z, x);

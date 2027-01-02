@@ -1,0 +1,29 @@
+// XL Multi-strata dependency, taint, and reachability graph (N=200k, M=1M)
+// with selective forward impact & backward upstream taint queries.
+// Compiled without --magic (full bottom-up) and with --magic (Magic Sets pruning).
+%{
+#include <cstdint>
+}%
+
+relation dep_edge(uint32_t, uint32_t);
+relation taint_tag(uint32_t, uint32_t);   // (node, category)
+
+// Stratum 1: Full transitive dependency closure (~50M pairs in bottom-up!)
+relation reach(uint32_t, uint32_t);
+reach(x, y) <-- dep_edge(x, y);
+reach(x, z) <-- reach(x, y), dep_edge(y, z);
+
+// Stratum 2: Selective forward impact & tagged taint sinks from entry node 0 (adorned bf)
+relation impact(uint32_t);
+impact(y) <-- reach(0u, y);
+
+relation impact_taint(uint32_t, uint32_t);
+impact_taint(y, tag) <-- reach(0u, y), taint_tag(y, tag);
+
+// Stratum 2: Selective backward upstream root-cause analysis for target node 199999 (adorned fb)
+relation upstream(uint32_t);
+upstream(x) <-- reach(x, 199999u);
+
+query impact;
+query impact_taint;
+query upstream;

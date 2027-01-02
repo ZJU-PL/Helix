@@ -1,0 +1,57 @@
+// Official Soufflé benchmark: access-policy/access-policy.dl
+// Security access-control policy (Olson, Gunter, Madhusudan CCS'08), 8-column views.
+%{
+#include <cstdint>
+}%
+
+relation view_employee(int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
+relation view_cw_priv(int32_t, int32_t, int32_t, int32_t);
+relation view_bank1(int32_t, int32_t, int32_t);
+relation view_bank2(int32_t, int32_t, int32_t);
+
+relation employee(int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t);
+relation inslogtable(int32_t, int32_t, int32_t);
+relation insurance(int32_t);
+relation bank1(int32_t, int32_t);
+relation bank2(int32_t, int32_t);
+relation inscw_priv(int32_t, int32_t, int32_t);
+relation delcw_priv(int32_t, int32_t, int32_t);
+relation cw_priv(int32_t, int32_t, int32_t);
+
+view_employee(4, person, ssn, salary, email, dept, pos, bday) <--
+    employee(person, ssn, salary, email, dept, pos, bday);
+
+view_employee(person, person, ssn, salary, email, dept, pos, bday) <--
+    view_employee(4, person, ssn, salary, email, dept, pos, bday);
+
+view_employee(user, person, ssn, salary, email, dept, pos, bday) <--
+    view_employee(4, user, _, _, _, dept, 3, _),
+    view_employee(4, person, ssn, salary, email, dept, pos, bday);
+
+view_employee(user, person, 0, 0, email, dept, pos, bday) <--
+    view_employee(4, user, _, _, _, _, _, _),
+    view_employee(4, person, _, _, email, dept, pos, bday);
+
+view_employee(user, person, 0, 0, 0, 0, 0, bday) <--
+    insurance(user),
+    view_employee(4, person, _, _, _, _, _, bday),
+    inslogtable(user, person, 92311);
+
+view_cw_priv(2, person, bank1_priv, bank2_priv) <--
+    cw_priv(person, bank1_priv, bank2_priv);
+
+view_bank1(2, data1, data2) <-- bank1(data1, data2);
+
+view_bank1(user, data1, data2) <--
+    view_cw_priv(2, user, 1, _),
+    delcw_priv(user, 1, _),
+    inscw_priv(user, 1, 0),
+    view_bank1(2, data1, data2);
+
+view_bank2(2, data1, data2) <-- bank2(data1, data2);
+
+view_bank2(user, data1, data2) <--
+    view_cw_priv(2, user, _, 1),
+    delcw_priv(user, _, 1),
+    inscw_priv(user, 0, 1),
+    view_bank2(2, data1, data2);

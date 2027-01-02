@@ -200,3 +200,7 @@ if(HELIX_BUILD_PROOFCHECK)
     helix_apply_lto(helix_proofcheck)
     install(TARGETS helix_proofcheck EXPORT HelixTargets RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 endif()
+
+if(HELIX_BUILD_LATTIX)
+    add_subdirectory(lattix)
+endif()

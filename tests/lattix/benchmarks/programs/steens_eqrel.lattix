@@ -1,0 +1,17 @@
+// Steensgaard points-to analysis with the lattix::byods::eqrel provider
+// (same rules as Rust Ascent's byods/ascent-byods-rels/examples/steensgaard).
+%{
+#include <cstdint>
+}%
+
+relation alloc(uint32_t, uint32_t);
+relation assign(uint32_t, uint32_t);
+relation load(uint32_t, uint32_t, uint32_t);
+relation store(uint32_t, uint32_t, uint32_t);
+
+#[ds(lattix::byods::eqrel)]
+relation vpt(uint32_t, uint32_t);
+
+vpt(x, y) <-- assign(x, y);
+vpt(x, y) <-- alloc(x, y);
+vpt(y, p) <-- store(x, f, y), load(p, q, f), vpt(x, q);

@@ -1,0 +1,43 @@
+// Larger generated graph with a transitive closure, a count aggregation and a
+// max-lattice fixpoint. Exercises --par / #![parallel], run_timeout,
+// scc_times_summary and relation_sizes_summary.
+#![generate_run_timeout]
+#![measure_rule_times]
+%{
+#include <cstdint>
+#include <ranges>
+}%
+
+relation node(uint32_t);
+node(x) <-- for x in std::views::iota(0u, 300u);
+
+relation edge(uint32_t, uint32_t);
+// A sparse pseudo-random graph on 300 nodes with a long chain backbone
+// (so the closure needs many semi-naive iterations) plus shortcuts.
+edge(x, x + 1) <-- for x in std::views::iota(0u, 299u), if x % 50u != 49u;
+edge(x, (x * 7u + 3u) % 300u) <-- for x in std::views::iota(0u, 300u), if x % 3u == 0u;
+edge(x, (x * 13u + 11u) % 300u) <-- for x in std::views::iota(0u, 300u), if x % 5u == 0u;
+
+relation reach(uint32_t, uint32_t);
+reach(x, y) <-- edge(x, y);
+reach(x, z) <-- reach(x, y), edge(y, z);
+
+relation reach_count(uint32_t, std::size_t);
+reach_count(x, c) <-- node(x), agg c = lattix::agg::count() in reach(x, _);
+
+// Max-label propagation: every node ends with the largest label of any node that
+// can reach it (including itself).
+lattice maxlab(uint32_t, uint32_t);
+maxlab(x, (x * 37u) % 1009u) <-- node(x);
+maxlab(y, l) <-- maxlab(x, l), edge(x, y);
+
+// Hop distance lattice from a few roots.
+relation root(uint32_t);
+root(0); root(150); root(299);
+
+lattice hops(uint32_t, uint32_t, lattix::Dual<uint32_t>);
+hops(r, r, lattix::Dual<uint32_t>(0u)) <-- root(r);
+hops(r, y, lattix::Dual<uint32_t>(d + 1u)) <-- hops(r, x, ?Dual(d)), edge(x, y);
+
+relation hops_plain(uint32_t, uint32_t, uint32_t);
+hops_plain(r, y, d) <-- hops(r, y, ?Dual(d));

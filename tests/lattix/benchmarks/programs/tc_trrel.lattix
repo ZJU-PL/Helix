@@ -1,0 +1,9 @@
+// TC via the lattix::byods::trrel provider.
+%{
+#include <cstdint>
+}%
+
+relation inp(uint32_t, uint32_t);
+#[ds(lattix::byods::trrel)]
+relation tc(uint32_t, uint32_t);
+tc(x, y) <-- inp(x, y);

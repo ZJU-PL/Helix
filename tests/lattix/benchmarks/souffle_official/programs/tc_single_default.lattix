@@ -1,0 +1,10 @@
+// Official Soufflé tc/base.facts single transitive closure (default hash-indexed)
+%{
+#include <cstdint>
+}%
+
+relation base(uint32_t, uint32_t);
+relation tc(uint32_t, uint32_t);
+
+tc(x, y) <-- base(x, y);
+tc(x, y) <-- tc(x, z), base(z, y);

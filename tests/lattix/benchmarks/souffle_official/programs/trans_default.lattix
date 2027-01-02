@@ -1,0 +1,11 @@
+// Official Soufflé benchmark: trans/trans.dl (default hash-indexed)
+// Non-linear transitive closure over sparse input A(x, y).
+%{
+#include <cstdint>
+}%
+
+relation a_in(uint32_t, uint32_t);
+relation a(uint32_t, uint32_t);
+
+a(x, y) <-- a_in(x, y);
+a(x, z) <-- a(x, y), a(y, z);

@@ -1,0 +1,17 @@
+// Official Soufflé benchmark: orbits/orbits.dl with BYODS trrel_roaring
+// Exact R+ closure via lattix::byods::trrel_roaring, exact intermediate & satellite sets.
+%{
+#include <cstdint>
+}%
+
+relation orbits_in(uint32_t, uint32_t);
+#[ds(lattix::byods::trrel_roaring)]
+relation orbits(uint32_t, uint32_t);
+relation intermediate(uint32_t, uint32_t);
+relation satellite(uint32_t, uint32_t);
+
+orbits(x, y) <-- orbits_in(x, y);
+
+intermediate(x, y) <-- orbits(x, z), orbits(z, y);
+
+satellite(x, y) <-- orbits(x, y), !intermediate(x, y);

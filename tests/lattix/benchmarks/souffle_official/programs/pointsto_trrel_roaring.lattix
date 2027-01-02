@@ -1,0 +1,35 @@
+// Official Soufflé benchmark: pointsto/pointsto.dl with BYODS trrel_roaring
+// Semantically identical Assign, Alias, and VarPointsTo output sets using
+// bitset transitive closure for value-flow over Assign.
+%{
+#include <cstdint>
+}%
+
+relation assign_alloc(uint32_t, uint32_t);
+relation primitive_assign(uint32_t, uint32_t);
+relation load(uint32_t, uint32_t, uint32_t);
+relation store(uint32_t, uint32_t, uint32_t);
+
+relation assign(uint32_t, uint32_t);
+#[ds(lattix::byods::trrel_roaring)]
+relation assign_flow(uint32_t, uint32_t);
+relation var_points_to(uint32_t, uint32_t);
+relation alias(uint32_t, uint32_t);
+
+assign(var1, var2) <-- primitive_assign(var1, var2);
+assign_flow(var1, var2) <-- assign(var1, var2);
+
+alias(instance_var, ivar) <--
+    var_points_to(instance_var, instance_heap),
+    var_points_to(ivar, instance_heap);
+
+var_points_to(var, heap) <-- assign_alloc(var, heap);
+
+var_points_to(var1, heap) <--
+    assign_flow(var2, var1),
+    assign_alloc(var2, heap);
+
+assign(var1, var2) <--
+    store(var1, instance_var2, field),
+    alias(instance_var2, instance_var1),
+    load(instance_var1, var2, field);

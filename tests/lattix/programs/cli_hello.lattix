@@ -1,0 +1,26 @@
+// Standalone program for the `lattixc --run` CLI test (lattix.cli_run).
+// Computes a transitive closure and prints a deterministic summary from main().
+%{
+#include <cstdint>
+#include <cstdio>
+#include <ranges>
+}%
+
+relation edge(uint32_t, uint32_t);
+edge(1, 2); edge(2, 3); edge(3, 1); edge(3, 4);
+edge(x, x + 1) <-- for x in std::views::iota(10u, 20u);
+
+relation reachable(uint32_t, uint32_t);
+reachable(x, y) <-- edge(x, y);
+reachable(x, z) <-- reachable(x, y), edge(y, z);
+
+%{
+int main() {
+    LattixProgram prog;
+    prog.run();
+    const std::size_t n = prog.reachable.size();
+    // 4 nodes {1,2,3,4}: 1,2,3 each reach {1,2,3,4} -> 12; chain 10..20 -> 55.
+    std::printf("LATTIX_CLI reachable=%zu\n", n);
+    return n == 67 ? 0 : 1;
+}
+}%

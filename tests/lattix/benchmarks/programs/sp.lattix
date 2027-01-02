@@ -1,0 +1,10 @@
+// Weighted all-pairs shortest paths with the Dual<uint32_t> lattice.
+// Compiled serially and with --par (lock-free partitioned parallel evaluation).
+%{
+#include <cstdint>
+}%
+
+relation edge(uint32_t, uint32_t, uint32_t);
+lattice sp(uint32_t, uint32_t, lattix::Dual<uint32_t>);
+sp(x, y, lattix::Dual<uint32_t>(w)) <-- edge(x, y, w);
+sp(x, z, lattix::Dual<uint32_t>(w + l)) <-- edge(x, y, w), sp(y, z, ?Dual(l));

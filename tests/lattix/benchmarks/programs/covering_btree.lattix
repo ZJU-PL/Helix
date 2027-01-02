@@ -1,0 +1,64 @@
+// XL Dilworth Covering Index Synthesis: 5-column relation (1.5M tuples) queried
+// across 10 distinct column subsets:
+//   [0], [0,1], [0,1,2], [0,1,2,3], [1], [1,2], [1,2,3], [2], [2,3], [2,3,4].
+// With btree_rel + --covering, Dilworth minimal chain cover synthesizes ONLY 3 physical
+// B-Tree indices ([0,1,2,3,4], [1,2,3,0,4], [2,3,4,0,1]) covering all 10+1 access paths!
+%{
+#include <cstdint>
+}%
+
+#[ds(lattix::byods::btree_rel)]
+relation fact5(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+
+#[ds(lattix::byods::default_ds)]
+relation q0(uint32_t);
+#[ds(lattix::byods::default_ds)]
+relation q01(uint32_t, uint32_t);
+#[ds(lattix::byods::default_ds)]
+relation q012(uint32_t, uint32_t, uint32_t);
+#[ds(lattix::byods::default_ds)]
+relation q0123(uint32_t, uint32_t, uint32_t, uint32_t);
+#[ds(lattix::byods::default_ds)]
+relation q1(uint32_t);
+#[ds(lattix::byods::default_ds)]
+relation q12(uint32_t, uint32_t);
+#[ds(lattix::byods::default_ds)]
+relation q123(uint32_t, uint32_t, uint32_t);
+#[ds(lattix::byods::default_ds)]
+relation q2(uint32_t);
+#[ds(lattix::byods::default_ds)]
+relation q23(uint32_t, uint32_t);
+#[ds(lattix::byods::default_ds)]
+relation q234(uint32_t, uint32_t, uint32_t);
+
+#[ds(lattix::byods::default_ds)]
+relation r0(uint32_t, uint32_t);
+#[ds(lattix::byods::default_ds)]
+relation r01(uint32_t, uint32_t);
+#[ds(lattix::byods::default_ds)]
+relation r012(uint32_t, uint32_t);
+#[ds(lattix::byods::default_ds)]
+relation r0123(uint32_t, uint32_t);
+#[ds(lattix::byods::default_ds)]
+relation r1(uint32_t, uint32_t);
+#[ds(lattix::byods::default_ds)]
+relation r12(uint32_t, uint32_t);
+#[ds(lattix::byods::default_ds)]
+relation r123(uint32_t, uint32_t);
+#[ds(lattix::byods::default_ds)]
+relation r2(uint32_t, uint32_t);
+#[ds(lattix::byods::default_ds)]
+relation r23(uint32_t, uint32_t);
+#[ds(lattix::byods::default_ds)]
+relation r234(uint32_t, uint32_t);
+
+r0(a, b) <-- q0(a), fact5(a, b, _, _, _);
+r01(a, c) <-- q01(a, b), fact5(a, b, c, _, _);
+r012(a, d) <-- q012(a, b, c), fact5(a, b, c, d, _);
+r0123(a, e) <-- q0123(a, b, c, d), fact5(a, b, c, d, e);
+r1(b, c) <-- q1(b), fact5(_, b, c, _, _);
+r12(b, d) <-- q12(b, c), fact5(_, b, c, d, _);
+r123(b, e) <-- q123(b, c, d), fact5(_, b, c, d, e);
+r2(c, d) <-- q2(c), fact5(_, _, c, d, _);
+r23(c, e) <-- q23(c, d), fact5(_, _, c, d, e);
+r234(a, c) <-- q234(c, d, e), fact5(a, _, c, d, e);
